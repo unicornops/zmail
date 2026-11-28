@@ -13,8 +13,13 @@
 //!
 //! Settings → Mail turns them off ([`NotificationPreferences::enabled`]),
 //! from the next arrival on: nothing more reaches the operating system.
+//! It can also leave the sender and subject out
+//! ([`NotificationPreferences::show_content`]), for a lock screen or a
+//! shared screen: the notifier then says only "New mail" (or how many
+//! messages) and the account.
 //!
 //! [`NotificationPreferences::enabled`]: zmail_core::preferences::NotificationPreferences
+//! [`NotificationPreferences::show_content`]: zmail_core::preferences::NotificationPreferences
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -45,7 +50,7 @@ struct NotificationSettings {
     preferences: NotificationPreferences,
     /// The sync service's notifier: what it composes follows the
     /// preferences too.
-    _notifier: Arc<MailNotifier>,
+    notifier: Arc<MailNotifier>,
 }
 
 impl Global for NotificationSettings {}
@@ -79,7 +84,7 @@ pub(crate) fn start(cx: &mut App) -> Arc<MailNotifier> {
     let notifier = Arc::new(NewMailNotifier::with_sink(sink));
     cx.set_global(NotificationSettings {
         preferences: NotificationPreferences::default(),
-        _notifier: notifier.clone(),
+        notifier: notifier.clone(),
     });
     cx.on_system_notification_response(open_clicked);
     cx.spawn(async move |cx| {
@@ -92,11 +97,13 @@ pub(crate) fn start(cx: &mut App) -> Arc<MailNotifier> {
 }
 
 /// Applies the saved notification choices (at startup, and when Settings
-/// changes them). Showing only "New mail" (`show_content`) reaches the
-/// notifier once it can leave the sender and subject out.
+/// changes them): whether new mail is posted at all, and whether the
+/// notifier names the sender and subject (`show_content`).
 pub(crate) fn apply_preferences(preferences: NotificationPreferences, cx: &mut App) {
     if cx.has_global::<NotificationSettings>() {
-        cx.global_mut::<NotificationSettings>().preferences = preferences;
+        let settings = cx.global_mut::<NotificationSettings>();
+        settings.notifier.set_show_content(preferences.show_content);
+        settings.preferences = preferences;
     }
 }
 

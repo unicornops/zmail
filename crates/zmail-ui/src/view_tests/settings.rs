@@ -218,8 +218,14 @@ fn mail_settings_apply_at_once(cx: &mut TestAppContext) {
     cx.update(|_, cx| settings::open(Some(SettingsSection::Mail), cx));
     cx.run_until_parked();
     let (root, mut window_cx) = settings_window(cx);
-    let [html, notifications, indexing, on_battery, on_metered] =
-        root.read_with(&window_cx, |root, cx| root.mail().read(cx).selects());
+    let [
+        html,
+        notifications,
+        content,
+        indexing,
+        on_battery,
+        on_metered,
+    ] = root.read_with(&window_cx, |root, cx| root.mail().read(cx).selects());
     let label = |select: &Entity<Select>, window_cx: &mut VisualTestContext| {
         select.read_with(window_cx, |select, _| {
             select.selected_label().map(|label| label.to_string())
@@ -229,6 +235,10 @@ fn mail_settings_apply_at_once(cx: &mut TestAppContext) {
     // on battery and metered connections.
     assert_eq!(label(&html, &mut window_cx).as_deref(), Some("Formatted"));
     assert_eq!(label(&notifications, &mut window_cx).as_deref(), Some("On"));
+    assert_eq!(
+        label(&content, &mut window_cx).as_deref(),
+        Some("Sender and subject")
+    );
     assert_eq!(label(&indexing, &mut window_cx).as_deref(), Some("On"));
     assert_eq!(label(&on_battery, &mut window_cx).as_deref(), Some("Pause"));
     assert_eq!(label(&on_metered, &mut window_cx).as_deref(), Some("Pause"));

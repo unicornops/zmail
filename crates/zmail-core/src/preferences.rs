@@ -176,8 +176,8 @@ pub struct NotificationPreferences {
     #[serde(deserialize_with = "lenient_true")]
     pub enabled: bool,
     /// Whether a notification names the sender and subject; off says only
-    /// "New mail" and the account. Settings does not offer it until the
-    /// notifier can leave them out.
+    /// "New mail" and the account. Settings → Mail's Notification content
+    /// row.
     #[serde(deserialize_with = "lenient_true")]
     pub show_content: bool,
 }

@@ -9,9 +9,10 @@
 //!   renderer, keeps plain text whatever is chosen; the row says so and
 //!   its picker is disabled.
 //! - **New mail notifications** (`notifications.enabled`): from the next
-//!   arrival. Showing only "New mail" instead of the sender and subject
-//!   (`notifications.show_content`) is stored already; its row is added
-//!   once the notifier can leave them out.
+//!   arrival.
+//! - **Notification content** (`notifications.show_content`): the sender
+//!   and subject, or only "New mail" and the account, from the next
+//!   arrival. Its picker is disabled while notifications are off.
 //! - **Background indexing** (`indexing`): the indexer reads the switches
 //!   before each batch, so turning it off stops after the current batch,
 //!   and turning it on resumes after the next sync. Only Linux reports
@@ -40,6 +41,7 @@ type Choice = [(bool, &'static str); 2];
 
 const HTML_MAIL: Choice = [(false, "Formatted"), (true, "As Plain Text")];
 const ON_OFF: Choice = [(true, "On"), (false, "Off")];
+const NOTIFICATION_CONTENT: Choice = [(true, "Sender and subject"), (false, "Only 'New mail'")];
 const KEEP_INDEXING: Choice = [(false, "Pause"), (true, "Keep Indexing")];
 
 /// A row's picker over one switch of the preferences.
@@ -53,6 +55,7 @@ struct Switch {
 pub(crate) struct MailSettings {
     html_as_text: Switch,
     notifications: Switch,
+    notification_content: Switch,
     indexing: Switch,
     index_on_battery: Switch,
     index_on_metered: Switch,
@@ -111,6 +114,14 @@ impl MailSettings {
             |preferences, on| preferences.notifications.enabled = on,
             cx,
         );
+        let notification_content = switch(
+            "Notification content",
+            NOTIFICATION_CONTENT,
+            "what notifications show",
+            |preferences| preferences.notifications.show_content,
+            |preferences, on| preferences.notifications.show_content = on,
+            cx,
+        );
         let indexing = switch(
             "Background indexing",
             ON_OFF,
@@ -138,6 +149,7 @@ impl MailSettings {
         let mut this = Self {
             html_as_text,
             notifications,
+            notification_content,
             indexing,
             index_on_battery,
             index_on_metered,
@@ -164,6 +176,10 @@ impl MailSettings {
         self.html_as_text.select.update(cx, |select, cx| {
             select.set_disabled(formatting_unavailable, cx)
         });
+        // What notifications show only matters while they are on.
+        self.notification_content.select.update(cx, |select, cx| {
+            select.set_disabled(!preferences.notifications.enabled, cx)
+        });
         // Pausing only matters while indexing runs.
         for switch in [&self.index_on_battery, &self.index_on_metered] {
             switch.select.update(cx, |select, cx| {
@@ -172,10 +188,11 @@ impl MailSettings {
         }
     }
 
-    fn switches(&self) -> [&Switch; 5] {
+    fn switches(&self) -> [&Switch; 6] {
         [
             &self.html_as_text,
             &self.notifications,
+            &self.notification_content,
             &self.indexing,
             &self.index_on_battery,
             &self.index_on_metered,
@@ -184,7 +201,7 @@ impl MailSettings {
 
     /// The pickers, in the order they show, for tests to drive.
     #[cfg(test)]
-    pub(crate) fn selects(&self) -> [Entity<Select>; 5] {
+    pub(crate) fn selects(&self) -> [Entity<Select>; 6] {
         self.switches().map(|switch| switch.select.clone())
     }
 }
@@ -214,10 +231,19 @@ impl Render for MailSettings {
             .child(setting_row(
                 "New mail notifications",
                 Some(
-                    "A system notification names the sender and subject when new mail arrives while Zmail is not the window in front. Applies from the next new mail."
+                    "A system notification tells you when new mail arrives while Zmail is not the window in front. Applies from the next new mail."
                         .into(),
                 ),
                 self.notifications.select.clone(),
+                &colors,
+            ))
+            .child(setting_row(
+                "Notification content",
+                Some(
+                    "Only 'New mail' leaves the sender and subject out, for a lock screen or a shared screen: a notification then says only that mail arrived, how many messages and for which account. Applies from the next new mail."
+                        .into(),
+                ),
+                self.notification_content.select.clone(),
                 &colors,
             ))
             .child(group_heading("Search indexing", &colors))
