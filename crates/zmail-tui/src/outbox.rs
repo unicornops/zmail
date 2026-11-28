@@ -128,7 +128,7 @@ fn status(job: &OutboxJobSummary, now: Stamp) -> (String, bool, bool, bool) {
                 .is_some_and(is_interrupted_send) =>
         {
             (
-                "Sending interrupted \u{2014} check Sent".to_owned(),
+                "Sending interrupted, check Sent".to_owned(),
                 true,
                 true,
                 false,
@@ -143,9 +143,9 @@ fn status(job: &OutboxJobSummary, now: Stamp) -> (String, bool, bool, bool) {
                 .map(|at| at.seconds_since(now));
             let text = match wait {
                 Some(wait) if wait > 0 => {
-                    format!("Failed \u{2014} retrying in {}", short_duration(wait))
+                    format!("Failed, retrying in {}", short_duration(wait))
                 }
-                _ => "Failed \u{2014} retrying now".to_owned(),
+                _ => "Failed, retrying now".to_owned(),
             };
             (text, true, true, false)
         }

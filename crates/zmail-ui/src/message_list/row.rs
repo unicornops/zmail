@@ -49,8 +49,9 @@ use crate::widgets::{EllipsisExt, HoverExt, account_dot, icon};
 /// Share of a compact row the sender column takes.
 const COMPACT_SENDER_WIDTH: f32 = 0.3;
 
-/// Separates the subject from the snippet in a compact row.
-const COMPACT_SNIPPET_SEPARATOR: &str = " \u{2014} ";
+/// Separates the subject from the snippet in a compact row: a middle dot,
+/// as other one-line lists use, not a dash (the snippet is muted too).
+const COMPACT_SNIPPET_SEPARATOR: &str = " \u{00B7} ";
 
 /// What one message-list row shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -454,7 +455,7 @@ pub(crate) fn outbox_status(
                 .as_deref()
                 .is_some_and(is_interrupted_send) =>
         {
-            status("Sending interrupted \u{2014} check Sent", true, true)
+            status("Sending interrupted, check Sent", true, true)
         }
         OutboxJobState::Failed => status("Couldn\u{2019}t send", true, true),
         OutboxJobState::Retrying => {
@@ -465,9 +466,9 @@ pub(crate) fn outbox_status(
                 .map(|at| at.seconds_since(now.into()));
             let text = match wait {
                 Some(wait) if wait > 0 => {
-                    format!("Failed \u{2014} retrying in {}", short_duration(wait))
+                    format!("Failed, retrying in {}", short_duration(wait))
                 }
-                _ => "Failed \u{2014} retrying now".to_owned(),
+                _ => "Failed, retrying now".to_owned(),
             };
             OutboxStatus {
                 text,
@@ -695,7 +696,7 @@ fn compact_row(
         .child(trailing(&row, quick_actions, colors))
 }
 
-/// "Subject — snippet" as one text run, the snippet muted, so the line
+/// "Subject · snippet" as one text run, the snippet muted, so the line
 /// truncates as a whole.
 fn subject_and_snippet(row: &MessageRow, colors: &UiColors) -> StyledText {
     let snippet = row.snippet.trim();

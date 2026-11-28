@@ -14,7 +14,7 @@ use std::fmt;
 pub enum ReauthReason {
     /// The outgoing server refused the sign-in when sending (SMTP 535):
     /// a changed password, or an OAuth2 grant without permission to send,
-    /// as Microsoft 365 accounts signed in before zmail asked for
+    /// as Microsoft 365 accounts signed in before Zmail asked for
     /// `SMTP.Send` have.
     SendRefused,
     /// The provider refused to refresh the access token (`invalid_grant`):
@@ -28,14 +28,29 @@ impl ReauthReason {
     const ALL: [ReauthReason; 2] = [ReauthReason::SendRefused, ReauthReason::GrantExpired];
 
     /// The sentence a stored message starts with. Changing it orphans
-    /// messages already stored, which then read as ordinary errors.
+    /// messages already stored, which then read as ordinary errors, so
+    /// the sentence it replaces moves to [`Self::earlier_leads`].
     fn lead(self) -> &'static str {
         match self {
             ReauthReason::SendRefused => {
-                "Sign in again to send: the mail server refused zmail's sign-in."
+                "Sign in again to send: the mail server refused Zmail's sign-in."
             }
             ReauthReason::GrantExpired => {
-                "Sign in again: the provider no longer accepts zmail's saved sign-in."
+                "Sign in again: the provider no longer accepts Zmail's saved sign-in."
+            }
+        }
+    }
+
+    /// Sentences earlier versions stored for this reason, still recognised
+    /// in outbox jobs and sync statuses written before they changed.
+    fn earlier_leads(self) -> &'static [&'static str] {
+        match self {
+            // Before #473 named the product with a capital.
+            ReauthReason::SendRefused => {
+                &["Sign in again to send: the mail server refused zmail's sign-in."]
+            }
+            ReauthReason::GrantExpired => {
+                &["Sign in again: the provider no longer accepts zmail's saved sign-in."]
             }
         }
     }
@@ -43,9 +58,11 @@ impl ReauthReason {
     /// The reason a stored error message (an outbox job's or a sync
     /// status's) records, if it is one of these failures.
     pub fn of_message(message: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|reason| message.starts_with(reason.lead()))
+        Self::ALL.into_iter().find(|reason| {
+            std::iter::once(reason.lead())
+                .chain(reason.earlier_leads().iter().copied())
+                .any(|lead| message.starts_with(lead))
+        })
     }
 }
 

@@ -155,7 +155,7 @@ fn read_server(
         AuthMethod::OAuth2
     } else {
         return Err(format!(
-            "{host} needs a sign-in method zmail doesn't support"
+            "{host} needs a sign-in method Zmail doesn't support"
         ));
     };
     let username = text("username")

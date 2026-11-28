@@ -62,6 +62,7 @@ use crate::message_list::{
 use crate::outbox_detail::{OutboxDetailEvent, OutboxDetailState, OutboxDetailView};
 use crate::pane::{Pane, dispatch_from};
 use crate::reader::{ReaderEvent, ReaderState, ReaderView};
+use crate::refusals::{plain_error, plain_error_in_full};
 use crate::sidebar::{
     OutboxStatus, SidebarEvent, SidebarHighlight, SidebarState, SidebarView, TreeNode,
 };
@@ -1973,7 +1974,7 @@ impl WorkspaceView {
                     cx,
                 );
             }),
-            Err(error) => self.show_error(error.to_string(), cx),
+            Err(error) => self.show_error(plain_error(&error), cx),
         }
     }
 
@@ -2247,7 +2248,7 @@ impl WorkspaceView {
                 .mail_actions
                 .update(cx, |actions, cx| actions.retry_outbox_job(*job_id, cx))
             {
-                self.store_error = Some(error.to_string());
+                self.store_error = Some(plain_error(&error));
             }
         }
         if let Err(error) = self.sync_service.process_outbox(None) {
@@ -2307,7 +2308,7 @@ impl WorkspaceView {
                 self.refresh_from_store(cx);
                 self.schedule_refresh(window, cx);
             }
-            Err(error) => self.store_error = Some(error.to_string()),
+            Err(error) => self.store_error = Some(plain_error(&error)),
         }
         cx.notify();
     }
@@ -2331,7 +2332,7 @@ impl WorkspaceView {
                 self.refresh_from_store(cx);
                 self.schedule_refresh(window, cx);
             }
-            Err(error) => self.show_error(format!("{error:#}"), cx),
+            Err(error) => self.show_error(plain_error_in_full(&error), cx),
         }
         cx.notify();
     }
@@ -2358,7 +2359,7 @@ impl WorkspaceView {
                 self.refresh_from_store(cx);
                 self.schedule_refresh(window, cx);
             }
-            Err(error) => self.show_error(format!("{error:#}"), cx),
+            Err(error) => self.show_error(plain_error_in_full(&error), cx),
         }
         cx.notify();
     }
@@ -3372,7 +3373,7 @@ impl WorkspaceView {
                     Ok(()) => self.toasts.update(cx, |toasts, cx| {
                         toasts.push(Toast::new("Message deleted"), cx);
                     }),
-                    Err(error) => self.show_error(error.to_string(), cx),
+                    Err(error) => self.show_error(plain_error(&error), cx),
                 }
                 self.refresh_from_store(cx);
                 cx.notify();
@@ -3404,7 +3405,7 @@ impl WorkspaceView {
                 false
             }
             Err(error) => {
-                self.show_error(error.to_string(), cx);
+                self.show_error(plain_error(&error), cx);
                 false
             }
         }

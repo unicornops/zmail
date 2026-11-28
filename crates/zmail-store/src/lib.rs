@@ -43,6 +43,7 @@ mod lock;
 mod merge;
 pub mod merge_profile;
 mod quarantine;
+mod refusal;
 mod remote_content;
 mod rotation;
 mod search;
@@ -57,6 +58,7 @@ pub use encryption::{
 pub use identities::{HiddenIdentity, IdentityLink, IdentityMergeReport};
 pub use lock::SyncLock;
 use merge_profile::{Lap, MergePhase};
+pub use refusal::Refusal;
 pub use remote_content::RemoteContentSender;
 pub use servers::{AccountServers, ServerSettings, ServersUpdated, UNSETTLED_SEND, same_mailbox};
 
@@ -4768,13 +4770,13 @@ impl LocalStore {
             .optional()?
             .with_context(|| format!("draft {draft_id} does not exist"))?;
         if matches!(draft.1, DraftState::Queued | DraftState::Sending) {
-            bail!("draft {draft_id} is already queued");
+            bail!(Refusal::DraftAlreadyQueued { draft_id });
         }
         if draft.1 == DraftState::Sent {
-            bail!("draft {draft_id} has already been sent");
+            bail!(Refusal::DraftAlreadySent { draft_id });
         }
         if draft.2.is_empty() && draft.3.is_empty() && draft.4.is_empty() {
-            bail!("draft {draft_id} has no recipients");
+            bail!(Refusal::DraftHasNoRecipients { draft_id });
         }
         // What the outbox will put in the envelope: the draft stays a
         // draft to fix, whichever frontend (or `mailto:` link) filled it.
@@ -5451,7 +5453,7 @@ impl LocalStore {
             .optional()?
             .with_context(|| format!("outbox job {job_id} does not exist"))?;
         if matches!(state, OutboxJobState::Sending | OutboxJobState::Sent) {
-            bail!("outbox job {job_id} cannot be requeued from state {state}");
+            bail!(Refusal::JobNotRetryable { job_id, state });
         }
 
         let now = utc_now_timestamp();
@@ -5845,7 +5847,7 @@ fn ensure_draft_is_editable(state: DraftState) -> Result<()> {
         state,
         DraftState::Queued | DraftState::Sending | DraftState::Sent
     ) {
-        bail!("draft cannot be modified while it is {state}");
+        bail!(Refusal::DraftNotEditable { state });
     }
     Ok(())
 }

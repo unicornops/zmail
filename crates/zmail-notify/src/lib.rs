@@ -237,7 +237,7 @@ impl<S: NotificationSink> NewMailNotifier<S> {
         recent.len() > MAX_NOTIFICATIONS_PER_MINUTE
     }
 
-    /// The body: the account, then up to three arrivals, unless
+    /// The body: the account, then up to three arrivals ("sender: subject"), unless
     /// `account_only` (over the flood cap, or content hidden).
     fn compose_body(
         &self,
@@ -256,9 +256,9 @@ impl<S: NotificationSink> NewMailNotifier<S> {
         }
         for arrival in arrivals.iter().take(MAX_SUBJECTS_PER_NOTIFICATION) {
             lines.push(format!(
-                "{} — {}",
-                notification_text(&arrival.subject),
-                notification_text(&arrival.sender)
+                "{}: {}",
+                notification_text(&arrival.sender),
+                notification_text(&arrival.subject)
             ));
         }
         if arrivals.len() > MAX_SUBJECTS_PER_NOTIFICATION {

@@ -59,6 +59,7 @@ use crate::components::{
 };
 use crate::mail_actions::MailActions;
 use crate::pane::{dispatch_from, pane_focus_indicator};
+use crate::refusals::{plain_error, send_refusal};
 use crate::styles::{
     ICON_BUTTON_SIZE, ICON_SIZE_SM, PlatformStyle, RADIUS_LG, SPACE_3, SendButtonPlacement,
     TYPE_BODY, TypeStyleExt, UiColors, rems_from_px,
@@ -444,7 +445,7 @@ impl ComposeView {
             return;
         };
         if let Err(error) = self.delete_open_draft(draft_id, cx) {
-            cx.emit(ComposeEvent::Error(error.to_string()));
+            cx.emit(ComposeEvent::Error(plain_error(&error)));
             return;
         }
         cx.emit(ComposeEvent::Discarded { draft_id });
@@ -466,7 +467,7 @@ impl ComposeView {
         match self.delete_open_draft(draft_id, cx) {
             Ok(()) => true,
             Err(error) => {
-                cx.emit(ComposeEvent::Error(error.to_string()));
+                cx.emit(ComposeEvent::Error(plain_error(&error)));
                 false
             }
         }
@@ -680,7 +681,7 @@ impl ComposeView {
             return;
         }
         if let Err(error) = self.save(cx) {
-            cx.emit(ComposeEvent::Error(error.to_string()));
+            cx.emit(ComposeEvent::Error(plain_error(&error)));
         }
     }
 
@@ -690,7 +691,7 @@ impl ComposeView {
         }
         match self.save(cx) {
             Ok(()) => cx.emit(ComposeEvent::Status("Draft saved.".to_owned())),
-            Err(error) => cx.emit(ComposeEvent::Error(error.to_string())),
+            Err(error) => cx.emit(ComposeEvent::Error(plain_error(&error))),
         }
     }
 
@@ -744,7 +745,13 @@ impl ComposeView {
         }
         self.waived_checks.clear();
         if let Err(error) = self.save(cx) {
-            cx.emit(ComposeEvent::Error(error.to_string()));
+            match send_refusal(&error) {
+                Some(problem) => {
+                    self.send_problem = Some(problem.to_owned());
+                    cx.notify();
+                }
+                None => cx.emit(ComposeEvent::Error(plain_error(&error))),
+            }
             return;
         }
         let undo_delay = self
@@ -762,9 +769,17 @@ impl ComposeView {
                 job_id,
                 undo_delay,
             }),
-            Err(error) => cx.emit(ComposeEvent::Error(format!(
-                "Couldn't queue this message to send: {error}"
-            ))),
+            // The store refused it as the draft stands (queued from another
+            // window, say): the banner says why, as Send's own checks do.
+            Err(error) => match send_refusal(&error) {
+                Some(problem) => {
+                    self.send_problem = Some(problem.to_owned());
+                    cx.notify();
+                }
+                None => cx.emit(ComposeEvent::Error(format!(
+                    "Couldn't queue this message to send: {error}"
+                ))),
+            },
         }
     }
 
@@ -909,7 +924,7 @@ impl ComposeView {
             return;
         }
         if let Err(error) = self.save(cx) {
-            cx.emit(ComposeEvent::Error(error.to_string()));
+            cx.emit(ComposeEvent::Error(plain_error(&error)));
             return;
         }
         self.attach_files(paths, cx);
@@ -929,7 +944,7 @@ impl ComposeView {
             actions.remove_draft_attachment(draft_id, attachment_id, cx)
         }) {
             Ok(()) => self.refresh_from_store(cx),
-            Err(error) => cx.emit(ComposeEvent::Error(error.to_string())),
+            Err(error) => cx.emit(ComposeEvent::Error(plain_error(&error))),
         }
     }
 
@@ -952,7 +967,7 @@ impl ComposeView {
         }
         match self.save(cx) {
             Ok(()) => self.refresh_from_store(cx),
-            Err(error) => cx.emit(ComposeEvent::Error(error.to_string())),
+            Err(error) => cx.emit(ComposeEvent::Error(plain_error(&error))),
         }
         cx.notify();
     }
