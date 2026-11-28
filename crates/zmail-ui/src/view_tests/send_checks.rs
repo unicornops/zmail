@@ -293,6 +293,34 @@ fn a_draft_already_in_the_outbox_says_so(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_draft_queued_behind_the_window_says_so_in_plain_words(cx: &mut TestAppContext) {
+    let (view, main, compose, mut w, draft_id, harness) = open_draft(
+        Draft {
+            to: &["kai@example.test"],
+            cc: &[],
+            subject: "Plans",
+            body: "Hello",
+        },
+        cx,
+    );
+    // Queued elsewhere, and the window has not caught up: the store
+    // refuses the save and the queue, and the window says why in its own
+    // words, not the store's ("draft 1 is already queued", #473).
+    harness.store.queue_draft(draft_id).expect("it queues");
+    keys("secondary-enter", &mut w);
+    assert_eq!(problem(&compose, &mut w).as_deref(), Some(ALREADY_QUEUED));
+    let toasts = compose_window_toasts(&view, main);
+    assert!(
+        toasts
+            .iter()
+            .all(|toast| !toast.contains("draft") && !toast.contains("queued")),
+        "{toasts:?}"
+    );
+    assert!(window_open(&view, main));
+    assert_eq!(outbox_len(&harness), 1);
+}
+
+#[gpui::test]
 fn closing_a_compose_window_says_the_draft_is_in_drafts(cx: &mut TestAppContext) {
     let (view, main, _compose, mut w, _, _harness) = open_draft(
         Draft {
