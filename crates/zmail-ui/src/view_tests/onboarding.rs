@@ -132,6 +132,9 @@ pub(super) struct FakeCheck {
     pub(super) failures: Mutex<Vec<CheckFailure>>,
     /// The halves tested, with the secret each was tested with.
     pub(super) tested: Mutex<Vec<(CheckPart, String)>>,
+    /// The server each test signed in to: the incoming endpoint, or the
+    /// outgoing `host:port`.
+    pub(super) servers: Mutex<Vec<String>>,
 }
 
 impl FakeCheck {
@@ -171,12 +174,26 @@ pub(super) fn fake_sign_in_check(cx: &mut VisualTestContext) -> Arc<FakeCheck> {
     let fake = Arc::new(FakeCheck::default());
     let answers = fake.clone();
     cx.update(|_, cx| {
-        cx.set_global(SignInCheck(Arc::new(move |_, secret, part| {
+        cx.set_global(SignInCheck(Arc::new(move |account, secret, part| {
             answers
                 .tested
                 .lock()
                 .expect("lock")
                 .push((part, secret.to_owned()));
+            answers.servers.lock().expect("lock").push(match part {
+                CheckPart::Incoming => account.endpoint.clone(),
+                CheckPart::Outgoing => account
+                    .outgoing
+                    .as_ref()
+                    .map(|outgoing| {
+                        format!(
+                            "{}:{}",
+                            outgoing.host.as_deref().unwrap_or_default(),
+                            outgoing.port.unwrap_or_default()
+                        )
+                    })
+                    .unwrap_or_default(),
+            });
             match answers
                 .failures
                 .lock()
@@ -777,6 +794,7 @@ fn every_onboarding_fixture_step_renders(cx: &mut TestAppContext) {
         OnboardingStep::SignInRefused,
         OnboardingStep::Colour,
         OnboardingStep::Syncing,
+        OnboardingStep::EditServers,
     ] {
         let mut app = cx.new_app();
         let (view, window_cx, _harness) = open_workspace_on(&mut app, Setup::Mail, move |_| {
@@ -795,10 +813,16 @@ fn every_onboarding_fixture_step_renders(cx: &mut TestAppContext) {
             OnboardingStep::SignInRefused => Stage::Credentials,
             OnboardingStep::Colour => Stage::Colour,
             OnboardingStep::Syncing => Stage::Syncing,
+            OnboardingStep::EditServers => Stage::Manual,
         };
         assert_eq!(stage(&setup, window_cx), expected, "{step:?}");
         if step == OnboardingStep::ManualCleartext {
             assert!(drawn("account-setup-cleartext".into(), window_cx));
+        }
+        if step == OnboardingStep::EditServers {
+            assert!(window_cx.read_entity(&setup, |setup, _| setup.editing_servers().is_some()));
+            assert!(drawn("account-setup-resets-mail".into(), window_cx));
+            assert!(drawn("account-setup-save-servers".into(), window_cx));
         }
         // Only servers outside the mail domain ask before Add account.
         let outside = step == OnboardingStep::ResultOutsideDomain;

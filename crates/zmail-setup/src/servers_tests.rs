@@ -1,0 +1,325 @@
+//! Editing a stored account's servers: the form it fills, what it asks
+//! for, which accounts can't, and saving with the keychain.
+
+use zmail_autodiscover::Security;
+use zmail_core::{
+    AuthKind, CachePolicySummary, NewAccount, NewDraft, NewIdentity, OutgoingConfig, ProtocolKind,
+    SubmissionSecurity,
+};
+use zmail_security::{InMemorySecretStore, SecretStore};
+use zmail_store::LocalStore;
+
+use super::{PASSWORD_NEEDED, ServerEdit, edit_blocker, save, sign_in_secret};
+use crate::form::AccountField;
+
+fn account(protocol: ProtocolKind, auth: AuthKind, endpoint: &str) -> NewAccount {
+    let mut outgoing = OutgoingConfig::smtp_default("smtp.example.test");
+    outgoing.port = Some(465);
+    outgoing.security = Some(SubmissionSecurity::ImplicitTls);
+    outgoing.username = Some("jane@example.test".to_owned());
+    outgoing.hello_name = "laptop.example.test".to_owned();
+    NewAccount {
+        display_name: "Jane at work".to_owned(),
+        protocol,
+        auth,
+        endpoint: endpoint.to_owned(),
+        username: "jane@example.test".to_owned(),
+        cache_policy: CachePolicySummary::performance_first(),
+        outgoing: Some(match protocol {
+            ProtocolKind::Imap => outgoing,
+            _ => OutgoingConfig::jmap_default(),
+        }),
+        identities: vec![NewIdentity {
+            display_name: "Jane".to_owned(),
+            email_address: "jane@example.test".to_owned(),
+            signature: String::new(),
+            is_primary: true,
+        }],
+    }
+}
+
+fn imap(store: &LocalStore) -> i64 {
+    store
+        .insert_account(&account(
+            ProtocolKind::Imap,
+            AuthKind::Password,
+            "imaps://imap.example.test:993",
+        ))
+        .expect("stored")
+}
+
+fn fields(errors: &[(AccountField, String)]) -> Vec<AccountField> {
+    errors.iter().map(|(field, _)| *field).collect()
+}
+
+#[test]
+fn the_form_is_filled_from_the_account_and_saves_back_unchanged() {
+    let store = LocalStore::open_ephemeral().expect("store");
+    let account_id = imap(&store);
+    let edit = ServerEdit::open(&store, account_id).expect("editable");
+    assert_eq!(edit.name, "Jane at work");
+    let form = edit.form();
+    assert_eq!(form.protocol, ProtocolKind::Imap);
+    assert_eq!(form.imap_host, "imap.example.test");
+    assert_eq!(form.imap_port, "993");
+    assert_eq!(form.imap_security, Security::Tls);
+    assert_eq!(form.imap_username, "jane@example.test");
+    assert_eq!(form.smtp_host, "smtp.example.test");
+    assert_eq!(form.smtp_port, "465");
+    assert_eq!(form.smtp_security, Security::Tls);
+    assert_eq!(form.smtp_username, "jane@example.test");
+    assert!(form.password.is_empty(), "the saved password stays saved");
+
+    assert!(
+        edit.validate(&form).is_empty(),
+        "{:?}",
+        edit.validate(&form)
+    );
+    assert!(!edit.resets_mail(&form));
+    assert!(!edit.needs_password(&form));
+    let settings = edit.settings(&form).expect("settings");
+    assert_eq!(settings, edit.servers.settings, "nothing changed");
+    assert_eq!(settings.outgoing.hello_name, "laptop.example.test");
+}
+
+#[test]
+fn a_new_port_keeps_the_saved_password_and_a_new_server_asks_for_it() {
+    let store = LocalStore::open_ephemeral().expect("store");
+    let edit = ServerEdit::open(&store, imap(&store)).expect("editable");
+
+    let mut port = edit.form();
+    port.imap_port = "1993".to_owned();
+    port.set_smtp_security(Security::StartTls);
+    assert!(edit.validate(&port).is_empty());
+    assert!(!edit.resets_mail(&port));
+    let settings = edit.settings(&port).expect("settings");
+    assert_eq!(settings.endpoint, "imaps://imap.example.test:1993");
+    assert_eq!(settings.outgoing.port, Some(587), "the usual port follows");
+    assert_eq!(
+        settings.outgoing.security,
+        Some(SubmissionSecurity::StartTls)
+    );
+
+    let mut host = edit.form();
+    host.imap_host = "imap.elsewhere.test".to_owned();
+    assert!(edit.resets_mail(&host));
+    let errors = edit.validate(&host);
+    assert_eq!(fields(&errors), [AccountField::Password]);
+    assert_eq!(errors[0].1, PASSWORD_NEEDED);
+    host.password = "new-password".to_owned();
+    assert!(edit.validate(&host).is_empty());
+
+    let mut user = edit.form();
+    user.imap_username = "jane.doe".to_owned();
+    assert!(
+        edit.resets_mail(&user),
+        "another user name may be another mailbox"
+    );
+    assert_eq!(fields(&edit.validate(&user)), [AccountField::Password]);
+
+    // A new outgoing server keeps the mail but would get the password.
+    let mut smtp = edit.form();
+    smtp.smtp_host = "smtp.elsewhere.test".to_owned();
+    assert!(!edit.resets_mail(&smtp));
+    assert_eq!(fields(&edit.validate(&smtp)), [AccountField::Password]);
+
+    let mut empty = edit.form();
+    empty.imap_username.clear();
+    assert_eq!(fields(&edit.validate(&empty)), [AccountField::ImapUsername]);
+}
+
+#[test]
+fn an_unencrypted_server_is_confirmed_again() {
+    let store = LocalStore::open_ephemeral().expect("store");
+    let account_id = store
+        .insert_account(&account(
+            ProtocolKind::Imap,
+            AuthKind::Password,
+            "imap://127.0.0.1:1143",
+        ))
+        .expect("stored");
+    let edit = ServerEdit::open(&store, account_id).expect("editable");
+    let mut form = edit.form();
+    assert_eq!(form.imap_security, Security::None);
+    assert_eq!(form.imap_port, "1143");
+    assert!(!form.allow_cleartext);
+    assert_eq!(
+        fields(&edit.validate(&form)),
+        [AccountField::AllowCleartext]
+    );
+    form.allow_cleartext = true;
+    assert!(edit.validate(&form).is_empty());
+    assert_eq!(
+        edit.settings(&form).expect("settings").endpoint,
+        "imap://127.0.0.1:1143"
+    );
+}
+
+#[test]
+fn a_jmap_account_edits_its_session_url_and_keeps_its_login() {
+    let store = LocalStore::open_ephemeral().expect("store");
+    let account_id = store
+        .insert_account(&account(
+            ProtocolKind::Jmap,
+            AuthKind::Password,
+            "https://jmap.example.test/.well-known/jmap",
+        ))
+        .expect("stored");
+    let edit = ServerEdit::open(&store, account_id).expect("editable");
+    let mut form = edit.form();
+    assert_eq!(form.protocol, ProtocolKind::Jmap);
+    assert_eq!(form.jmap_url, "https://jmap.example.test/.well-known/jmap");
+    form.jmap_url = "https://jmap.example.test:8443/.well-known/jmap".to_owned();
+    assert!(edit.validate(&form).is_empty());
+    assert!(!edit.resets_mail(&form));
+    let settings = edit.settings(&form).expect("settings");
+    assert_eq!(settings.username, "jane@example.test");
+    assert_eq!(settings.outgoing, edit.servers.settings.outgoing);
+    form.jmap_url = "https://api.elsewhere.test/jmap/session".to_owned();
+    assert!(edit.resets_mail(&form));
+}
+
+#[test]
+fn proton_and_oauth_accounts_keep_their_servers() {
+    let store = LocalStore::open_ephemeral().expect("store");
+    let proton = store
+        .create_demo_account(ProtocolKind::Proton)
+        .expect("Proton");
+    let gmail = store
+        .insert_account(&account(
+            ProtocolKind::Imap,
+            AuthKind::OAuth2,
+            "imaps://imap.gmail.com:993",
+        ))
+        .expect("Gmail");
+    store
+        .save_account_oauth2_client(gmail, "https://oauth2.googleapis.com/token", "client")
+        .expect("client");
+    let custom = store
+        .insert_account(&account(
+            ProtocolKind::Jmap,
+            AuthKind::OAuth2,
+            "https://jmap.example.test/.well-known/jmap",
+        ))
+        .expect("custom OAuth");
+    store
+        .save_account_oauth2_client(custom, "https://auth.example.test/token", "client")
+        .expect("client");
+
+    let blocker = |account_id| edit_blocker(&store, account_id).unwrap_or_default();
+    assert!(blocker(proton).starts_with("Proton Mail accounts use Proton's own servers"));
+    assert!(
+        blocker(gmail).contains("signs in to Gmail with OAuth"),
+        "{}",
+        blocker(gmail)
+    );
+    assert!(blocker(custom).contains("custom OAuth service"));
+    assert!(ServerEdit::open(&store, proton).is_err());
+    assert_eq!(edit_blocker(&store, imap(&store)), None);
+}
+
+#[test]
+fn saving_keeps_a_new_password_and_a_refusal_puts_the_old_one_back() {
+    let store = LocalStore::open_ephemeral().expect("store");
+    let secrets = InMemorySecretStore::default();
+    let account_id = imap(&store);
+    secrets
+        .set_account_secret(account_id, "old-password")
+        .expect("kept");
+    let edit = ServerEdit::open(&store, account_id).expect("editable");
+
+    // The test signs in with the saved password unless one is typed.
+    let mut form = edit.form();
+    form.imap_port = "1993".to_owned();
+    assert_eq!(
+        sign_in_secret(&secrets, account_id, &form)
+            .expect("read")
+            .as_str(),
+        "old-password"
+    );
+    let message = save(&store, &secrets, None, &edit, &form).expect("saved");
+    assert_eq!(message, "Server settings saved. Jane at work is syncing.");
+    assert_eq!(
+        secrets
+            .get_account_secret(account_id)
+            .expect("kept")
+            .as_str(),
+        "old-password"
+    );
+
+    // A new user name, with its password.
+    let edit = ServerEdit::open(&store, account_id).expect("editable");
+    let mut form = edit.form();
+    form.imap_username = "jane.doe".to_owned();
+    form.password = "new-password".to_owned();
+    assert_eq!(
+        sign_in_secret(&secrets, account_id, &form)
+            .expect("typed")
+            .as_str(),
+        "new-password"
+    );
+    let message = save(&store, &secrets, None, &edit, &form).expect("saved");
+    assert_eq!(
+        message,
+        "Server settings saved. Zmail is downloading Jane at work's mail again from the new server."
+    );
+    assert_eq!(
+        secrets
+            .get_account_secret(account_id)
+            .expect("kept")
+            .as_str(),
+        "new-password"
+    );
+    let stored = store
+        .account_servers(account_id)
+        .expect("read")
+        .expect("there");
+    assert_eq!(stored.settings.username, "jane.doe");
+    assert_eq!(stored.settings.endpoint, "imaps://imap.example.test:1993");
+
+    // The store refuses while a message is being sent: the password typed
+    // for the change doesn't stay either.
+    let identity = store.list_identities(account_id).expect("identities")[0].id;
+    let draft = store
+        .create_draft(&NewDraft {
+            account_id,
+            identity_id: identity,
+            to: vec!["kai@example.test".to_owned()],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "Hello".to_owned(),
+            body: String::new(),
+            threading: Default::default(),
+        })
+        .expect("draft");
+    store.queue_draft(draft).expect("queued");
+    store
+        .claim_due_outbox_job(Some(account_id))
+        .expect("claimed")
+        .expect("due");
+    assert!(edit_blocker(&store, account_id).is_some_and(|blocker| blocker.contains("being sent")));
+    let edit = ServerEdit {
+        servers: store
+            .account_servers(account_id)
+            .expect("read")
+            .expect("there"),
+        ..edit
+    };
+    let mut form = edit.form();
+    form.imap_host = "imap.elsewhere.test".to_owned();
+    form.password = "third-password".to_owned();
+    assert!(save(&store, &secrets, None, &edit, &form).is_err());
+    assert_eq!(
+        secrets
+            .get_account_secret(account_id)
+            .expect("kept")
+            .as_str(),
+        "new-password",
+        "the old password is back"
+    );
+    let stored = store
+        .account_servers(account_id)
+        .expect("read")
+        .expect("there");
+    assert_eq!(stored.settings.endpoint, "imaps://imap.example.test:1993");
+}

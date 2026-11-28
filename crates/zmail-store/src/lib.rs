@@ -46,6 +46,7 @@ mod quarantine;
 mod remote_content;
 mod rotation;
 mod search;
+mod servers;
 
 use connection::{StoreConnection, StoreToken};
 pub use encryption::{
@@ -57,6 +58,7 @@ pub use identities::{HiddenIdentity, IdentityLink, IdentityMergeReport};
 pub use lock::SyncLock;
 use merge_profile::{Lap, MergePhase};
 pub use remote_content::RemoteContentSender;
+pub use servers::{AccountServers, ServerSettings, ServersUpdated, same_mailbox};
 
 /// A received attachment's encrypted blob (ADR 0005), from
 /// [`LocalStore::attachment_blob`]. Its contents are only ever written out
@@ -3539,6 +3541,19 @@ impl LocalStore {
             .context("failed to commit the snapshot transaction")?;
         lap.mark(MergePhase::Commit);
         Ok(())
+    }
+
+    /// [`LocalStore::replace_account_snapshot`] for a sync that read the
+    /// account's server as `endpoint` and `username` (#469; not written
+    /// yet).
+    pub fn replace_account_snapshot_from(
+        &self,
+        account_id: i64,
+        _endpoint: &str,
+        _username: &str,
+        snapshot: &AccountSyncSnapshot,
+    ) -> Result<()> {
+        self.replace_account_snapshot(account_id, snapshot)
     }
 
     /// Stores a checkpoint in the middle of a sync, once a write it

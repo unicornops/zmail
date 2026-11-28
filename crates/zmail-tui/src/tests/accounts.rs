@@ -1367,3 +1367,312 @@ fn the_field_being_edited_stays_in_view_in_a_small_terminal() {
     let text = screen(&mut app, 40, 8);
     assert!(text.contains("Email address : jane@example.or"), "{text}");
 }
+
+// ---------------------------------------------------------------------------
+// Change → Edit server settings (#469)
+// ---------------------------------------------------------------------------
+
+/// What the fake connection test was asked: the half, the server and the
+/// secret.
+type Tested = Arc<std::sync::Mutex<Vec<(CheckPart, String, String)>>>;
+
+/// Puts a fake connection test in the app's place: it records each half
+/// and answers with `failure` for the incoming half, if any.
+fn fake_check(app: &mut App, failure: Option<zmail_setup::check::CheckFailure>) -> Tested {
+    let tested: Tested = Arc::default();
+    let record = tested.clone();
+    app.sign_in_check = crate::accounts::SignInCheck(Arc::new(move |account, secret, part| {
+        let server = match part {
+            CheckPart::Incoming => account.endpoint.clone(),
+            CheckPart::Outgoing => account
+                .outgoing
+                .as_ref()
+                .map(|outgoing| {
+                    format!(
+                        "{}:{}",
+                        outgoing.host.as_deref().unwrap_or_default(),
+                        outgoing.port.unwrap_or_default()
+                    )
+                })
+                .unwrap_or_default(),
+        };
+        record
+            .lock()
+            .expect("lock")
+            .push((part, server, secret.as_str().to_owned()));
+        let answer = match (&failure, part) {
+            (Some(failure), CheckPart::Incoming) => Err(failure.clone()),
+            _ => Ok(()),
+        };
+        Box::pin(async move { answer })
+    }));
+    tested
+}
+
+/// The subjects of an account's conversations, in every folder.
+fn subjects(store: &LocalStore, account_id: i64) -> Vec<String> {
+    store
+        .list_mailboxes(account_id)
+        .expect("mailboxes")
+        .into_iter()
+        .flat_map(|mailbox| store.list_threads(mailbox.id, 0..100).expect("threads"))
+        .map(|thread| thread.subject)
+        .collect()
+}
+
+/// From the Accounts list to Work's server settings.
+fn open_work_servers(app: &mut App) {
+    keys(app, "sa");
+    keys(app, "c");
+    assert_eq!(app.screen, Screen::EditAccount);
+    key(app, KeyCode::Down);
+    key(app, KeyCode::Down);
+    assert_eq!(
+        app.edit.as_ref().expect("changing").cursor,
+        crate::accounts::SERVERS_ROW
+    );
+    key(app, KeyCode::Enter);
+    assert_eq!(app.screen, Screen::AddAccount);
+    assert_eq!(add(app).step, Step::Servers);
+}
+
+/// Moves to `field` on the step's form and replaces its text.
+fn retype(app: &mut App, field: zmail_setup::AccountField, text: &str) {
+    let row = add(app)
+        .rows()
+        .iter()
+        .position(|row| *row == crate::accounts::Row::Field(field))
+        .expect("the field is on the form");
+    add_mut(app).focus = row;
+    control(app, 'u');
+    keys(app, text);
+}
+
+/// Enter on the step's last row.
+fn submit(app: &mut App) {
+    while add(app).focus + 1 < add(app).rows().len() {
+        key(app, KeyCode::Tab);
+    }
+    key(app, KeyCode::Enter);
+}
+
+#[test]
+fn server_settings_test_a_new_port_then_save_it_keeping_the_account_and_its_mail() {
+    let store = seeded_store();
+    let (mut app, secrets) = setup_app(store.clone(), environment(), true);
+    let work = app.accounts[0].id;
+    secrets.set_account_secret(work, PASSWORD).expect("kept");
+    let ids: Vec<i64> = app.accounts.iter().map(|account| account.id).collect();
+    let mail = subjects(&store, work);
+    assert!(!mail.is_empty());
+    let tested = fake_check(&mut app, None);
+
+    open_work_servers(&mut app);
+    {
+        let add = add(&app);
+        assert!(add.editing.is_some());
+        assert_eq!(add.form.imap_host, "mail.example.com");
+        assert_eq!(add.form.imap_port, "993");
+        assert!(
+            !add.rows().contains(&crate::accounts::Row::Protocol),
+            "the protocol stays"
+        );
+    }
+    retype(&mut app, zmail_setup::AccountField::ImapPort, "1993");
+    let text = screen(&mut app, 80, 24);
+    assert!(text.contains("Server settings for Work"), "{text}");
+    assert!(
+        !text.contains(zmail_setup::servers::RESET_TITLE),
+        "the same server keeps its mail:\n{text}"
+    );
+    assert_snapshot("edit-servers-80x24", &draw(&mut app, 80, 24));
+    submit(&mut app);
+    wait_for(&mut app, "the connection test", |app| app.add.is_none());
+
+    assert_eq!(app.screen, Screen::EditAccount, "back to Change");
+    assert_eq!(
+        tested.lock().expect("lock").as_slice(),
+        [
+            (
+                CheckPart::Incoming,
+                "imaps://mail.example.com:1993".to_owned(),
+                PASSWORD.to_owned()
+            ),
+            (
+                CheckPart::Outgoing,
+                "mail.example.com:587".to_owned(),
+                PASSWORD.to_owned()
+            ),
+        ],
+        "both servers were tested with the saved password"
+    );
+    assert_eq!(
+        store
+            .account_servers(work)
+            .expect("read")
+            .expect("there")
+            .settings
+            .endpoint,
+        "imaps://mail.example.com:1993"
+    );
+    let after: Vec<i64> = store
+        .list_accounts()
+        .expect("accounts")
+        .iter()
+        .map(|account| account.id)
+        .collect();
+    assert_eq!(after, ids, "the account keeps its id");
+    assert_eq!(subjects(&store, work), mail, "and its mail");
+    assert_eq!(
+        secrets.get_account_secret(work).expect("kept").as_str(),
+        PASSWORD
+    );
+    assert_eq!(
+        app.status.as_deref(),
+        Some("Server settings saved. Work is syncing.")
+    );
+}
+
+#[test]
+fn a_failed_server_settings_test_changes_nothing() {
+    let store = seeded_store();
+    let (mut app, secrets) = setup_app(store.clone(), environment(), true);
+    let work = app.accounts[0].id;
+    secrets.set_account_secret(work, "saved").expect("kept");
+    let before = store.account_servers(work).expect("read");
+    let mail = subjects(&store, work);
+    let tested = fake_check(
+        &mut app,
+        Some(zmail_setup::check::CheckFailure {
+            part: CheckPart::Incoming,
+            server: "mail.example.com:1993".to_owned(),
+            message: "timed out while connecting to the IMAP server".to_owned(),
+            refused: false,
+        }),
+    );
+
+    open_work_servers(&mut app);
+    retype(&mut app, zmail_setup::AccountField::ImapPort, "1993");
+    retype(&mut app, zmail_setup::AccountField::Password, PASSWORD);
+    submit(&mut app);
+    wait_for(&mut app, "the connection test", |app| {
+        app.add
+            .as_ref()
+            .is_some_and(|add| add.step != Step::Testing)
+    });
+
+    assert_eq!(
+        tested.lock().expect("lock").len(),
+        1,
+        "only the incoming half"
+    );
+    let add = add(&app);
+    assert_eq!(add.step, Step::Servers, "back to correct it");
+    let error = add.error.clone().unwrap_or_default();
+    assert!(error.starts_with("Nothing was changed. "), "{error}");
+    assert!(
+        add.errors
+            .contains_key(&zmail_setup::AccountField::ImapHost)
+    );
+    assert_eq!(store.account_servers(work).expect("read"), before);
+    assert_eq!(subjects(&store, work), mail);
+    assert_eq!(
+        secrets.get_account_secret(work).expect("kept").as_str(),
+        "saved",
+        "the password typed for the test is not kept"
+    );
+    screen(&mut app, 80, 24);
+
+    // ^C leaves without saving, back to Change.
+    control(&mut app, 'c');
+    assert_eq!(app.screen, Screen::EditAccount);
+    assert_eq!(app.status.as_deref(), Some("Server settings not changed"));
+    assert_eq!(store.account_servers(work).expect("read"), before);
+}
+
+#[test]
+fn a_new_server_needs_the_password_and_says_the_mail_downloads_again() {
+    let store = seeded_store();
+    let (mut app, secrets) = setup_app(store.clone(), environment(), true);
+    let work = app.accounts[0].id;
+    secrets.set_account_secret(work, "saved").expect("kept");
+    let tested = fake_check(&mut app, None);
+
+    open_work_servers(&mut app);
+    retype(
+        &mut app,
+        zmail_setup::AccountField::ImapHost,
+        "imap.elsewhere.example",
+    );
+    let text = screen(&mut app, 160, 48);
+    assert!(text.contains(zmail_setup::servers::RESET_TITLE), "{text}");
+    submit(&mut app);
+    assert!(
+        tested.lock().expect("lock").is_empty(),
+        "nothing was tested"
+    );
+    assert_eq!(
+        add(&app)
+            .errors
+            .get(&zmail_setup::AccountField::Password)
+            .map(String::as_str),
+        Some(zmail_setup::servers::PASSWORD_NEEDED)
+    );
+
+    keys(&mut app, PASSWORD);
+    submit(&mut app);
+    wait_for(&mut app, "the connection test", |app| app.add.is_none());
+    assert_eq!(
+        store
+            .account_servers(work)
+            .expect("read")
+            .expect("there")
+            .settings
+            .endpoint,
+        "imaps://imap.elsewhere.example:993"
+    );
+    assert!(
+        subjects(&store, work).is_empty(),
+        "the old server's mail is gone"
+    );
+    assert_eq!(
+        secrets.get_account_secret(work).expect("kept").as_str(),
+        PASSWORD
+    );
+    assert_eq!(
+        app.status.as_deref(),
+        Some("Server settings saved. Zmail is downloading Work's mail again from the new server.")
+    );
+}
+
+#[test]
+fn proton_accounts_keep_their_servers_and_say_why() {
+    let store = seeded_store();
+    let (_, proton) = seed_jmap_and_proton(&store);
+    let (mut app, _) = setup_app(store.clone(), environment(), true);
+    keys(&mut app, "sa");
+    let position = app
+        .accounts
+        .iter()
+        .position(|account| account.id == proton)
+        .expect("listed");
+    app.accounts_cursor = position;
+    keys(&mut app, "c");
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Down);
+    let text = screen(&mut app, 80, 24);
+    assert!(
+        text.contains("Edit server settings: not for this account"),
+        "{text}"
+    );
+    key(&mut app, KeyCode::Enter);
+    assert!(app.add.is_none());
+    assert_eq!(app.screen, Screen::EditAccount);
+    assert!(
+        app.status.as_deref().is_some_and(
+            |status| status.starts_with("Proton Mail accounts use Proton's own servers")
+        ),
+        "{:?}",
+        app.status
+    );
+}

@@ -197,6 +197,29 @@ impl Row {
     }
 }
 
+/// What the connection test answers, in the background.
+pub(crate) type CheckFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CheckFailure>> + Send>>;
+
+/// The connection test (#469: a seam for tests; not wired up yet).
+#[derive(Clone)]
+#[allow(dead_code)]
+pub(crate) struct SignInCheck(
+    pub(crate)  std::sync::Arc<
+        dyn Fn(zmail_core::NewAccount, zmail_security::Zeroizing<String>, CheckPart) -> CheckFuture
+            + Send
+            + Sync,
+    >,
+);
+
+impl Default for SignInCheck {
+    fn default() -> Self {
+        Self(std::sync::Arc::new(|account, secret, part| {
+            Box::pin(async move { check::check_part(&account, &secret, part).await })
+        }))
+    }
+}
+
 /// What background work reports back.
 pub enum SetupEvent {
     /// A discovery step finished.
@@ -340,6 +363,10 @@ pub struct AddAccount {
     /// (Change); `None` adds an account.
     #[cfg(feature = "proton")]
     pub again: Option<SignInAgain>,
+    /// The stored account whose server settings are edited (#469; not
+    /// written yet).
+    #[allow(dead_code)]
+    pub editing: Option<zmail_setup::servers::ServerEdit>,
 }
 
 /// Signing in to a Proton account again: the account keeps its id, its
@@ -385,6 +412,7 @@ impl AddAccount {
             proton_input: String::new(),
             #[cfg(feature = "proton")]
             again: None,
+            editing: None,
         }
     }
 
@@ -647,6 +675,10 @@ pub struct EditAccount {
 
 /// The fixed rows of Change, before the identities.
 pub const EDIT_ROWS: usize = 2;
+
+/// Change's server settings row (#469; not written yet).
+#[allow(dead_code)]
+pub const SERVERS_ROW: usize = 2;
 
 impl EditAccount {
     /// How many rows Change has.

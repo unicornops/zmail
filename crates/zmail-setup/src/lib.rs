@@ -37,6 +37,7 @@ pub mod oauth;
 #[cfg(feature = "proton")]
 pub mod proton;
 pub mod providers;
+pub mod servers;
 
 pub use accounts::{SetupServices, SyncProgress};
 pub use form::{

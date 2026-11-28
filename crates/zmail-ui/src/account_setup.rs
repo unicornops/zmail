@@ -242,6 +242,9 @@ pub enum OnboardingStep {
     Colour,
     /// The first sync of the first seeded account.
     Syncing,
+    /// Server Settings… on the first seeded account (#469; not written
+    /// yet).
+    EditServers,
 }
 
 /// What the flow tells its host.
@@ -393,6 +396,12 @@ impl AccountSetupView {
             proton: proton::ProtonFlow::default(),
             _subscriptions: subscriptions,
         }
+    }
+
+    /// The account whose servers this flow edits (#469; not written yet).
+    #[allow(dead_code)]
+    pub(crate) fn editing_servers(&self) -> Option<&zmail_setup::servers::ServerEdit> {
+        None
     }
 
     /// Sets the note shown at the top of the flow.

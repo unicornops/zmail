@@ -650,6 +650,9 @@ pub struct App {
     /// Counts Adds and their steps, so background work for one left
     /// behind is ignored.
     pub(crate) setup_generation: u64,
+    /// The connection test (#469; not wired up yet).
+    #[allow(dead_code)]
+    pub(crate) sign_in_check: crate::accounts::SignInCheck,
 
     /// The Attachment Index.
     pub(crate) attachments: Option<crate::attachments::AttachmentList>,
@@ -770,6 +773,7 @@ impl App {
             add: None,
             edit: None,
             setup_generation: 0,
+            sign_in_check: crate::accounts::SignInCheck::default(),
             attachments: None,
             save_folder: None,
             keymap: crate::keymap::UserKeymap::default(),

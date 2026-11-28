@@ -180,6 +180,8 @@ impl AccountSetupView {
                 path.push(Stage::Discovering);
                 Stage::Manual
             }
+            // Not written yet (#469).
+            OnboardingStep::EditServers => return,
             OnboardingStep::Colour | OnboardingStep::Syncing => {
                 let store = cx.global::<AccountSetupServices>().store.clone();
                 let Some(account) = store

@@ -35,6 +35,7 @@ mod cheat_sheet;
 mod compose;
 mod deletes;
 mod drafts;
+mod edit_servers;
 mod gmail_keymap;
 mod hit_targets;
 mod keyboard_controls;
