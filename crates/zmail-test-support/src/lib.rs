@@ -429,6 +429,10 @@ pub const MAIL_HARNESS_HOST: &str = "127.0.0.1";
 pub const MAIL_HARNESS_IMAP_ENDPOINT: &str = "imap://127.0.0.1:3143";
 /// Local IMAP endpoint for the CONDSTORE-capable Dovecot harness.
 pub const MAIL_HARNESS_DOVECOT_ENDPOINT: &str = "imap://127.0.0.1:3243";
+/// The same Dovecot port upgraded with STARTTLS (#225). Its certificate
+/// is the `zmail_security::tls::test_ca` one, so a test calls
+/// `test_ca::trust()` before connecting.
+pub const MAIL_HARNESS_DOVECOT_STARTTLS_ENDPOINT: &str = "imap+starttls://127.0.0.1:3243";
 /// IMAP login for the Dovecot harness account.
 pub const MAIL_HARNESS_DOVECOT_LOGIN: &str = "mailuser";
 /// Password for the Dovecot harness account.

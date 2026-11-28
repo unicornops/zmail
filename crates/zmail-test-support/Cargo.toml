@@ -42,6 +42,9 @@ zmail-tui = { path = "../zmail-tui" }
 jmap-wire = { path = "../jmap-wire" }
 # The reply tests start their drafts as both frontends do.
 zmail-actions = { path = "../zmail-actions" }
+# The STARTTLS test trusts the test CA, whose certificate the Dovecot
+# harness serves (`tls::test_ca`).
+zmail-security = { path = "../zmail-security", features = ["test-ca"] }
 
 [lints]
 workspace = true

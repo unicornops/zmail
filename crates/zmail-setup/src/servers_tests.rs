@@ -155,6 +155,99 @@ fn an_unencrypted_server_is_confirmed_again() {
     );
 }
 
+/// An account on STARTTLS opens with STARTTLS chosen and saves back
+/// unchanged; moving an account from TLS to STARTTLS on the same server
+/// keeps its mail (#225).
+#[test]
+fn a_starttls_account_edits_like_any_other() {
+    let store = LocalStore::open_ephemeral().expect("store");
+    let account_id = store
+        .insert_account(&account(
+            ProtocolKind::Imap,
+            AuthKind::Password,
+            "imap+starttls://imap.example.test:143",
+        ))
+        .expect("stored");
+    let edit = ServerEdit::open(&store, account_id).expect("editable");
+    let form = edit.form();
+    assert_eq!(form.imap_host, "imap.example.test");
+    assert_eq!(form.imap_port, "143");
+    assert_eq!(form.imap_security, Security::StartTls);
+    assert!(!form.allow_cleartext);
+    assert!(
+        edit.validate(&form).is_empty(),
+        "no cleartext opt-in: {:?}",
+        edit.validate(&form)
+    );
+    assert_eq!(
+        edit.settings(&form).expect("settings"),
+        edit.servers.settings,
+        "nothing changed"
+    );
+
+    let edit = ServerEdit::open(&store, imap(&store)).expect("editable");
+    let mut form = edit.form();
+    form.set_imap_security(Security::StartTls);
+    assert!(edit.validate(&form).is_empty());
+    assert!(!edit.resets_mail(&form), "the same server keeps its mail");
+    assert_eq!(
+        edit.settings(&form).expect("settings").endpoint,
+        "imap+starttls://imap.example.test:143"
+    );
+}
+
+/// Accounts stored before STARTTLS existed open with the choices they
+/// always had and save back byte for byte: `imap://` is still clear text
+/// (never STARTTLS), `imaps://` and a bare `host:port` are still TLS.
+#[test]
+fn accounts_stored_before_starttls_keep_their_settings() {
+    for (endpoint, host, port, security) in [
+        (
+            "imaps://imap.example.test:993",
+            "imap.example.test",
+            "993",
+            Security::Tls,
+        ),
+        (
+            "imaps://imap.example.test",
+            "imap.example.test",
+            "993",
+            Security::Tls,
+        ),
+        (
+            "imap.example.test:993",
+            "imap.example.test",
+            "993",
+            Security::Tls,
+        ),
+        ("imap://127.0.0.1:143", "127.0.0.1", "143", Security::None),
+        ("imap://127.0.0.1", "127.0.0.1", "143", Security::None),
+    ] {
+        let store = LocalStore::open_ephemeral().expect("store");
+        let account_id = store
+            .insert_account(&account(ProtocolKind::Imap, AuthKind::Password, endpoint))
+            .expect("stored");
+        let edit = ServerEdit::open(&store, account_id).expect("editable");
+        assert_eq!(
+            edit.servers.settings.endpoint, endpoint,
+            "read back as stored"
+        );
+        let mut form = edit.form();
+        assert_eq!(
+            (
+                form.imap_host.as_str(),
+                form.imap_port.as_str(),
+                form.imap_security
+            ),
+            (host, port, security),
+            "{endpoint}"
+        );
+        form.allow_cleartext = security == Security::None;
+        assert!(edit.validate(&form).is_empty(), "{endpoint}");
+        assert!(!edit.resets_mail(&form), "{endpoint}");
+    }
+}
+
 #[test]
 fn a_jmap_account_edits_its_session_url_and_keeps_its_login() {
     let store = LocalStore::open_ephemeral().expect("store");

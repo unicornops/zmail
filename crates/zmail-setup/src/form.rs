@@ -870,8 +870,9 @@ mod tests {
     use zmail_core::{AuthKind, ProtocolKind, SubmissionSecurity};
 
     use super::{
-        AccountField, AccountFormValues, AccountSetupSecret, Check, build_account_from_form,
-        oauth_secret_label, oauth_secret_placeholder, oauth_secret_required, validate_account_form,
+        AccountField, AccountFormValues, AccountSetupSecret, Check, IMAP_SECURITY,
+        build_account_from_form, oauth_secret_label, oauth_secret_placeholder,
+        oauth_secret_required, validate_account_form,
     };
 
     fn fields(errors: &[(AccountField, String)]) -> Vec<AccountField> {
@@ -950,17 +951,26 @@ mod tests {
         );
     }
 
+    /// STARTTLS is offered for IMAP, after TLS, and is not cleartext: it
+    /// needs no opt-in, and the account stores it as `imap+starttls://`
+    /// (#225).
     #[test]
-    fn imap_starttls_is_refused() {
-        let form = AccountFormValues {
-            imap_security: Security::StartTls,
-            ..imap_form()
-        };
+    fn imap_starttls_is_offered_and_needs_no_cleartext_opt_in() {
         assert_eq!(
-            fields(&validate_account_form(&form, Check::All)),
-            [AccountField::ImapSecurity]
+            IMAP_SECURITY.as_slice(),
+            [Security::Tls, Security::StartTls, Security::None].as_slice()
         );
-        assert!(build_account_from_form(&form).is_err());
+        let mut form = imap_form();
+        form.set_imap_security(Security::StartTls);
+        assert_eq!(form.imap_port, "143", "the usual port follows");
+        assert!(!form.uses_cleartext());
+        assert!(
+            validate_account_form(&form, Check::All).is_empty(),
+            "{:?}",
+            validate_account_form(&form, Check::All)
+        );
+        let (account, _) = build_account_from_form(&form).expect("valid form");
+        assert_eq!(account.endpoint, "imap+starttls://imap.example.com:143");
     }
 
     #[test]

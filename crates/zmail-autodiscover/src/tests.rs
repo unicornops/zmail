@@ -605,7 +605,7 @@ fn a_failing_step_is_reported_and_discovery_moves_on() {
 }
 
 #[test]
-fn a_starttls_only_imap_server_is_explained() {
+fn a_starttls_only_imap_server_is_used() {
     let web = Arc::new(FakeWeb::default().serve(
         AUTOCONFIG_URL,
         200,
@@ -618,15 +618,119 @@ fn a_starttls_only_imap_server_is_explained() {
         &network(&web, None, FakePorts::default()),
         |_| {},
     );
-    // SMTP alone isn't a result, but the manual form gets it.
-    assert!(discovery.result().is_none());
-    let (imap, smtp) = discovery.partial();
-    assert!(imap.is_none());
-    assert_eq!(smtp.map(|smtp| smtp.value.port), Some(587));
-    let StepOutcome::Found { note: Some(note) } = &discovery.reports()[0].outcome else {
-        panic!("the SMTP server counts as found: {:?}", discovery.reports());
+    let Some(MailSettings::ImapSmtp { imap, smtp }) = discovery.result() else {
+        panic!("expected the autoconfig settings: {:?}", discovery.result());
     };
-    assert!(note.contains("STARTTLS"), "{note}");
+    assert_eq!(
+        (imap.value.port, imap.value.security),
+        (143, Security::StartTls)
+    );
+    assert_eq!(
+        (smtp.value.port, smtp.value.security),
+        (587, Security::StartTls)
+    );
+    assert_eq!(
+        discovery.reports()[0].outcome,
+        StepOutcome::Found { note: None },
+        "nothing is skipped"
+    );
+}
+
+/// `_imaps._tcp` (implicit TLS) ranks above `_imap._tcp` (STARTTLS), as
+/// `_submissions` does above `_submission` (RFC 8314 section 5.1), and
+/// `_imap._tcp` is used when `_imaps._tcp` is missing or says "not
+/// offered".
+#[test]
+fn srv_imap_falls_back_from_imaps_to_starttls() {
+    let lookup = |imaps: Option<Vec<SrvRecord>>| {
+        let mut srv = HashMap::from([
+            (
+                "_imap._tcp.example.com".to_owned(),
+                srv("imap.example.com.", 143),
+            ),
+            (
+                "_submissions._tcp.example.com".to_owned(),
+                srv("smtp.example.com.", 465),
+            ),
+        ]);
+        if let Some(imaps) = imaps {
+            srv.insert("_imaps._tcp.example.com".to_owned(), imaps);
+        }
+        let web = Arc::new(FakeWeb::default());
+        let discovery = discover(
+            email(),
+            false,
+            &network(
+                &web,
+                Some(FakeDns {
+                    srv,
+                    mx: Vec::new(),
+                }),
+                FakePorts::default(),
+            ),
+            |_| {},
+        );
+        assert_eq!(steps_run(&discovery), [Step::DnsSrv]);
+        let Some(MailSettings::ImapSmtp { imap, .. }) = discovery.result() else {
+            panic!("expected SRV settings: {:?}", discovery.result());
+        };
+        imap
+    };
+
+    let imap = lookup(Some(srv("imap.example.com.", 993)));
+    assert_eq!((imap.value.port, imap.value.security), (993, Security::Tls));
+
+    for imaps in [None, Some(srv(".", 0))] {
+        let imap = lookup(imaps);
+        assert_eq!(
+            (imap.value.port, imap.value.security),
+            (143, Security::StartTls)
+        );
+        assert_eq!(
+            imap.source,
+            Source::DnsSrv {
+                record: "_imap._tcp.example.com".to_owned(),
+                outside_domain: false,
+            }
+        );
+    }
+}
+
+/// A STARTTLS SRV record outside the mail domain is held back and needs
+/// confirming, exactly as an `_imaps._tcp` one does (#466).
+#[test]
+fn srv_starttls_outside_the_domain_still_needs_confirmation() {
+    let dns = FakeDns {
+        srv: HashMap::from([
+            (
+                "_imap._tcp.example.com".to_owned(),
+                srv("mail.hosting.example.net.", 143),
+            ),
+            (
+                "_submissions._tcp.example.com".to_owned(),
+                srv("mail.hosting.example.net.", 465),
+            ),
+        ]),
+        mx: Vec::new(),
+    };
+    let web = Arc::new(FakeWeb::default());
+    let discovery = discover(
+        email(),
+        false,
+        &network(&web, Some(dns), FakePorts::default()),
+        |_| {},
+    );
+    assert_eq!(
+        steps_run(&discovery),
+        [Step::DnsSrv, Step::DomainAutoconfig, Step::WellKnownJmap]
+    );
+    let settings = discovery.result().expect("the SRV servers are offered");
+    let MailSettings::ImapSmtp { imap, .. } = &settings else {
+        panic!("expected IMAP and SMTP: {settings:?}");
+    };
+    assert_eq!(imap.value.security, Security::StartTls);
+    assert!(imap.source.needs_confirmation());
+    assert_eq!(settings.unconfirmed_hosts(), ["mail.hosting.example.net"]);
 }
 
 /// A resolver whose every lookup fails, as with no network or a broken

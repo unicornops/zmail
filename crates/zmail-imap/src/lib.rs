@@ -5,6 +5,8 @@ mod connection_tests;
 mod qresync;
 mod stall;
 #[cfg(test)]
+mod starttls_tests;
+#[cfg(test)]
 mod tls_tests;
 mod watch;
 

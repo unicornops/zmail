@@ -322,18 +322,45 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_starttls_for_smtp_but_not_for_imap() {
+    fn falls_back_to_starttls_for_imap_and_smtp() {
         let config = parse(include_bytes!("../fixtures/starttls-only.xml"), &email())
             .expect("fixture parses");
-        assert_eq!(config.imap, None);
+        assert_eq!(
+            config
+                .imap
+                .map(|imap| (imap.host, imap.port, imap.security)),
+            Some(("mail.example.com".into(), 143, Security::StartTls))
+        );
         assert_eq!(
             config.smtp.map(|smtp| (smtp.port, smtp.security)),
             Some((587, Security::StartTls))
         );
-        assert!(
-            config.skipped.iter().any(|note| note.contains("STARTTLS")),
-            "{:?}",
-            config.skipped
+        assert!(config.skipped.is_empty(), "{:?}", config.skipped);
+    }
+
+    /// RFC 8314 section 3: implicit TLS ranks above STARTTLS, whichever
+    /// the file lists first.
+    #[test]
+    fn prefers_implicit_tls_over_starttls_for_imap() {
+        let file = br#"<?xml version="1.0" encoding="UTF-8"?>
+<clientConfig version="1.1">
+  <emailProvider id="example.com">
+    <incomingServer type="imap">
+      <hostname>imap.example.com</hostname>
+      <port>143</port>
+      <socketType>STARTTLS</socketType>
+    </incomingServer>
+    <incomingServer type="imap">
+      <hostname>imap.example.com</hostname>
+      <port>993</port>
+      <socketType>SSL</socketType>
+    </incomingServer>
+  </emailProvider>
+</clientConfig>"#;
+        let config = parse(file, &email()).expect("parses");
+        assert_eq!(
+            config.imap.map(|imap| (imap.port, imap.security)),
+            Some((993, Security::Tls))
         );
     }
 

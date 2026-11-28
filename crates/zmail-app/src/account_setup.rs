@@ -495,6 +495,8 @@ mod tests {
             "imap://localhost:143",
             "imap://[::1]:143",
             "imaps://mail.example.com:993",
+            // STARTTLS is encrypted before anything is sent (#225).
+            "imap+starttls://mail.example.com:143",
         ] {
             validate_endpoint(ProtocolKind::Imap, endpoint, false)
                 .unwrap_or_else(|error| panic!("{endpoint}: {error:#}"));

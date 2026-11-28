@@ -155,6 +155,36 @@ mod tests {
     }
 
     #[test]
+    fn imap_falls_back_to_starttls_on_143_after_implicit_tls_on_the_same_host() {
+        let email = EmailAddress::parse("me@example.com").expect("valid address");
+        let imap = |open: &[(&'static str, u16)]| {
+            let probe = Open(open.iter().copied().collect());
+            let findings = hostname_step(&email, &probe).expect("the step never fails");
+            findings
+                .imap
+                .map(|imap| (imap.value.host, imap.value.port, imap.value.security))
+        };
+        assert_eq!(
+            imap(&[("imap.example.com", 143)]),
+            Some(("imap.example.com".to_owned(), 143, Security::StartTls))
+        );
+        // Implicit TLS on the same host first (RFC 8314).
+        assert_eq!(
+            imap(&[("imap.example.com", 143), ("imap.example.com", 993)]),
+            Some(("imap.example.com".to_owned(), 993, Security::Tls))
+        );
+        // The dedicated name first, as for SMTP.
+        assert_eq!(
+            imap(&[("imap.example.com", 143), ("mail.example.com", 993)]),
+            Some(("imap.example.com".to_owned(), 143, Security::StartTls))
+        );
+        assert_eq!(
+            imap(&[("mail.example.com", 143)]),
+            Some(("mail.example.com".to_owned(), 143, Security::StartTls))
+        );
+    }
+
+    #[test]
     fn finds_nothing_when_nothing_answers() {
         let email = EmailAddress::parse("me@example.com").expect("valid address");
         let findings = hostname_step(&email, &Open(HashSet::new())).expect("never fails");

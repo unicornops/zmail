@@ -1540,6 +1540,73 @@ fn server_settings_test_a_new_port_then_save_it_keeping_the_account_and_its_mail
     );
 }
 
+/// The IMAP security choice offers STARTTLS between TLS and None, in
+/// the server settings as in a new account; it moves the port to 143,
+/// asks for no cleartext opt-in, and is saved as `imap+starttls://`
+/// (#225).
+#[test]
+fn server_settings_move_an_account_to_starttls() {
+    let store = seeded_store();
+    let (mut app, secrets) = setup_app(store.clone(), environment(), true);
+    let work = app.accounts[0].id;
+    secrets.set_account_secret(work, PASSWORD).expect("kept");
+    let mail = subjects(&store, work);
+    let tested = fake_check(&mut app, None);
+
+    open_work_servers(&mut app);
+    let row = add(&app)
+        .rows()
+        .iter()
+        .position(|row| *row == crate::accounts::Row::ImapSecurity)
+        .expect("the IMAP security row");
+    add_mut(&mut app).focus = row;
+    keys(&mut app, " ");
+    assert_eq!(
+        add(&app).form.imap_security,
+        zmail_autodiscover::Security::StartTls
+    );
+    assert_eq!(add(&app).form.imap_port, "143", "the usual port follows");
+    assert!(
+        !add(&app).rows().contains(&crate::accounts::Row::Cleartext),
+        "STARTTLS is encrypted: no opt-in"
+    );
+    let text = screen(&mut app, 80, 24);
+    let lines: Vec<&str> = text.lines().collect();
+    let port = lines
+        .iter()
+        .position(|line| line.contains("Port : 143"))
+        .unwrap_or_else(|| panic!("the IMAP port:\n{text}"));
+    assert!(
+        lines[port + 1].contains("Security : < STARTTLS >"),
+        "{text}"
+    );
+    submit(&mut app);
+    wait_for(&mut app, "the connection test", |app| app.add.is_none());
+
+    assert_eq!(
+        tested
+            .lock()
+            .expect("lock")
+            .first()
+            .map(|(_, server, _)| server.clone()),
+        Some("imap+starttls://mail.example.com:143".to_owned())
+    );
+    assert_eq!(
+        store
+            .account_servers(work)
+            .expect("read")
+            .expect("there")
+            .settings
+            .endpoint,
+        "imap+starttls://mail.example.com:143"
+    );
+    assert_eq!(
+        subjects(&store, work),
+        mail,
+        "the same server keeps its mail"
+    );
+}
+
 #[test]
 fn a_failed_server_settings_test_changes_nothing() {
     let store = seeded_store();

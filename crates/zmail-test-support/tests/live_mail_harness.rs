@@ -27,10 +27,11 @@ use zmail_sync::{
 };
 use zmail_test_support::{
     DockerMailHarness, MAIL_HARNESS_DOVECOT_ENDPOINT, MAIL_HARNESS_DOVECOT_LOGIN,
-    MAIL_HARNESS_DOVECOT_PASSWORD, MAIL_HARNESS_HOST, MAIL_HARNESS_IMAP_ENDPOINT,
-    MAIL_HARNESS_PRELOADED_SUBJECT, MAIL_HARNESS_RECIPIENT, MAIL_HARNESS_RECIPIENT_LOGIN,
-    MAIL_HARNESS_RECIPIENT_PASSWORD, MAIL_HARNESS_SENDER, MAIL_HARNESS_SENDER_LOGIN,
-    MAIL_HARNESS_SENDER_PASSWORD, MAIL_HARNESS_SMTP_PORT, live_harness_lock,
+    MAIL_HARNESS_DOVECOT_PASSWORD, MAIL_HARNESS_DOVECOT_STARTTLS_ENDPOINT, MAIL_HARNESS_HOST,
+    MAIL_HARNESS_IMAP_ENDPOINT, MAIL_HARNESS_PRELOADED_SUBJECT, MAIL_HARNESS_RECIPIENT,
+    MAIL_HARNESS_RECIPIENT_LOGIN, MAIL_HARNESS_RECIPIENT_PASSWORD, MAIL_HARNESS_SENDER,
+    MAIL_HARNESS_SENDER_LOGIN, MAIL_HARNESS_SENDER_PASSWORD, MAIL_HARNESS_SMTP_PORT,
+    live_harness_lock,
 };
 
 #[test]
@@ -997,6 +998,80 @@ fn syncs_flags_incrementally_through_condstore() -> Result<()> {
     );
 
     harness.down()?;
+    Ok(())
+}
+
+/// IMAP over STARTTLS (#225): Dovecot on port 143 offers STARTTLS in
+/// clear text, with a certificate from the test CA, and Zmail upgrades
+/// before signing in, then syncs over the encrypted connection. The same
+/// port in clear text (`imap://`, the other Dovecot tests) keeps working.
+#[test]
+#[ignore = "requires docker compose and the Phase 2b live mail harness"]
+fn signs_in_and_syncs_over_starttls() -> Result<()> {
+    let _harness_lock = live_harness_lock();
+    let harness = DockerMailHarness::start()?;
+    zmail_security::tls::test_ca::trust();
+
+    // Before signing in, in clear text, Dovecot lists STARTTLS.
+    let mut clear = TcpStream::connect((MAIL_HARNESS_HOST, 3243))?;
+    clear.set_read_timeout(Some(Duration::from_secs(10)))?;
+    clear.write_all(b"T1 CAPABILITY\r\nT2 LOGOUT\r\n")?;
+    let mut transcript = String::new();
+    clear.read_to_string(&mut transcript)?;
+    ensure!(
+        transcript
+            .lines()
+            .filter(|line| line.contains("CAPABILITY"))
+            .any(|line| line.split_whitespace().any(|token| token == "STARTTLS")),
+        "Dovecot should offer STARTTLS on port 143: {transcript}"
+    );
+
+    let mut other_client = RawImap::connect(
+        3243,
+        MAIL_HARNESS_DOVECOT_LOGIN,
+        MAIL_HARNESS_DOVECOT_PASSWORD,
+    )?;
+    other_client.append(concat!(
+        "From: peer@example.test\r\n",
+        "Subject: STARTTLS probe\r\n",
+        "To: mailuser@example.test\r\n",
+        "Message-ID: <starttls-probe@example.test>\r\n",
+        "\r\n",
+        "Delivered before Zmail upgraded the connection.\r\n",
+    ))?;
+    other_client.command("LOGOUT")?;
+
+    let runtime = Builder::new_current_thread().enable_all().build()?;
+    runtime
+        .block_on(zmail_imap::check_sign_in(
+            MAIL_HARNESS_DOVECOT_STARTTLS_ENDPOINT,
+            MAIL_HARNESS_DOVECOT_LOGIN,
+            MAIL_HARNESS_DOVECOT_PASSWORD,
+            AuthKind::Password,
+        ))
+        .with_context(|| harness.logs("dovecot", 40))
+        .context("the connection test should sign in over STARTTLS")?;
+
+    let store = Arc::new(LocalStore::open_ephemeral()?);
+    let account_id = store.insert_account(&NewAccount {
+        endpoint: MAIL_HARNESS_DOVECOT_STARTTLS_ENDPOINT.to_owned(),
+        ..dovecot_account()
+    })?;
+    let secrets: Arc<dyn SecretStore> = InMemorySecretStore::shared();
+    secrets.set_account_secret(account_id, MAIL_HARNESS_DOVECOT_PASSWORD)?;
+    let background = BackgroundRuntime::start(2)?;
+    let sync_service = SyncService::new(background.handle().clone(), store.clone(), secrets);
+    sync_service
+        .sync_account_and_wait(account_id)
+        .with_context(|| harness.logs("dovecot", 40))?;
+    let inbox = inbox_id(&store, account_id)?;
+    ensure!(
+        store
+            .list_threads(inbox, 0..20)?
+            .iter()
+            .any(|thread| thread.subject == "STARTTLS probe"),
+        "the STARTTLS sync should bring in the appended message"
+    );
     Ok(())
 }
 

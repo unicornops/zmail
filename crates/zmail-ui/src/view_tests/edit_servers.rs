@@ -166,6 +166,58 @@ fn a_new_port_is_tested_then_saved_keeping_the_account_and_its_mail(cx: &mut Tes
     );
 }
 
+/// The IMAP security Select offers STARTTLS (#225): picking it moves the
+/// port to 143, asks for no cleartext opt-in, and saves the account as
+/// `imap+starttls://` on the same server, keeping its mail.
+#[gpui::test]
+fn starttls_is_offered_for_imap_and_saved(cx: &mut TestAppContext) {
+    let (_view, cx, harness, account_id) = open(cx);
+    let mail_before = mail(&harness);
+    let check = fake_sign_in_check(cx);
+
+    let (setup, mut window_cx) = edit_servers(account_id, cx);
+    let select = setup.read_with(&window_cx, |setup, _| setup.imap_security_select.clone());
+    select.update(&mut window_cx, |select, cx| select.pick(1, cx));
+    window_cx.run_until_parked();
+    setup.read_with(&window_cx, |setup, cx| {
+        assert_eq!(
+            setup
+                .imap_security_select
+                .read(cx)
+                .selected_label()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("STARTTLS")
+        );
+        assert_eq!(setup.form.text(AccountField::ImapPort, cx), "143");
+    });
+    assert!(
+        window_cx.debug_bounds("account-setup-cleartext").is_none(),
+        "STARTTLS is encrypted: no opt-in"
+    );
+    click("account-setup-save-servers", &mut window_cx);
+    window_cx.run_until_parked();
+
+    assert_eq!(
+        check.servers.lock().expect("lock")[0],
+        "imap+starttls://mail.example.test:143"
+    );
+    let servers = harness
+        .store
+        .account_servers(account_id)
+        .expect("read")
+        .expect("the account");
+    assert_eq!(
+        servers.settings.endpoint,
+        "imap+starttls://mail.example.test:143"
+    );
+    assert_eq!(
+        mail(&harness),
+        mail_before,
+        "the same server keeps its mail"
+    );
+}
+
 #[gpui::test]
 fn a_failed_test_changes_nothing(cx: &mut TestAppContext) {
     let (_view, cx, harness, account_id) = open(cx);
