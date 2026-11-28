@@ -33,6 +33,13 @@
 //!   stays: the identities themselves, drafts, the Outbox, address
 //!   history and remote content choices.
 //!
+//! A change that resets the mail waits while a send from the account is
+//! unconfirmed (it may have gone, [`LocalStore::has_unsettled_send`]):
+//! the Outbox settles such a send by asking the account's server whether
+//! it went, and a new server, which never saw it, would answer no and the
+//! message would go twice. A new port or security choice keeps the same
+//! server, so it is allowed. Refused with [`UNSETTLED_SEND`].
+//!
 //! A host that merely moved (`imap.old.example` renamed to
 //! `imap.new.example` for the same mailbox) is downloaded again. That
 //! costs time, never correctness; keeping the mail would bet on two
@@ -157,10 +164,12 @@ fn mailbox_location(protocol: ProtocolKind, endpoint: &str) -> String {
 }
 
 impl LocalStore {
-    /// Whether a send from the account may have gone but isn't settled
-    /// yet (not written yet).
-    pub fn has_unsettled_send(&self, _account_id: i64) -> Result<bool> {
-        Ok(false)
+    /// Whether a send from the account may have gone without Zmail
+    /// knowing (an Outbox job marked unconfirmed, not yet settled as
+    /// sent): the Outbox settles it by asking the account's server.
+    pub fn has_unsettled_send(&self, account_id: i64) -> Result<bool> {
+        let conn = self.connection()?;
+        unsettled_send(&conn, account_id)
     }
 
     /// The account's server settings, or `None` when there is no such
@@ -216,8 +225,10 @@ impl LocalStore {
     /// goes too (the module documentation lists what goes and what
     /// stays). Any failure leaves the account as it was.
     ///
-    /// Refused for a Proton account (its servers are Proton's) and while
-    /// one of the account's messages is being sent. The caller tests the
+    /// Refused for a Proton account (its servers are Proton's), while
+    /// one of the account's messages is being sent, and, for a change
+    /// that resets the mail, while a send is unconfirmed
+    /// ([`UNSETTLED_SEND`]). The caller tests the
     /// new settings first (`zmail_setup::check`).
     pub fn update_account_servers(
         &self,
@@ -262,6 +273,9 @@ impl LocalStore {
             outgoing: settings.outgoing.clone(),
         };
         let mail_reset = !same_mailbox(protocol, &before, settings);
+        if mail_reset && unsettled_send(&transaction, account_id)? {
+            bail!(UNSETTLED_SEND);
+        }
 
         let outgoing = &settings.outgoing;
         transaction
@@ -323,6 +337,18 @@ impl LocalStore {
             }
         }
     }
+}
+
+/// Whether one of the account's Outbox jobs may have been sent without
+/// Zmail knowing, and isn't settled yet.
+fn unsettled_send(conn: &rusqlite::Connection, account_id: i64) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM outbox_jobs WHERE account_id = ?1 \
+         AND send_unconfirmed = 1 AND state != ?2)",
+        params![account_id, OutboxJobState::Sent.as_str()],
+        |row| row.get(0),
+    )
+    .context("failed to look for unconfirmed sends")
 }
 
 /// Removes what an account synced from its old server (the module

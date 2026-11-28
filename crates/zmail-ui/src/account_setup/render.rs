@@ -923,6 +923,13 @@ impl AccountSetupView {
             .flex_col()
             .gap(px(SPACE_4))
             .child(heading(title, detail, colors))
+            .when_some(self.servers_blocked.clone(), |this, reason| {
+                this.child(
+                    div().debug_selector(|| "account-setup-blocked".into()).child(
+                        Banner::new("account-setup-blocked", reason).tone(BannerTone::Caution),
+                    ),
+                )
+            })
             .when(resets_mail, |this| {
                 this.child(
                     div().debug_selector(|| "account-setup-resets-mail".into()).child(

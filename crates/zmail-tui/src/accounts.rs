@@ -1405,6 +1405,7 @@ impl App {
     /// one.
     fn submit_edited_servers(&mut self) {
         let secrets = self.secrets.clone();
+        let store = self.store.clone();
         let Some(add) = self.add.as_mut() else {
             return;
         };
@@ -1419,6 +1420,10 @@ impl App {
         }
         add.errors.clear();
         add.error = None;
+        if let Some(reason) = edit.reset_blocker(&store, &add.form) {
+            add.error = Some(reason);
+            return;
+        }
         let Some(account) = add.check_account() else {
             return;
         };

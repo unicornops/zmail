@@ -15,6 +15,8 @@
 //! - [`ServerEdit::validate`] checks the server fields as adding an
 //!   account does (`Check::Servers`), and asks for the password again
 //!   when the saved one would go somewhere new ([`ServerEdit::needs_password`]).
+//! - [`ServerEdit::reset_blocker`] holds back a change that resets the
+//!   mail while a send from the account is unconfirmed.
 //! - The frontend then runs the connection test (`crate::check`) with
 //!   [`ServerEdit::check_account`] and [`sign_in_secret`], and only when
 //!   it passes calls [`save`]. A failed test saves nothing: there is no
@@ -256,9 +258,13 @@ impl ServerEdit {
         errors
     }
 
-    /// Why saving the form must wait, if it must (not written yet).
-    pub fn reset_blocker(&self, _store: &LocalStore, _form: &AccountFormValues) -> Option<String> {
-        None
+    /// Why saving the form must wait, if it must: it resets the mail
+    /// while a send from the account is unconfirmed ([`UNSETTLED_SEND`]),
+    /// which the Outbox settles by asking the old server. Checked before
+    /// the connection test; the store checks again when it saves.
+    pub fn reset_blocker(&self, store: &LocalStore, form: &AccountFormValues) -> Option<String> {
+        (self.resets_mail(form) && store.has_unsettled_send(self.account_id).unwrap_or(false))
+            .then(|| UNSETTLED_SEND.to_owned())
     }
 
     /// The account as the connection test takes it, with `settings`.

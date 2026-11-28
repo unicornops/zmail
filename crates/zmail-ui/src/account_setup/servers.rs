@@ -47,6 +47,7 @@ impl AccountSetupView {
         self.discovery = None;
         self.found = None;
         self.editing = Some(edit);
+        self.servers_blocked = None;
         self.password_with_servers = true;
         self.history.clear();
         self.stage = Stage::Manual;
@@ -77,6 +78,12 @@ impl AccountSetupView {
         let errors = edit.validate(&values);
         if !errors.is_empty() {
             self.show_errors(errors, window, cx);
+            return;
+        }
+        let store = cx.global::<AccountSetupServices>().store.clone();
+        self.servers_blocked = edit.reset_blocker(&store, &values);
+        if self.servers_blocked.is_some() {
+            cx.notify();
             return;
         }
         let settings = match edit.settings(&values) {
