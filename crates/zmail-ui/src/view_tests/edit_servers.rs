@@ -265,3 +265,61 @@ fn a_new_server_warns_that_the_mail_downloads_again_and_asks_for_the_password(
     assert!(mail(&harness).is_empty(), "the old server's mail is gone");
     assert_eq!(secret(account_id, cx).as_deref(), Some("new-password"));
 }
+
+#[gpui::test]
+fn a_new_server_waits_for_the_outbox_to_settle_an_unconfirmed_send(cx: &mut TestAppContext) {
+    let (_view, cx, harness, account_id) = open(cx);
+    let store = harness.store.clone();
+    let identity = store.list_identities(account_id).expect("identities")[0].id;
+    let draft = store
+        .create_draft(&zmail_core::NewDraft {
+            account_id,
+            identity_id: identity,
+            to: vec!["kai@example.test".to_owned()],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "Hello".to_owned(),
+            body: String::new(),
+            threading: Default::default(),
+        })
+        .expect("draft");
+    let job_id = store.queue_draft(draft).expect("queued");
+    store
+        .claim_due_outbox_job(Some(account_id))
+        .expect("claimed")
+        .expect("due");
+    store.mark_outbox_send_unconfirmed(job_id).expect("marked");
+    store
+        .record_outbox_retry(job_id, "timed out", std::time::Duration::from_secs(60))
+        .expect("retrying");
+    let before = store.account_servers(account_id).expect("read");
+    let check = fake_sign_in_check(cx);
+
+    let (setup, mut window_cx) = edit_servers(account_id, cx);
+    fill(
+        &setup,
+        AccountField::ImapHost,
+        "imap.elsewhere.test",
+        &mut window_cx,
+    );
+    fill(
+        &setup,
+        AccountField::Password,
+        "new-password",
+        &mut window_cx,
+    );
+    click("account-setup-save-servers", &mut window_cx);
+    window_cx.run_until_parked();
+
+    assert!(check.parts().is_empty(), "nothing was tested");
+    assert!(window_open(cx), "the form stays open");
+    setup.read_with(&window_cx, |setup, _| {
+        assert_eq!(
+            setup.servers_blocked.as_deref(),
+            Some(zmail_setup::servers::UNSETTLED_SEND)
+        );
+    });
+    assert!(window_cx.debug_bounds("account-setup-blocked").is_some());
+    assert_eq!(store.account_servers(account_id).expect("read"), before);
+    assert_eq!(secret(account_id, cx).as_deref(), Some(SAVED_PASSWORD));
+}

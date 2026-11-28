@@ -320,6 +320,8 @@ pub(crate) struct AccountSetupView {
     /// The stored account whose server settings the manual form edits,
     /// when it does (`servers.rs`).
     pub(crate) editing: Option<zmail_setup::servers::ServerEdit>,
+    /// Why the edited servers can't be saved yet (not written yet).
+    pub(crate) servers_blocked: Option<String>,
     /// The Proton sign-in in progress.
     #[cfg(feature = "proton")]
     pub(crate) proton: proton::ProtonFlow,
@@ -408,6 +410,7 @@ impl AccountSetupView {
             check_failure: None,
             password_with_servers: false,
             editing: None,
+            servers_blocked: None,
             #[cfg(feature = "proton")]
             proton: proton::ProtonFlow::default(),
             _subscriptions: subscriptions,

@@ -57,6 +57,10 @@ use crate::{
     outgoing_from_row, protocol_from_db, store_ui_preferences,
 };
 
+/// Why a change that resets the mail waits: a send from the account may
+/// have gone, and only the old server can tell (#469).
+pub const UNSETTLED_SEND: &str = "A message from this account may have been sent but Zmail hasn't confirmed it yet. Try again once the Outbox has settled it.";
+
 /// An account's server settings as stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountServers {
@@ -153,6 +157,12 @@ fn mailbox_location(protocol: ProtocolKind, endpoint: &str) -> String {
 }
 
 impl LocalStore {
+    /// Whether a send from the account may have gone but isn't settled
+    /// yet (not written yet).
+    pub fn has_unsettled_send(&self, _account_id: i64) -> Result<bool> {
+        Ok(false)
+    }
+
     /// The account's server settings, or `None` when there is no such
     /// account.
     pub fn account_servers(&self, account_id: i64) -> Result<Option<AccountServers>> {

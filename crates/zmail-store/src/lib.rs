@@ -58,7 +58,7 @@ pub use identities::{HiddenIdentity, IdentityLink, IdentityMergeReport};
 pub use lock::SyncLock;
 use merge_profile::{Lap, MergePhase};
 pub use remote_content::RemoteContentSender;
-pub use servers::{AccountServers, ServerSettings, ServersUpdated, same_mailbox};
+pub use servers::{AccountServers, ServerSettings, ServersUpdated, UNSETTLED_SEND, same_mailbox};
 
 /// A received attachment's encrypted blob (ADR 0005), from
 /// [`LocalStore::attachment_blob`]. Its contents are only ever written out

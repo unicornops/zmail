@@ -460,3 +460,65 @@ fn the_same_mailbox_is_the_same_host_path_and_user_name() {
     // An endpoint that can't be read is compared whole.
     assert!(!same(ProtocolKind::Imap, &imap("not a server", USERNAME)));
 }
+
+/// Queues the draft and leaves its send unconfirmed: an attempt that
+/// may have sent it, waiting to be retried (and settled first).
+fn leave_a_send_unconfirmed(store: &LocalStore, account_id: i64, draft: i64) -> i64 {
+    let job_id = store.queue_draft(draft).expect("queued");
+    store
+        .claim_due_outbox_job(Some(account_id))
+        .expect("claimed")
+        .expect("a job is due");
+    store.mark_outbox_send_unconfirmed(job_id).expect("marked");
+    store
+        .record_outbox_retry(job_id, "timed out", std::time::Duration::from_secs(60))
+        .expect("retrying");
+    job_id
+}
+
+#[test]
+fn a_reset_waits_for_an_unconfirmed_send_and_a_new_port_does_not() {
+    let (store, account_id, draft) = seeded();
+    let job_id = leave_a_send_unconfirmed(&store, account_id, draft);
+    assert!(store.has_unsettled_send(account_id).expect("read"));
+    let before = state(&store, account_id);
+
+    // A new server would settle the send against a mailbox that never
+    // saw it, and send it again.
+    let error = store
+        .update_account_servers(
+            account_id,
+            &settings("imaps://imap.elsewhere.test:993", USERNAME),
+        )
+        .expect_err("refused while a send is unconfirmed");
+    assert_eq!(error.to_string(), super::UNSETTLED_SEND);
+    assert_eq!(state(&store, account_id), before, "nothing changed");
+    assert!(
+        store
+            .update_account_servers(account_id, &settings(ENDPOINT, "jane.doe"))
+            .is_err(),
+        "a new user name too"
+    );
+
+    // The same server on another port settles it the same way.
+    let updated = store
+        .update_account_servers(
+            account_id,
+            &settings("imaps://imap.example.test:1993", USERNAME),
+        )
+        .expect("a new port is fine");
+    assert!(!updated.mail_reset);
+
+    // Once the Outbox has settled it, the server can change.
+    store.record_outbox_sent(job_id).expect("settled as sent");
+    assert!(!store.has_unsettled_send(account_id).expect("read"));
+    assert!(
+        store
+            .update_account_servers(
+                account_id,
+                &settings("imaps://imap.elsewhere.test:993", USERNAME),
+            )
+            .expect("saved")
+            .mail_reset
+    );
+}

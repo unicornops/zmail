@@ -1683,3 +1683,80 @@ fn proton_accounts_keep_their_servers_and_say_why() {
         app.status
     );
 }
+
+/// Leaves a send from `account_id` unconfirmed: it may have gone, and the
+/// Outbox will settle it before sending again.
+fn leave_a_send_unconfirmed(store: &LocalStore, account_id: i64) {
+    let identity = store.list_identities(account_id).expect("identities")[0].id;
+    let draft = store
+        .create_draft(&zmail_core::NewDraft {
+            account_id,
+            identity_id: identity,
+            to: vec!["kai@example.test".to_owned()],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "Hello".to_owned(),
+            body: String::new(),
+            threading: Default::default(),
+        })
+        .expect("draft");
+    let job_id = store.queue_draft(draft).expect("queued");
+    store
+        .claim_due_outbox_job(Some(account_id))
+        .expect("claimed")
+        .expect("due");
+    store.mark_outbox_send_unconfirmed(job_id).expect("marked");
+    store
+        .record_outbox_retry(job_id, "timed out", Duration::from_secs(60))
+        .expect("retrying");
+}
+
+#[test]
+fn a_new_server_waits_for_the_outbox_to_settle_an_unconfirmed_send() {
+    let store = seeded_store();
+    let (mut app, secrets) = setup_app(store.clone(), environment(), true);
+    let work = app.accounts[0].id;
+    secrets.set_account_secret(work, "saved").expect("kept");
+    leave_a_send_unconfirmed(&store, work);
+    let before = store.account_servers(work).expect("read");
+    let tested = fake_check(&mut app, None);
+
+    open_work_servers(&mut app);
+    retype(
+        &mut app,
+        zmail_setup::AccountField::ImapHost,
+        "imap.elsewhere.example",
+    );
+    retype(&mut app, zmail_setup::AccountField::Password, PASSWORD);
+    submit(&mut app);
+    assert!(
+        tested.lock().expect("lock").is_empty(),
+        "nothing was tested"
+    );
+    assert_eq!(add(&app).step, Step::Servers);
+    assert_eq!(
+        add(&app).error.as_deref(),
+        Some(zmail_setup::servers::UNSETTLED_SEND)
+    );
+    assert!(screen(&mut app, 80, 24).contains("may have been sent"));
+    assert_eq!(store.account_servers(work).expect("read"), before);
+
+    // A new port on the same server is fine.
+    retype(
+        &mut app,
+        zmail_setup::AccountField::ImapHost,
+        "mail.example.com",
+    );
+    retype(&mut app, zmail_setup::AccountField::ImapPort, "1993");
+    submit(&mut app);
+    wait_for(&mut app, "the connection test", |app| app.add.is_none());
+    assert_eq!(
+        store
+            .account_servers(work)
+            .expect("read")
+            .expect("there")
+            .settings
+            .endpoint,
+        "imaps://mail.example.com:1993"
+    );
+}

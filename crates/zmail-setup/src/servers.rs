@@ -30,6 +30,7 @@ use zmail_core::{
     AuthKind, CachePolicySummary, NewAccount, OutboxJobState, ProtocolKind, SubmissionSecurity,
 };
 use zmail_security::{SecretStore, Zeroizing};
+pub use zmail_store::UNSETTLED_SEND;
 use zmail_store::{AccountServers, LocalStore, ServerSettings, same_mailbox};
 use zmail_sync::SyncService;
 
@@ -253,6 +254,11 @@ impl ServerEdit {
             errors.push((AccountField::Password, PASSWORD_NEEDED.to_owned()));
         }
         errors
+    }
+
+    /// Why saving the form must wait, if it must (not written yet).
+    pub fn reset_blocker(&self, _store: &LocalStore, _form: &AccountFormValues) -> Option<String> {
+        None
     }
 
     /// The account as the connection test takes it, with `settings`.

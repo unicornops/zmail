@@ -323,3 +323,50 @@ fn saving_keeps_a_new_password_and_a_refusal_puts_the_old_one_back() {
         .expect("there");
     assert_eq!(stored.settings.endpoint, "imaps://imap.example.test:1993");
 }
+
+#[test]
+fn a_new_server_waits_until_the_outbox_has_settled_an_unconfirmed_send() {
+    let store = LocalStore::open_ephemeral().expect("store");
+    let account_id = imap(&store);
+    let edit = ServerEdit::open(&store, account_id).expect("editable");
+    let identity = store.list_identities(account_id).expect("identities")[0].id;
+    let draft = store
+        .create_draft(&NewDraft {
+            account_id,
+            identity_id: identity,
+            to: vec!["kai@example.test".to_owned()],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "Hello".to_owned(),
+            body: String::new(),
+            threading: Default::default(),
+        })
+        .expect("draft");
+    let job_id = store.queue_draft(draft).expect("queued");
+    store
+        .claim_due_outbox_job(Some(account_id))
+        .expect("claimed")
+        .expect("due");
+    store.mark_outbox_send_unconfirmed(job_id).expect("marked");
+    store
+        .record_outbox_failure(job_id, "the connection dropped")
+        .expect("failed");
+
+    let mut port = edit.form();
+    port.imap_port = "1993".to_owned();
+    assert_eq!(
+        edit.reset_blocker(&store, &port),
+        None,
+        "a new port is fine"
+    );
+    let mut host = edit.form();
+    host.imap_host = "imap.elsewhere.test".to_owned();
+    assert_eq!(
+        edit.reset_blocker(&store, &host).as_deref(),
+        Some(super::UNSETTLED_SEND)
+    );
+    assert_eq!(
+        super::UNSETTLED_SEND,
+        "A message from this account may have been sent but Zmail hasn't confirmed it yet. Try again once the Outbox has settled it."
+    );
+}
