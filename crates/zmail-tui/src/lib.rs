@@ -65,6 +65,9 @@ use zmail_core::time::HourCycle;
 use zmail_store::LocalStore;
 use zmail_sync::SyncService;
 
+/// The rows of Setup → Accounts → Change before the identities, for tests
+/// that drive the app from outside the crate.
+pub use accounts::EDIT_ROWS as CHANGE_FIXED_ROWS;
 pub use accounts::Step as AddStep;
 pub use app::{App, AppOptions, Effect, Environment};
 pub use keymap::{KEYMAP_FILE, UserKeymap};

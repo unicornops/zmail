@@ -1914,11 +1914,11 @@ fn the_identity_editor_edits_adds_and_removes_identities_on_james() -> Result<()
         network: None,
     });
 
-    // Setup → Accounts → Change, down past the sign-in and the cache
-    // budget to the alias's identity, and edit it.
+    // Setup → Accounts → Change, down past the sign-in, the cache budget
+    // and the server settings to the alias's identity, and edit it.
     tui_type(&mut app, "sa");
     tui_type(&mut app, "c");
-    for _ in 0..2 + index {
+    for _ in 0..zmail_tui::CHANGE_FIXED_ROWS + index {
         tui_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
     }
     tui_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
