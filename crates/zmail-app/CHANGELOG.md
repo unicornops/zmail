@@ -5,7 +5,7 @@
 
 ### Features
 
-* **onboarding:** sign OAuth2 accounts in and test them before saving ([#567](https://github.com/unicornops/zmail/issues/567)) ([0f0befe](https://github.com/unicornops/zmail/commit/0f0befe2ec4caedabf7cfcdfc2369ef97de9d787))
+* **onboarding:** sign OAuth2 accounts in and test them before saving ([#567](https://github.com/unicornops/zmail/issues/567)) ([0f0befe](https://github.com/unicornops/zmail/commit/0f0befe2ec4caedabf7cfcdfc2369ef97de9d787)), closes [#226](https://github.com/unicornops/zmail/issues/226)
 
 ## [0.42.0](https://github.com/unicornops/zmail/compare/v0.41.0...v0.42.0) (2026-11-28)
 
