@@ -234,7 +234,28 @@ impl Filter {
 
 #[cfg(test)]
 mod tests {
-    use super::{sanitize, sanitize_line};
+    use super::{is_unsafe, sanitize, sanitize_line};
+
+    #[test]
+    fn is_unsafe_names_what_sanitize_never_passes_through() {
+        for ch in ('\0'..='\u{3400}').chain(['\u{FEFF}', '\u{FFA0}', '\u{FFFD}', '📬']) {
+            let alone = ch.to_string();
+            assert_eq!(
+                is_unsafe(ch),
+                sanitize(&alone) != alone,
+                "U+{:04X}",
+                u32::from(ch)
+            );
+        }
+        for ch in [
+            '\u{1b}', '\u{7}', '\t', '\r', '\u{7f}', '\u{9b}', '\u{202e}', '\u{2066}',
+        ] {
+            assert!(is_unsafe(ch), "U+{:04X}", u32::from(ch));
+        }
+        for ch in ['\n', ' ', 'a', 'é', '日'] {
+            assert!(!is_unsafe(ch), "U+{:04X}", u32::from(ch));
+        }
+    }
 
     #[test]
     fn plain_text_is_kept() {

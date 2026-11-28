@@ -2202,6 +2202,468 @@ mod tests {
         }
     }
 
+    /// [`hostile_store`] with the rest of what the listing commands show,
+    /// hostile too: a draft, an outbox job that failed, and a change the
+    /// server kept refusing.
+    struct QueuedFixture {
+        store: LocalStore,
+        account_id: i64,
+        thread_id: i64,
+        draft_id: i64,
+        job_id: i64,
+        op_id: i64,
+    }
+
+    fn hostile_store_with_queues() -> QueuedFixture {
+        let (store, account_id, thread_id, _) = hostile_store();
+        let identity_id = store.list_identities(account_id).expect("identities")[0].id;
+        let draft_id = store
+            .create_draft(&NewDraft {
+                account_id,
+                identity_id,
+                to: vec![format!("Ada{HOSTILE} <ada@example.test>")],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject: format!("Re: Invoice{HOSTILE}"),
+                body: format!("Paid{HOSTILE}\nSam"),
+                threading: Default::default(),
+            })
+            .expect("a draft");
+        let job_id = store.queue_draft(draft_id).expect("queued");
+        store
+            .record_outbox_failure(job_id, format!("550 refused{HOSTILE}"))
+            .expect("the failure records");
+        store.set_thread_read(thread_id, true).expect("marked read");
+        let op_id = store
+            .list_pending_ops(account_id)
+            .expect("the queue")
+            .pop()
+            .expect("the change is queued")
+            .id;
+        store
+            .mark_pending_op_dead(op_id, format!("NO refused{HOSTILE}"))
+            .expect("dead-lettered");
+        QueuedFixture {
+            store,
+            account_id,
+            thread_id,
+            draft_id,
+            job_id,
+            op_id,
+        }
+    }
+
+    /// What a command printed with `--json`, read as a script reads it:
+    /// one JSON document on one line, with nothing in it a terminal acts
+    /// on (every control character is a `\u` escape).
+    fn json_printed(printed: Vec<u8>) -> serde_json::Value {
+        let printed = String::from_utf8(printed).expect("UTF-8");
+        assert!(!has_terminal_controls(&printed), "{printed:?}");
+        assert!(
+            printed.ends_with('\n') && printed.matches('\n').count() == 1,
+            "one line: {printed:?}"
+        );
+        serde_json::from_str(&printed).expect("one JSON document")
+    }
+
+    /// The field names of a JSON object, sorted.
+    fn fields(value: &serde_json::Value) -> Vec<&str> {
+        let mut fields: Vec<&str> = value
+            .as_object()
+            .unwrap_or_else(|| panic!("an object: {value}"))
+            .keys()
+            .map(String::as_str)
+            .collect();
+        fields.sort_unstable();
+        fields
+    }
+
+    /// Runs a listing command into a buffer.
+    fn printed(run: impl FnOnce(&mut dyn Write) -> Result<()>) -> Vec<u8> {
+        let mut out = Vec::new();
+        run(&mut out).expect("the command runs");
+        out
+    }
+
+    #[test]
+    fn every_listing_command_prints_json() {
+        let QueuedFixture {
+            store,
+            account_id,
+            thread_id,
+            draft_id,
+            job_id,
+            op_id,
+        } = hostile_store_with_queues();
+        let json = output::Format::Json;
+
+        let accounts = json_printed(printed(|out| list_accounts_in(&store, json, out)));
+        let account = &accounts.as_array().expect("a list")[0];
+        assert_eq!(
+            fields(account),
+            [
+                "display_name",
+                "endpoint",
+                "id",
+                "identity_count",
+                "protocol",
+                "sync",
+                "username"
+            ]
+        );
+        assert_eq!(account["id"], account_id);
+        assert_eq!(account["display_name"], format!("Work{HOSTILE}"));
+        assert_eq!(account["protocol"], "imap");
+        assert_eq!(account["endpoint"], "imaps://mail.example.test:993");
+        assert_eq!(account["username"], format!("user{HOSTILE}@example.test"));
+        assert_eq!(account["identity_count"], 1);
+        assert_eq!(
+            fields(&account["sync"]),
+            [
+                "detail",
+                "failure_count",
+                "last_attempt_at",
+                "last_error_at",
+                "last_error_message",
+                "last_success_at",
+                "phase"
+            ]
+        );
+        assert_eq!(account["sync"]["phase"], "idle");
+        assert_eq!(account["sync"]["detail"], "Up to date");
+
+        let mailboxes = json_printed(printed(|out| {
+            list_mailboxes_in(&store, account_id, json, out)
+        }));
+        let mailboxes = mailboxes.as_array().expect("a list");
+        assert_eq!(mailboxes.len(), 2);
+        let inbox = mailboxes
+            .iter()
+            .find(|mailbox| mailbox["role"] == "inbox")
+            .expect("the Inbox");
+        assert_eq!(
+            fields(inbox),
+            [
+                "account_id",
+                "id",
+                "name",
+                "role",
+                "total_threads",
+                "unread_threads"
+            ]
+        );
+        assert!(inbox["id"].is_i64());
+        assert_eq!(inbox["account_id"], account_id);
+        assert_eq!(inbox["name"], format!("Inbox{HOSTILE}"));
+        assert_eq!(inbox["total_threads"], 1);
+
+        let search = json_printed(printed(|out| {
+            search_threads_in(&store, account_id, "Invoice", None, json, out)
+        }));
+        assert_eq!(
+            fields(&search),
+            [
+                "account_id",
+                "hits",
+                "needs_server",
+                "query",
+                "server_search"
+            ]
+        );
+        assert_eq!(search["account_id"], account_id);
+        assert_eq!(search["query"], "Invoice");
+        assert!(search["needs_server"].is_boolean());
+        assert!(search["server_search"].is_null());
+        let hit = search["hits"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .find(|hit| hit["thread_id"] == thread_id)
+            .expect("the Inbox conversation");
+        assert_eq!(
+            fields(hit),
+            [
+                "account_id",
+                "from_server",
+                "has_attachments",
+                "is_flagged",
+                "latest_message_at",
+                "latest_sender",
+                "mailbox_id",
+                "mailbox_name",
+                "participants",
+                "preview",
+                "subject",
+                "thread_id",
+                "unread_count"
+            ]
+        );
+        assert_eq!(hit["subject"], format!("Invoice{HOSTILE}"));
+        assert_eq!(hit["mailbox_name"], format!("Inbox{HOSTILE}"));
+        assert_eq!(hit["has_attachments"], true);
+        assert_eq!(hit["from_server"], false);
+        assert_eq!(hit["latest_message_at"], "2026-11-01T09:00:00Z");
+        // Read since the fixture marked it so.
+        assert_eq!(hit["unread_count"], 0);
+        // A server search that ran is reported.
+        let report = zmail_sync::ServerSearchReport {
+            searched: true,
+            hits: 3,
+            fetched_by_sync: 2,
+            unresolved: 1,
+        };
+        let search = json_printed(printed(|out| {
+            search_threads_in(&store, account_id, "Invoice", Some(report), json, out)
+        }));
+        assert_eq!(search["needs_server"], true);
+        assert_eq!(
+            search["server_search"],
+            serde_json::json!({"hits": 3, "fetched_by_sync": 2, "unresolved": 1})
+        );
+
+        let thread = json_printed(printed(|out| read_thread_in(&store, thread_id, json, out)));
+        assert_eq!(
+            fields(&thread),
+            [
+                "has_attachments",
+                "has_remote_content",
+                "id",
+                "is_flagged",
+                "mailbox_id",
+                "mailbox_name",
+                "message_count",
+                "messages",
+                "participants",
+                "subject",
+                "unread_count"
+            ]
+        );
+        assert_eq!(thread["id"], thread_id);
+        assert_eq!(thread["subject"], format!("Invoice{HOSTILE}"));
+        assert_eq!(thread["participants"], format!("Mallory{HOSTILE}"));
+        assert_eq!(thread["message_count"], 1);
+        let message = &thread["messages"][0];
+        assert_eq!(
+            fields(message),
+            [
+                "attachments",
+                "body",
+                "has_remote_content",
+                "id",
+                "is_flagged",
+                "is_read",
+                "received_at",
+                "recipients",
+                "render_mode",
+                "reply_to",
+                "sender",
+                "subject"
+            ]
+        );
+        assert_eq!(
+            message["sender"],
+            format!("Mallory{HOSTILE} <mallory@example.test>")
+        );
+        assert!(message["reply_to"].is_null());
+        assert_eq!(message["render_mode"], "plain_text");
+        assert_eq!(message["is_read"], true);
+        // The body as stored: escapes kept (as JSON escapes), lines too.
+        assert_eq!(
+            message["body"],
+            format!("Pay now{HOSTILE}\nSecond line\u{1b}[1A")
+        );
+        let attachment = &message["attachments"][0];
+        assert_eq!(
+            fields(attachment),
+            ["content_type", "filename", "id", "size_bytes"]
+        );
+        assert_eq!(attachment["filename"], format!("report{HOSTILE}.pdf"));
+        assert_eq!(attachment["size_bytes"], 16);
+        let attachment_id = attachment["id"].as_i64().expect("an id");
+
+        let attachments = json_printed(printed(|out| {
+            list_attachments_in(&store, thread_id, json, out)
+        }));
+        assert_eq!(
+            attachments,
+            serde_json::json!([{
+                "id": attachment_id,
+                "message_id": message["id"],
+                "filename": format!("report{HOSTILE}.pdf"),
+                "content_type": format!("application/pdf{HOSTILE}"),
+                "size_bytes": 16,
+            }])
+        );
+
+        let drafts = json_printed(printed(|out| list_drafts_in(&store, None, json, out)));
+        let draft = &drafts.as_array().expect("a list")[0];
+        assert_eq!(
+            fields(draft),
+            [
+                "account_id",
+                "attachment_count",
+                "id",
+                "identity_id",
+                "identity_name",
+                "recipient_summary",
+                "state",
+                "subject",
+                "updated_at"
+            ]
+        );
+        assert_eq!(draft["id"], draft_id);
+        assert_eq!(draft["account_id"], account_id);
+        assert_eq!(draft["identity_name"], "Sam");
+        assert_eq!(draft["state"], "failed");
+        assert_eq!(draft["subject"], format!("Re: Invoice{HOSTILE}"));
+        assert_eq!(draft["attachment_count"], 0);
+
+        let draft = json_printed(printed(|out| show_draft_in(&store, draft_id, json, out)));
+        assert_eq!(
+            fields(&draft),
+            [
+                "account_id",
+                "attachments",
+                "bcc",
+                "body",
+                "cc",
+                "id",
+                "identity_email",
+                "identity_id",
+                "identity_name",
+                "last_error_message",
+                "queued_at",
+                "sent_at",
+                "state",
+                "subject",
+                "to",
+                "updated_at"
+            ]
+        );
+        assert_eq!(draft["id"], draft_id);
+        assert_eq!(draft["identity_email"], "sam@example.test");
+        assert_eq!(
+            draft["to"],
+            serde_json::json!([format!("Ada{HOSTILE} <ada@example.test>")])
+        );
+        assert_eq!(draft["cc"], serde_json::json!([]));
+        assert_eq!(draft["body"], format!("Paid{HOSTILE}\nSam"));
+        assert_eq!(draft["attachments"], serde_json::json!([]));
+        assert!(draft["sent_at"].is_null());
+
+        let jobs = json_printed(printed(|out| list_outbox_in(&store, None, json, out)));
+        assert_eq!(
+            jobs,
+            serde_json::json!([{
+                "id": job_id,
+                "draft_id": draft_id,
+                "account_id": account_id,
+                "state": "failed",
+                "attempt_count": jobs[0]["attempt_count"],
+                "next_attempt_at": null,
+                "last_error_message": format!("550 refused{HOSTILE}"),
+            }])
+        );
+        assert!(jobs[0]["attempt_count"].is_u64());
+
+        let ops = json_printed(printed(|out| {
+            list_dead_ops_in(&store, Some(account_id), json, out)
+        }));
+        let op = &ops.as_array().expect("a list")[0];
+        assert_eq!(
+            fields(op),
+            [
+                "account_id",
+                "attempts",
+                "id",
+                "kind",
+                "last_error",
+                "remote_id",
+                "source_mailbox",
+                "target_mailbox"
+            ]
+        );
+        assert_eq!(op["id"], op_id);
+        assert_eq!(op["kind"], "mark_read");
+        assert_eq!(op["source_mailbox"], format!("Inbox{HOSTILE}"));
+        assert!(op["target_mailbox"].is_null());
+        assert_eq!(op["last_error"], format!("NO refused{HOSTILE}"));
+        // Every account's, with no ACCOUNT.
+        let all = json_printed(printed(|out| list_dead_ops_in(&store, None, json, out)));
+        assert_eq!(&all, &ops);
+    }
+
+    #[test]
+    fn json_escapes_what_a_terminal_would_act_on() {
+        let QueuedFixture {
+            store, thread_id, ..
+        } = hostile_store_with_queues();
+        let mut raw = printed(|out| read_thread_in(&store, thread_id, output::Format::Json, out));
+        raw.extend(printed(|out| {
+            list_accounts_in(&store, output::Format::Json, out)
+        }));
+        let raw = String::from_utf8(raw).expect("UTF-8");
+        assert!(!has_terminal_controls(&raw), "{raw:?}");
+        // ESC, BEL, the 8-bit CSI and the right-to-left override, each as
+        // a `\u` escape.
+        for escape in ["\\u001b]52;c;", "\\u0007", "\\u009b31m", "\\u202e"] {
+            assert!(raw.contains(escape), "{escape} in {raw}");
+        }
+    }
+
+    #[test]
+    fn json_on_an_empty_store_is_empty_lists() {
+        let store = LocalStore::open_ephemeral().expect("the store opens");
+        let json = output::Format::Json;
+        let empty = serde_json::json!([]);
+        assert_eq!(
+            json_printed(printed(|out| list_accounts_in(&store, json, out))),
+            empty
+        );
+        assert_eq!(
+            json_printed(printed(|out| list_drafts_in(&store, None, json, out))),
+            empty
+        );
+        assert_eq!(
+            json_printed(printed(|out| list_outbox_in(&store, None, json, out))),
+            empty
+        );
+        assert_eq!(
+            json_printed(printed(|out| list_dead_ops_in(&store, None, json, out))),
+            empty
+        );
+        // The text says so in words instead.
+        let text = printed(|out| list_accounts_in(&store, output::Format::Text, out));
+        assert!(
+            String::from_utf8(text)
+                .expect("UTF-8")
+                .starts_with("No accounts yet")
+        );
+    }
+
+    #[test]
+    fn a_failed_command_with_json_says_why_in_json() {
+        let (store, ..) = hostile_store();
+        let mut out = Vec::new();
+        let error = read_thread_in(&store, 99_999, output::Format::Json, &mut out)
+            .expect_err("no such thread");
+        assert!(out.is_empty(), "nothing on standard output");
+        let mut stderr = Vec::new();
+        output::json::write_error(&mut stderr, &error).expect("it prints");
+        assert_eq!(
+            json_printed(stderr),
+            serde_json::json!({"error": "thread 99999 does not exist"})
+        );
+        // The chain on one line, its hostile text escaped like the rest.
+        let error = anyhow::anyhow!("NO [ALERT] {HOSTILE}").context("the server refused");
+        let mut stderr = Vec::new();
+        output::json::write_error(&mut stderr, &error).expect("it prints");
+        assert_eq!(
+            json_printed(stderr),
+            serde_json::json!({"error": format!("the server refused: NO [ALERT] {HOSTILE}")})
+        );
+    }
+
     #[test]
     fn save_attachment_never_replaces_a_file_unless_asked() {
         let (store, _, thread_id, _) = hostile_store();
