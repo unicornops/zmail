@@ -39,6 +39,18 @@ fn shown_job(view: &Entity<WorkspaceView>, cx: &mut VisualTestContext) -> Option
     })
 }
 
+/// Waits until the send attempts the workspace started have been tried.
+/// Retry Now hands the message to the sync service, whose attempt runs on
+/// its own runtime thread and records how it went (here a retry later, as
+/// the test account has no password). Until then the store can still
+/// change under the test.
+fn settle_sends(view: &Entity<WorkspaceView>, cx: &mut VisualTestContext) {
+    let sync = cx.read_entity(view, |view, _| view.sync_service.clone());
+    sync.process_outbox_and_wait(None)
+        .expect("the send attempts settle");
+    refresh(view, cx);
+}
+
 fn delete_question(view: &Entity<WorkspaceView>, cx: &mut VisualTestContext) -> Option<bool> {
     cx.update(|window, cx| {
         view.read(cx)
@@ -109,11 +121,16 @@ fn the_outbox_detail_shows_the_error_and_retries_edits_and_deletes(cx: &mut Test
     show_outbox(&view, cx);
     assert!(cx.debug_bounds("outbox-detail-error").is_some());
 
-    // Retry Now requeues it.
+    // Retry Now requeues it and starts sending, which fails for now and
+    // schedules another attempt.
     click("outbox-detail-retry", cx);
     assert_ne!(job_state(&view, job, cx), Some(OutboxJobState::Failed));
+    settle_sends(&view, cx);
+    assert_eq!(job_state(&view, job, cx), Some(OutboxJobState::Retrying));
 
-    // Edit opens a failed message in a compose window.
+    // Edit opens a failed message in a compose window. The attempt above
+    // has been recorded, so nothing overwrites this failure (a message
+    // waiting for a retry offers neither Edit nor Delete).
     harness
         .store
         .record_outbox_failure(job, "550 mailbox unavailable")
