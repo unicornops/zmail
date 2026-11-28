@@ -4,6 +4,8 @@
 //! first, as ADR 0007 requires of the terminal UI: an escape sequence in a
 //! subject must not rewrite the screen, set the title or write the
 //! clipboard when `zmail-app read` prints it.
+//!
+//! [`json`] prints the same for scripts, with `--json`.
 
 use std::io::{self, Write};
 
@@ -12,6 +14,17 @@ use zmail_core::{
     SearchHit, ThreadView,
 };
 use zmail_security::terminal::{sanitize, sanitize_line};
+
+pub(crate) mod json;
+
+/// How a listing command prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Format {
+    /// Lines for a person, filtered for the terminal.
+    Text,
+    /// One JSON document for a script (`--json`).
+    Json,
+}
 
 /// A one-line field, safe for the terminal.
 pub(crate) fn line(text: &str) -> String {

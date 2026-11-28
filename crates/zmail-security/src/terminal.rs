@@ -40,6 +40,14 @@ const BEL: char = '\u{07}';
 /// String Terminator, the 8-bit form of `ESC \`.
 const ST: char = '\u{9C}';
 
+/// Whether a terminal could act on `ch`, or it hides text: every control
+/// character but newline (C0, DEL and C1) and the invisible format
+/// characters listed above. [`sanitize`] never passes one through as it
+/// is; a writer that keeps text as it is (the CLI's JSON) escapes them.
+pub fn is_unsafe(ch: char) -> bool {
+    (ch.is_control() && ch != '\n') || is_invisible_format_char(ch)
+}
+
 /// Returns `text` with every control character and escape sequence
 /// removed, safe to write to a terminal. Newlines are kept; see the
 /// module documentation for everything else.

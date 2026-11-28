@@ -19,10 +19,10 @@ $ echo $?
 2
 ```
 
-The help of Zmail 0.44.0, `zmail-app --help`:
+The help of Zmail 0.44.1, `zmail-app --help`:
 
 ```text
-Zmail 0.44.0: email on the desktop and in the terminal.
+Zmail 0.44.1: email on the desktop and in the terminal.
 
 Usage: zmail-app [COMMAND] [ARGUMENTS] [OPTIONS]
 With no command, zmail-app opens the desktop app.
@@ -91,7 +91,43 @@ Only one Zmail process syncs a store at a time. While the desktop app or
 and send, retry-outbox, compose, add-imap, add-jmap and empty-trash do their
 part and leave the syncing and sending to that Zmail. --force runs them
 here anyway, beside it.
+
+--json prints one JSON document for scripts, and an error as JSON on
+standard error. The commands that take it: mailboxes, search, read,
+attachments, drafts, draft, outbox, list-accounts, dead-ops. Its format is
+unstable while Zmail is alpha.
 ```
+
+## JSON for scripts
+
+> **Unstable while Zmail is alpha.** Fields may still be added, renamed or removed between releases.
+
+`--json` makes the commands that list or print what the store holds print one JSON document instead of text: `list-accounts`, `mailboxes`, `search`, `read`, `attachments`, `drafts`, `draft`, `outbox` and `dead-ops`. `zmail-app COMMAND --help` lists it for each of them. Any other command refuses it as a usage error (exit status 2).
+
+```bash
+zmail-app list-accounts --json | jq '.[] | {id, display_name}'
+zmail-app search 1 invoice --json | jq '.hits[].thread_id'
+zmail-app read 42 --json | jq -r '.messages[].body'
+```
+
+- **One document a run**, on one line and followed by a newline: an array for a list (`[]` when there is nothing to list), an object for `search`, `read` and `draft`. The sentences the text output prints, such as "No drafts found.", are left out.
+- **Fields** are snake_case. Ids and counts are numbers; times are strings, as stored; a value that can be missing is `null`, never left out.
+- **Strings are as stored**, not filtered as the text output is: a subject is the one the server sent. Every control character, and every character a terminal hides text with (a right-to-left override, a zero-width space), is written as a `\u` escape, so the document itself is safe to print to a terminal. A string decoded from it is not: filter it before printing it raw.
+- **Errors** keep their exit status (1) and print `{"error": "…"}` on standard error, with the error's whole chain on one line. A usage error is still text, with status 2. Notes that are not errors, such as the one when the store is first encrypted, still go to standard error as text.
+
+What each command prints:
+
+| Command | Document | Fields |
+| --- | --- | --- |
+| `list-accounts` | array of accounts | `id`, `display_name`, `protocol` (`imap`, `jmap` or `proton`), `endpoint`, `username`, `identity_count`, `sync`: an object of `phase` (`idle`, `connecting`, `discovering`, `syncing`, `backoff` or `failed`), `detail`, `last_attempt_at`, `last_success_at`, `last_error_at`, `last_error_message` and `failure_count` |
+| `mailboxes ACCOUNT` | array of mailboxes | `id`, `account_id`, `name` (the full path, as `move` takes it), `role` (`inbox`, `drafts`, `sent`, `archive`, `junk`, `trash` or `null`), `total_threads`, `unread_threads` |
+| `search ACCOUNT QUERY...` | object | `account_id`, `query`, `needs_server` (whether the local index alone may miss mail for the query), `server_search` (`null`, or the `hits`, `fetched_by_sync` and `unresolved` counts of a server search that ran), `hits`: an array of `thread_id`, `account_id`, `mailbox_id`, `mailbox_name`, `subject`, `latest_sender`, `participants`, `preview`, `unread_count`, `is_flagged`, `has_attachments`, `latest_message_at`, `from_server` |
+| `read THREAD` | object | `id`, `mailbox_id`, `mailbox_name`, `subject`, `participants`, `message_count`, `unread_count`, `is_flagged`, `has_attachments`, `has_remote_content`, `messages`: an array, oldest first, of `id`, `sender`, `reply_to`, `recipients`, `subject`, `received_at`, `is_read`, `is_flagged`, `has_remote_content`, `render_mode` (`plain_text`, `sanitized_html` or `preview_only`), `body` (the text `read` prints) and `attachments` (`id`, `filename`, `content_type`, `size_bytes`) |
+| `attachments THREAD` | array of attachments | `id`, `message_id`, `filename`, `content_type`, `size_bytes` |
+| `drafts [ACCOUNT]` | array of drafts | `id`, `account_id`, `identity_id`, `identity_name`, `state` (`editing`, `queued`, `sending`, `sent` or `failed`), `subject`, `recipient_summary`, `attachment_count`, `updated_at` |
+| `draft DRAFT` | object | `id`, `account_id`, `identity_id`, `identity_name`, `identity_email`, `state`, `to`, `cc`, `bcc` (arrays of addresses), `subject`, `body`, `updated_at`, `queued_at`, `sent_at`, `last_error_message`, `attachments` (`id`, `filename`, `content_type`, `size_bytes`) |
+| `outbox [ACCOUNT]` | array of jobs | `id`, `draft_id`, `account_id`, `state` (`queued`, `sending`, `retrying`, `sent` or `failed`), `attempt_count`, `next_attempt_at`, `last_error_message` |
+| `dead-ops [ACCOUNT]` | array of refused changes | `id` (as `retry-op` and `discard-op` take it), `account_id`, `kind` (`mark_read`, `mark_unread`, `set_flagged`, `clear_flagged`, `move` or `destroy`), `remote_id`, `source_mailbox`, `target_mailbox`, `attempts`, `last_error` |
 
 ## Accounts
 

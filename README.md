@@ -137,6 +137,13 @@ zmail-app attachments 42
 zmail-app save-attachment 12 ~/Downloads --overwrite
 ```
 
+**For scripts.** `--json` prints one JSON document instead of text, for `list-accounts`, `mailboxes`, `search`, `read`, `attachments`, `drafts`, `draft`, `outbox` and `dead-ops`; other commands refuse it as a usage error. Fields are snake_case and ids are numbers; strings are as stored, with every control character written as a `\u` escape, so the output is safe in a terminal. A failed command still exits with status 1 and prints `{"error": "…"}` on standard error. The format is unstable while Zmail is alpha; [JSON for scripts](./docs/cli.md#json-for-scripts) lists each command's fields.
+
+```bash
+zmail-app list-accounts --json | jq '.[] | {id, display_name}'
+zmail-app search 1 invoice --json | jq '.hits[].thread_id'
+```
+
 **Test servers.** `launch-imap-fixture` opens the window on a test IMAP server with nothing saved. It reads the password from the `ZMAIL_FIXTURE_SECRET` environment variable, or else from standard input, never from the command line:
 
 ```bash

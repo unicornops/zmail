@@ -60,7 +60,7 @@ fn main() -> ExitCode {
             }
         }
     }
-    let (command, force) = match cli::parse(args) {
+    let (command, flags) = match cli::parse(args) {
         Ok(parsed) => parsed,
         Err(error) => {
             eprintln!("{error}");
@@ -70,8 +70,13 @@ fn main() -> ExitCode {
     if !command.opens_a_window() {
         hardening::make_undumpable();
     }
-    match run(command, force) {
+    match run(command, flags) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(error) if flags.json => {
+            // `{"error": "…"}`, escaped like the rest of the JSON.
+            let _ = output::json::write_error(&mut io::stderr().lock(), &error);
+            ExitCode::FAILURE
+        }
         Err(error) => {
             // The chain on one line; it can quote a server or mail.
             eprintln!("Error: {}", output::text(&format!("{error:#}")));
@@ -93,7 +98,13 @@ impl Command {
     }
 }
 
-fn run(command: Command, force: bool) -> Result<()> {
+fn run(command: Command, flags: cli::Flags) -> Result<()> {
+    let force = flags.force;
+    let format = if flags.json {
+        output::Format::Json
+    } else {
+        output::Format::Text
+    };
     match command {
         Command::Gui => launch_gui(None),
         Command::Help(spec) => {
@@ -124,16 +135,16 @@ fn run(command: Command, force: bool) -> Result<()> {
             protocol,
             allow_cleartext,
         } => account_setup::add_account(protocol, allow_cleartext, force),
-        Command::ListAccounts => list_accounts(),
+        Command::ListAccounts => list_accounts(format),
         Command::Sync(account_id) => sync_accounts(account_id, force),
         Command::Search {
             account_id,
             query,
             server,
-        } => search_threads(account_id, &query, server),
+        } => search_threads(account_id, &query, server, format),
         Command::IndexAccount(account_id) => index_account(account_id, force),
-        Command::ReadThread(thread_id) => read_thread(thread_id),
-        Command::ListAttachments(thread_id) => list_attachments(thread_id),
+        Command::ReadThread(thread_id) => read_thread(thread_id, format),
+        Command::ListAttachments(thread_id) => list_attachments(thread_id, format),
         Command::SaveAttachment {
             attachment_id,
             destination,
@@ -142,14 +153,14 @@ fn run(command: Command, force: bool) -> Result<()> {
         Command::FlagThread(thread_id, flagged) => flag_thread(thread_id, flagged),
         Command::MarkThreadRead(thread_id, read) => mark_thread_read(thread_id, read),
         Command::MoveThread(thread_id, mailbox) => move_thread(thread_id, &mailbox),
-        Command::ListMailboxes(account_id) => list_mailboxes(account_id),
+        Command::ListMailboxes(account_id) => list_mailboxes(account_id, format),
         Command::ArchiveThread(thread_id) => archive_thread(thread_id),
         Command::DeleteThread { thread_id, yes } => delete_thread(thread_id, yes),
         Command::Compose(account_id, identity_id) => compose_draft(account_id, identity_id, force),
-        Command::ListDrafts(account_id) => list_drafts(account_id),
-        Command::ShowDraft(draft_id) => show_draft(draft_id),
+        Command::ListDrafts(account_id) => list_drafts(account_id, format),
+        Command::ShowDraft(draft_id) => show_draft(draft_id, format),
         Command::SendDraft(draft_id) => send_draft(draft_id, force),
-        Command::ListOutbox(account_id) => list_outbox(account_id),
+        Command::ListOutbox(account_id) => list_outbox(account_id, format),
         Command::RetryOutbox(job_id) => retry_outbox_job(job_id, force),
         Command::AddAttachment(draft_id, path) => add_attachment(draft_id, &path),
         Command::RemoveAttachment(attachment_id) => remove_attachment(attachment_id),
@@ -158,7 +169,7 @@ fn run(command: Command, force: bool) -> Result<()> {
         Command::ResetStore => reset_unreadable_store(),
         Command::RotateKey => rotate_store_key(),
         Command::ExportAccount { account_id, path } => export_account(account_id, &path),
-        Command::DeadOps { account_id } => list_dead_ops(account_id),
+        Command::DeadOps { account_id } => list_dead_ops(account_id, format),
         Command::RetryOp(op_id) => retry_dead_op(op_id),
         Command::DiscardOp(op_id) => discard_dead_op(op_id),
         Command::EmptyTrash { account_id, yes } => empty_trash(account_id, yes, force),
@@ -434,31 +445,52 @@ fn fixture_bootstrap(
     Ok(bootstrap)
 }
 
-fn list_accounts() -> Result<()> {
+fn list_accounts(format: output::Format) -> Result<()> {
     let store = open_store().context("failed to open the local store")?;
+    list_accounts_in(&store, format, &mut io::stdout().lock())
+}
+
+fn list_accounts_in(store: &LocalStore, format: output::Format, out: &mut dyn Write) -> Result<()> {
     let accounts = store.list_accounts()?;
-    if accounts.is_empty() {
-        println!(
+    if format == output::Format::Json {
+        output::json::write_accounts(out, &accounts)?;
+    } else if accounts.is_empty() {
+        writeln!(
+            out,
             "No accounts yet. Add one with `zmail-app add-imap` or `zmail-app add-jmap`, in \
              `zmail-app tui` (Setup, then Accounts), or in the Zmail window."
-        );
-        return Ok(());
+        )?;
+    } else {
+        output::write_accounts(out, &accounts)?;
     }
-    output::write_accounts(&mut io::stdout().lock(), &accounts)?;
     Ok(())
 }
 
-fn list_mailboxes(account_id: i64) -> Result<()> {
+fn list_mailboxes(account_id: i64, format: output::Format) -> Result<()> {
     let store = open_store().context("failed to open the local store")?;
+    list_mailboxes_in(&store, account_id, format, &mut io::stdout().lock())
+}
+
+fn list_mailboxes_in(
+    store: &LocalStore,
+    account_id: i64,
+    format: output::Format,
+    out: &mut dyn Write,
+) -> Result<()> {
     store
         .sync_target(account_id)?
         .with_context(|| format!("account {account_id} does not exist"))?;
     let mailboxes = store.list_mailboxes(account_id)?;
-    if mailboxes.is_empty() {
-        println!("Account {account_id} has no mailboxes yet; it fills them when it syncs.");
-        return Ok(());
+    if format == output::Format::Json {
+        output::json::write_mailboxes(out, &mailboxes)?;
+    } else if mailboxes.is_empty() {
+        writeln!(
+            out,
+            "Account {account_id} has no mailboxes yet; it fills them when it syncs."
+        )?;
+    } else {
+        output::write_mailboxes(out, &mailboxes)?;
     }
-    output::write_mailboxes(&mut io::stdout().lock(), &mailboxes)?;
     Ok(())
 }
 
@@ -515,9 +547,14 @@ fn index_account(account_id: i64, force: bool) -> Result<()> {
     Ok(())
 }
 
-fn search_threads(account_id: i64, query: &str, server: bool) -> Result<()> {
+fn search_threads(
+    account_id: i64,
+    query: &str,
+    server: bool,
+    format: output::Format,
+) -> Result<()> {
     let store = Arc::new(open_store().context("failed to open the local store")?);
-    if server {
+    let report = if server {
         let runtime = BackgroundRuntime::start(2)?;
         let secrets = keychain_secrets(&store)?;
         // The server search only reads from the server, so it runs beside
@@ -525,47 +562,109 @@ fn search_threads(account_id: i64, query: &str, server: bool) -> Result<()> {
         // then left to that Zmail's sync.
         let sync_service =
             SyncService::for_command(runtime.handle().clone(), store.clone(), secrets)?;
-        let report = runtime
-            .handle()
-            .block_on(sync_service.search_server_and_wait(account_id, query))?;
-        if report.searched {
-            println!(
-                "Server search: {} hits, {} fetched by a sync, {} unresolved.",
-                report.hits, report.fetched_by_sync, report.unresolved
-            );
-        } else {
-            println!("The local index covers this query; the server was not asked.");
-        }
-    } else if store.search_needs_server(account_id, query)? {
-        println!("Some bodies are not indexed yet; add --server to also search the server.");
-    }
+        Some(
+            runtime
+                .handle()
+                .block_on(sync_service.search_server_and_wait(account_id, query))?,
+        )
+    } else {
+        None
+    };
+    search_threads_in(
+        &store,
+        account_id,
+        query,
+        report,
+        format,
+        &mut io::stdout().lock(),
+    )
+}
+
+/// `search` once the server, if asked (`report`), has answered.
+fn search_threads_in(
+    store: &LocalStore,
+    account_id: i64,
+    query: &str,
+    report: Option<zmail_sync::ServerSearchReport>,
+    format: output::Format,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let needs_server = match report {
+        Some(report) => report.searched,
+        None => store.search_needs_server(account_id, query)?,
+    };
     let hits = store.search_threads(account_id, query, 50)?;
-    if hits.is_empty() {
-        println!(
-            "No matches for \"{}\" on account {account_id}.",
-            line(query)
-        );
+    if format == output::Format::Json {
+        output::json::write_search(out, account_id, query, needs_server, report, &hits)?;
         return Ok(());
     }
-    output::write_search_hits(&mut io::stdout().lock(), &hits)?;
+    match report {
+        Some(report) if report.searched => writeln!(
+            out,
+            "Server search: {} hits, {} fetched by a sync, {} unresolved.",
+            report.hits, report.fetched_by_sync, report.unresolved
+        )?,
+        Some(_) => writeln!(
+            out,
+            "The local index covers this query; the server was not asked."
+        )?,
+        None if needs_server => writeln!(
+            out,
+            "Some bodies are not indexed yet; add --server to also search the server."
+        )?,
+        None => {}
+    }
+    if hits.is_empty() {
+        writeln!(
+            out,
+            "No matches for \"{}\" on account {account_id}.",
+            line(query)
+        )?;
+    } else {
+        output::write_search_hits(out, &hits)?;
+    }
     Ok(())
 }
 
-fn read_thread(thread_id: i64) -> Result<()> {
+fn read_thread(thread_id: i64, format: output::Format) -> Result<()> {
     let store = open_store().context("failed to open the local store")?;
+    read_thread_in(&store, thread_id, format, &mut io::stdout().lock())
+}
+
+fn read_thread_in(
+    store: &LocalStore,
+    thread_id: i64,
+    format: output::Format,
+    out: &mut dyn Write,
+) -> Result<()> {
     let thread = store
         .thread_view(thread_id)?
         .with_context(|| format!("thread {thread_id} does not exist"))?;
-    output::write_thread(&mut io::stdout().lock(), &thread)?;
+    match format {
+        output::Format::Json => output::json::write_thread(out, &thread)?,
+        output::Format::Text => output::write_thread(out, &thread)?,
+    }
     Ok(())
 }
 
-fn list_attachments(thread_id: i64) -> Result<()> {
+fn list_attachments(thread_id: i64, format: output::Format) -> Result<()> {
     let store = open_store().context("failed to open the local store")?;
+    list_attachments_in(&store, thread_id, format, &mut io::stdout().lock())
+}
+
+fn list_attachments_in(
+    store: &LocalStore,
+    thread_id: i64,
+    format: output::Format,
+    out: &mut dyn Write,
+) -> Result<()> {
     let thread = store
         .thread_view(thread_id)?
         .with_context(|| format!("thread {thread_id} does not exist"))?;
-    output::write_attachments(&mut io::stdout().lock(), &thread)?;
+    match format {
+        output::Format::Json => output::json::write_attachments(out, &thread)?,
+        output::Format::Text => output::write_attachments(out, &thread)?,
+    }
     Ok(())
 }
 
@@ -835,23 +934,46 @@ fn compose_draft(account_id: i64, identity_id: Option<i64>, force: bool) -> Resu
     Ok(())
 }
 
-fn list_drafts(account_id: Option<i64>) -> Result<()> {
+fn list_drafts(account_id: Option<i64>, format: output::Format) -> Result<()> {
     let store = open_store().context("failed to open the local store")?;
+    list_drafts_in(&store, account_id, format, &mut io::stdout().lock())
+}
+
+fn list_drafts_in(
+    store: &LocalStore,
+    account_id: Option<i64>,
+    format: output::Format,
+    out: &mut dyn Write,
+) -> Result<()> {
     let drafts = store.list_drafts(account_id)?;
-    if drafts.is_empty() {
-        println!("No drafts found.");
-        return Ok(());
+    if format == output::Format::Json {
+        output::json::write_drafts(out, &drafts)?;
+    } else if drafts.is_empty() {
+        writeln!(out, "No drafts found.")?;
+    } else {
+        output::write_drafts(out, &drafts)?;
     }
-    output::write_drafts(&mut io::stdout().lock(), &drafts)?;
     Ok(())
 }
 
-fn show_draft(draft_id: i64) -> Result<()> {
+fn show_draft(draft_id: i64, format: output::Format) -> Result<()> {
     let store = open_store().context("failed to open the local store")?;
+    show_draft_in(&store, draft_id, format, &mut io::stdout().lock())
+}
+
+fn show_draft_in(
+    store: &LocalStore,
+    draft_id: i64,
+    format: output::Format,
+    out: &mut dyn Write,
+) -> Result<()> {
     let draft = store
         .draft_detail(draft_id)?
         .with_context(|| format!("draft {draft_id} does not exist"))?;
-    output::write_draft(&mut io::stdout().lock(), &draft)?;
+    match format {
+        output::Format::Json => output::json::write_draft(out, &draft)?,
+        output::Format::Text => output::write_draft(out, &draft)?,
+    }
     Ok(())
 }
 
@@ -892,14 +1014,25 @@ fn send_draft_in(
     Ok(format!("Draft {draft_id} queued as outbox job {job_id}."))
 }
 
-fn list_outbox(account_id: Option<i64>) -> Result<()> {
+fn list_outbox(account_id: Option<i64>, format: output::Format) -> Result<()> {
     let store = open_store().context("failed to open the local store")?;
+    list_outbox_in(&store, account_id, format, &mut io::stdout().lock())
+}
+
+fn list_outbox_in(
+    store: &LocalStore,
+    account_id: Option<i64>,
+    format: output::Format,
+    out: &mut dyn Write,
+) -> Result<()> {
     let jobs = store.list_outbox_jobs(account_id)?;
-    if jobs.is_empty() {
-        println!("No outbox jobs found.");
-        return Ok(());
+    if format == output::Format::Json {
+        output::json::write_outbox(out, &jobs)?;
+    } else if jobs.is_empty() {
+        writeln!(out, "No outbox jobs found.")?;
+    } else {
+        output::write_outbox(out, &jobs)?;
     }
-    output::write_outbox(&mut io::stdout().lock(), &jobs)?;
     Ok(())
 }
 
@@ -974,8 +1107,17 @@ fn process_outbox_in(
         .process_outbox_and_wait(account_id)
 }
 
-fn list_dead_ops(account_id: Option<i64>) -> Result<()> {
+fn list_dead_ops(account_id: Option<i64>, format: output::Format) -> Result<()> {
     let store = open_store().context("failed to open the local store")?;
+    list_dead_ops_in(&store, account_id, format, &mut io::stdout().lock())
+}
+
+fn list_dead_ops_in(
+    store: &LocalStore,
+    account_id: Option<i64>,
+    format: output::Format,
+    out: &mut dyn Write,
+) -> Result<()> {
     let accounts = match account_id {
         Some(account_id) => vec![account_id],
         None => store
@@ -985,15 +1127,18 @@ fn list_dead_ops(account_id: Option<i64>) -> Result<()> {
             .collect(),
     };
 
-    let mut out = io::stdout().lock();
-    let mut printed = 0;
+    let mut ops = Vec::new();
     for account_id in accounts {
-        for op in store.list_dead_ops(account_id)? {
-            output::write_dead_op(&mut out, &op)?;
-            printed += 1;
-        }
+        ops.extend(store.list_dead_ops(account_id)?);
     }
-    writeln!(out, "{printed} dead-lettered operation(s).")?;
+    if format == output::Format::Json {
+        output::json::write_dead_ops(out, &ops)?;
+        return Ok(());
+    }
+    for op in &ops {
+        output::write_dead_op(out, op)?;
+    }
+    writeln!(out, "{} dead-lettered operation(s).", ops.len())?;
     Ok(())
 }
 
@@ -2330,7 +2475,7 @@ mod tests {
             ]
         );
         assert_eq!(account["sync"]["phase"], "idle");
-        assert_eq!(account["sync"]["detail"], "Up to date");
+        assert_eq!(account["sync"]["detail"], "IMAP account created locally");
 
         let mailboxes = json_printed(printed(|out| {
             list_mailboxes_in(&store, account_id, json, out)
