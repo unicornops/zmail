@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.44.1](https://github.com/unicornops/zmail/compare/v0.44.0...v0.44.1) (2026-11-28)
+
+
+### Bug Fixes
+
+* **ui:** name Zmail, drop em dashes and say store refusals plainly ([#571](https://github.com/unicornops/zmail/issues/571)) ([00587f1](https://github.com/unicornops/zmail/commit/00587f14a0d6ea7b7a849cb315733536965f3b29)), closes [#473](https://github.com/unicornops/zmail/issues/473)
+
 ## [0.44.0](https://github.com/unicornops/zmail/compare/v0.43.0...v0.44.0) (2026-11-28)
 
 
