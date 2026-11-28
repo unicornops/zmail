@@ -256,8 +256,34 @@ mod tests {
 
     use zmail_core::{AuthKind, CachePolicySummary, NewAccount, OutgoingConfig, ProtocolKind};
 
-    use super::{CheckPart, check_connection, check_label, check_part_blocking};
+    use zmail_autodiscover::Provider;
+
+    use super::{CheckFailure, CheckPart, check_connection, check_label, check_part_blocking};
     use crate::form::AccountField;
+
+    /// An account on `imap_host`, signing in as `username` with `auth`.
+    fn account_on(imap_host: &str, username: &str, auth: AuthKind) -> NewAccount {
+        NewAccount {
+            display_name: username.to_owned(),
+            protocol: ProtocolKind::Imap,
+            auth,
+            endpoint: format!("imaps://{imap_host}:993"),
+            username: username.to_owned(),
+            cache_policy: CachePolicySummary::performance_first(),
+            outgoing: None,
+            identities: Vec::new(),
+        }
+    }
+
+    fn failure(refused: bool) -> CheckFailure {
+        CheckFailure {
+            part: CheckPart::Incoming,
+            server: "imap.example.test:993".to_owned(),
+            message: "IMAP authentication failed: [AUTHENTICATIONFAILED] Invalid credentials"
+                .to_owned(),
+            refused,
+        }
+    }
 
     /// An IMAP account whose servers are a closed port on this machine.
     fn closed_account() -> NewAccount {
@@ -316,5 +342,63 @@ mod tests {
                 .summary()
                 .starts_with("Zmail couldn't connect to the outgoing server (127.0.0.1:")
         );
+    }
+
+    #[test]
+    fn a_refused_password_says_what_the_provider_needs() {
+        let refused = failure(true);
+        // Google and iCloud, by their servers or the address: an app
+        // password.
+        let gmail = account_on("imap.gmail.com", "jane@example.com", AuthKind::Password);
+        let help = refused.provider_help(&gmail, None).expect("Google's help");
+        assert!(help.starts_with("Google needs an app password"), "{help}");
+        let icloud = account_on("127.0.0.1", "jane@icloud.com", AuthKind::Password);
+        let help = refused.provider_help(&icloud, None).expect("iCloud's help");
+        assert!(
+            help.starts_with("iCloud needs an app-specific password"),
+            "{help}"
+        );
+        // Microsoft 365 takes no passwords at all: OAuth2.
+        let outlook = account_on(
+            "outlook.office365.com",
+            "jane@example.com",
+            AuthKind::Password,
+        );
+        let help = refused
+            .provider_help(&outlook, None)
+            .expect("Microsoft's help");
+        assert!(help.contains("OAuth2"), "{help}");
+        // The provider chosen in the form wins over the servers.
+        let other = account_on("mail.example.test", "jane@example.test", AuthKind::Password);
+        assert_eq!(refused.provider_help(&other, None), None);
+        assert_eq!(
+            refused.provider_help(&other, Some(Provider::ICloud)),
+            refused.provider_help(&icloud, None)
+        );
+
+        // The summary comes first, then the help, as one text.
+        let text = refused.summary_with_help(&gmail, None);
+        assert!(
+            text.starts_with("The incoming server refused the sign-in (imap.example.test:993): ")
+                && text.contains("Invalid credentials. Google needs an app password"),
+            "{text}"
+        );
+        assert_eq!(refused.summary_with_help(&other, None), refused.summary());
+    }
+
+    #[test]
+    fn only_a_refused_password_gets_provider_help() {
+        let gmail = account_on("imap.gmail.com", "jane@gmail.com", AuthKind::Password);
+        // A server that can't be reached is not about the password.
+        assert_eq!(failure(false).provider_help(&gmail, None), None);
+        // A refused OAuth2 token is not about app passwords.
+        let oauth = account_on("imap.gmail.com", "jane@gmail.com", AuthKind::OAuth2);
+        assert_eq!(failure(true).provider_help(&oauth, None), None);
+        let outlook = account_on(
+            "outlook.office365.com",
+            "jane@outlook.com",
+            AuthKind::OAuth2,
+        );
+        assert_eq!(failure(true).provider_help(&outlook, None), None);
     }
 }

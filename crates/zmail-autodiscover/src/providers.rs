@@ -227,4 +227,34 @@ mod tests {
         assert_eq!(Provider::from_mx_host("google.com.evil.example"), None);
         assert_eq!(Provider::from_mx_host("google.com"), None);
     }
+
+    #[test]
+    fn server_hosts_name_their_provider() {
+        assert_eq!(Provider::for_host("imap.gmail.com"), Some(Provider::Google));
+        assert_eq!(
+            Provider::for_host("SMTP.Gmail.com."),
+            Some(Provider::Google)
+        );
+        assert_eq!(
+            Provider::for_host("outlook.office365.com"),
+            Some(Provider::Microsoft365)
+        );
+        assert_eq!(
+            Provider::for_host("api.fastmail.com"),
+            Some(Provider::Fastmail)
+        );
+        assert_eq!(
+            Provider::for_host("smtp.mail.me.com"),
+            Some(Provider::ICloud)
+        );
+        for other in [
+            "gmail.com",
+            "imap.gmail.com.evil.example",
+            "mail.example.com",
+        ] {
+            assert_eq!(Provider::for_host(other), None, "{other}");
+            assert!(!Provider::is_known_host(other), "{other}");
+        }
+        assert!(Provider::is_known_host("imap.mail.me.com"));
+    }
 }

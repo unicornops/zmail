@@ -2,9 +2,10 @@
 //! Account window, autodiscovery with its ISPDB consent, the manual form
 //! and the cleartext opt-in.
 //!
-//! Discovery runs against a fake network ([`fake_network`]) and the
-//! sign-in test against a fake check ([`fake_sign_in_check`]), so nothing
-//! here leaves the machine; the stored accounts use `example.test` hosts,
+//! Discovery runs against a fake network ([`fake_network`]), the
+//! sign-in test against a fake check ([`fake_sign_in_check`]) and the
+//! OAuth2 browser sign-in against a fake browser ([`fake_browser`]), so
+//! nothing here leaves the machine; the stored accounts use `example.test` hosts,
 //! which never resolve, for the first sync the store starts.
 
 use std::{
@@ -12,17 +13,22 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use futures_util::FutureExt as _;
 use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext, px, size};
 use url::Url;
+use zmail_auth::{OAuth2Client, TokenSet};
 use zmail_autodiscover::{
     DnsLookup, Fetch, FetchResponse, MxRecord, Network, PortProbe, Security, SrvRecord,
 };
 use zmail_core::{AccountColor, ProtocolKind};
+use zmail_security::{SecretSlot, SecretStore};
 use zmail_setup::check::{CheckFailure, CheckPart};
+use zmail_setup::oauth::CancelSignIn;
 
 use super::{Harness, Setup, click, drawn, keys, open_workspace, open_workspace_on, text};
 use crate::account_setup::{
-    AccountField, AccountSetupServices, AccountSetupView, SignInCheck, Stage, open_window,
+    AccountField, AccountSetupServices, AccountSetupView, BrowserAuthorize, PendingSignIn,
+    SignInCheck, Stage, open_window,
 };
 use crate::pane::Pane;
 use crate::{InitialView, OnboardingStep, WorkspaceView};
@@ -207,6 +213,133 @@ pub(super) fn fake_sign_in_check(cx: &mut VisualTestContext) -> Arc<FakeCheck> {
         })));
     });
     fake
+}
+
+/// What the fake browser sign-in answers when the test says so, and what
+/// it was asked.
+#[derive(Default)]
+pub(super) struct FakeBrowser {
+    /// The clients a sign-in started for, in order.
+    started: Mutex<Vec<OAuth2Client>>,
+    /// Each sign-in's cancel handle, in order.
+    cancels: Mutex<Vec<CancelSignIn>>,
+    /// Where the answer to the sign-in waiting now goes.
+    answer: Mutex<Option<BrowserAnswer>>,
+}
+
+type BrowserAnswer = futures_channel::oneshot::Sender<Result<(OAuth2Client, TokenSet), String>>;
+
+impl FakeBrowser {
+    /// How many browser sign-ins started.
+    fn started(&self) -> usize {
+        self.started.lock().expect("lock").len()
+    }
+
+    /// The last sign-in's cancel handle.
+    fn last_cancel(&self) -> CancelSignIn {
+        self.cancels
+            .lock()
+            .expect("lock")
+            .last()
+            .cloned()
+            .expect("a sign-in started")
+    }
+
+    /// The user approves access: the provider grants `access_token`.
+    /// Returns whether anything was still waiting for it.
+    fn approve(&self, access_token: &str, cx: &mut VisualTestContext) -> bool {
+        let client = self
+            .started
+            .lock()
+            .expect("lock")
+            .last()
+            .cloned()
+            .expect("a sign-in started");
+        let tokens = TokenSet {
+            access_token: access_token.to_owned(),
+            refresh_token: Some(format!("refresh-for-{access_token}")),
+            expires_in: Some(3600),
+        };
+        self.answer_with(Ok((client, tokens)), cx)
+    }
+
+    /// The sign-in fails (denied, timed out, closed).
+    fn fail(&self, error: &str, cx: &mut VisualTestContext) -> bool {
+        self.answer_with(Err(error.to_owned()), cx)
+    }
+
+    fn answer_with(
+        &self,
+        answer: Result<(OAuth2Client, TokenSet), String>,
+        cx: &mut VisualTestContext,
+    ) -> bool {
+        let sender = self.answer.lock().expect("lock").take();
+        let delivered = sender.is_some_and(|sender| sender.send(answer).is_ok());
+        cx.run_until_parked();
+        delivered
+    }
+}
+
+/// Puts a fake browser sign-in in place of the real one: it waits until
+/// the test approves or fails it.
+fn fake_browser(cx: &mut VisualTestContext) -> Arc<FakeBrowser> {
+    let fake = Arc::new(FakeBrowser::default());
+    let browser = fake.clone();
+    cx.update(|_, cx| {
+        cx.set_global(BrowserAuthorize(Arc::new(move |client| {
+            let cancel = CancelSignIn::default();
+            let (sender, receiver) = futures_channel::oneshot::channel();
+            browser.started.lock().expect("lock").push(client);
+            browser.cancels.lock().expect("lock").push(cancel.clone());
+            *browser.answer.lock().expect("lock") = Some(sender);
+            PendingSignIn {
+                url: "https://login.example.test/authorize?client_id=test".to_owned(),
+                cancel,
+                finished: receiver
+                    .map(|answer| answer.unwrap_or_else(|_| Err("never answered".to_owned())))
+                    .boxed(),
+            }
+        })));
+    });
+    fake
+}
+
+/// The keychain the flow stores secrets in.
+fn secrets(cx: &mut VisualTestContext) -> Arc<dyn SecretStore> {
+    cx.update(|_, cx| cx.global::<AccountSetupServices>().secrets.clone())
+}
+
+/// Whether the keychain holds no secret for the first few account ids,
+/// in any slot: nothing was stored.
+fn keychain_is_empty(cx: &mut VisualTestContext) -> bool {
+    let secrets = secrets(cx);
+    (1..=4).all(|account_id| {
+        SecretSlot::ALL.into_iter().all(|slot| {
+            secrets
+                .get_account_secret_from_slot(account_id, slot)
+                .is_err()
+        })
+    })
+}
+
+/// Microsoft 365's sign-in step, filled in with an OAuth client, in a
+/// window tall enough for the banners.
+fn microsoft_filled(
+    view: &Entity<WorkspaceView>,
+    cx: &mut VisualTestContext,
+) -> Entity<AccountSetupView> {
+    cx.simulate_resize(size(px(1200.), px(1600.)));
+    let setup = onboarding(view, cx);
+    keys("secondary-enter", cx);
+    click("account-setup-provider-microsoft365", cx);
+    fill(&setup, AccountField::Email, "me@example.test", cx);
+    fill(
+        &setup,
+        AccountField::OauthClientId,
+        "00000000-0000-4000-8000-000000000001",
+        cx,
+    );
+    setup
 }
 
 /// An autoconfig file for example.test.
@@ -792,6 +925,7 @@ fn every_onboarding_fixture_step_renders(cx: &mut TestAppContext) {
         OnboardingStep::Manual,
         OnboardingStep::ManualCleartext,
         OnboardingStep::SignInRefused,
+        OnboardingStep::BrowserSignIn,
         OnboardingStep::Colour,
         OnboardingStep::Syncing,
         OnboardingStep::EditServers,
@@ -810,7 +944,7 @@ fn every_onboarding_fixture_step_renders(cx: &mut TestAppContext) {
             OnboardingStep::Consent => Stage::Consent,
             OnboardingStep::Result | OnboardingStep::ResultOutsideDomain => Stage::Result,
             OnboardingStep::Manual | OnboardingStep::ManualCleartext => Stage::Manual,
-            OnboardingStep::SignInRefused => Stage::Credentials,
+            OnboardingStep::SignInRefused | OnboardingStep::BrowserSignIn => Stage::Credentials,
             OnboardingStep::Colour => Stage::Colour,
             OnboardingStep::Syncing => Stage::Syncing,
             OnboardingStep::EditServers => Stage::Manual,
@@ -837,7 +971,17 @@ fn every_onboarding_fixture_step_renders(cx: &mut TestAppContext) {
         if step == OnboardingStep::SignInRefused {
             assert_eq!(errors(&setup, window_cx), [AccountField::Password]);
             assert!(drawn("account-setup-save-anyway".into(), window_cx));
+            assert!(
+                window_cx
+                    .read_entity(&setup, |setup, _| setup.check_help)
+                    .is_some_and(|help| help.starts_with("Google needs an app password"))
+            );
         }
+        assert_eq!(
+            drawn("account-setup-browser-wait".into(), window_cx),
+            step == OnboardingStep::BrowserSignIn,
+            "{step:?}"
+        );
         if step == OnboardingStep::GoogleGuideInvalid {
             assert_eq!(
                 errors(&setup, window_cx),
@@ -917,4 +1061,253 @@ fn proton_sign_in_shows_the_risk_note_and_checks_its_fields(cx: &mut TestAppCont
     // Back returns to the provider step.
     click("account-setup-back", cx);
     assert_eq!(stage(&setup, cx), Stage::Provider);
+}
+
+#[gpui::test]
+fn an_oauth_account_signs_in_in_the_browser_and_is_tested_before_it_is_stored(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx, harness) = open_workspace(cx, Setup::NoAccount);
+    let check = fake_sign_in_check(cx);
+    let browser = fake_browser(cx);
+    let setup = microsoft_filled(&view, cx);
+    click("account-setup-continue", cx);
+
+    // The browser sign-in comes first, and nothing is stored or tested
+    // while it waits; Continue does nothing meanwhile.
+    assert_eq!(browser.started(), 1);
+    assert!(drawn("account-setup-browser-wait".into(), cx));
+    assert!(drawn("account-setup-browser-reopen".into(), cx));
+    click("account-setup-continue", cx);
+    assert_eq!(browser.started(), 1, "one sign-in at a time");
+    assert!(check.parts().is_empty());
+    assert!(harness.store.list_accounts().expect("accounts").is_empty());
+    assert!(keychain_is_empty(cx));
+
+    // Approved: the access token is tested on both servers, then the
+    // account is stored with its grant.
+    assert!(browser.approve("token-1", cx));
+    assert_eq!(
+        check.tested.lock().expect("lock").as_slice(),
+        [
+            (CheckPart::Incoming, "token-1".to_owned()),
+            (CheckPart::Outgoing, "token-1".to_owned()),
+        ]
+    );
+    assert_eq!(
+        check
+            .servers
+            .lock()
+            .expect("lock")
+            .first()
+            .map(String::as_str),
+        Some("imaps://outlook.office365.com:993")
+    );
+    assert_eq!(stage(&setup, cx), Stage::Colour);
+    let account = only_account(&harness);
+    let secrets = secrets(cx);
+    assert_eq!(
+        secrets
+            .get_account_secret_from_slot(account.id, SecretSlot::AccessToken)
+            .expect("the access token is kept")
+            .as_str(),
+        "token-1"
+    );
+    assert_eq!(
+        secrets
+            .get_account_secret_from_slot(account.id, SecretSlot::RefreshToken)
+            .expect("the refresh token is kept")
+            .as_str(),
+        "refresh-for-token-1"
+    );
+    assert!(
+        secrets
+            .get_account_secret_from_slot(account.id, SecretSlot::Password)
+            .is_err(),
+        "no password"
+    );
+}
+
+#[gpui::test]
+fn a_cancelled_browser_sign_in_stores_nothing(cx: &mut TestAppContext) {
+    let (view, cx, harness) = open_workspace(cx, Setup::NoAccount);
+    let check = fake_sign_in_check(cx);
+    let browser = fake_browser(cx);
+    let setup = microsoft_filled(&view, cx);
+    click("account-setup-continue", cx);
+    assert!(drawn("account-setup-browser-wait".into(), cx));
+
+    // Back stops the wait (freeing the loopback port) and stays on the
+    // step, to try again.
+    click("account-setup-back", cx);
+    assert!(browser.last_cancel().is_cancelled());
+    assert_eq!(stage(&setup, cx), Stage::Credentials);
+    assert!(!drawn("account-setup-browser-wait".into(), cx));
+    assert!(!drawn("account-setup-save-anyway".into(), cx));
+
+    // An approval arriving after that is not waited for, and changes
+    // nothing.
+    assert!(!browser.approve("late-token", cx));
+    assert!(check.parts().is_empty());
+    assert_eq!(stage(&setup, cx), Stage::Credentials);
+    assert!(harness.store.list_accounts().expect("accounts").is_empty());
+    assert!(keychain_is_empty(cx));
+}
+
+#[gpui::test]
+fn a_failed_browser_sign_in_stores_nothing_and_can_be_tried_again(cx: &mut TestAppContext) {
+    let (view, cx, harness) = open_workspace(cx, Setup::NoAccount);
+    let check = fake_sign_in_check(cx);
+    let browser = fake_browser(cx);
+    let setup = microsoft_filled(&view, cx);
+    click("account-setup-continue", cx);
+    assert!(browser.fail(
+        "the browser sign-in didn't finish: the provider answered access_denied",
+        cx
+    ));
+
+    // Why, with nothing stored and no grant to save anyway.
+    assert_eq!(stage(&setup, cx), Stage::Credentials);
+    assert!(drawn("account-setup-browser-failed".into(), cx));
+    assert!(!drawn("account-setup-save-anyway".into(), cx));
+    let failure = cx.read_entity(&setup, |setup, _| setup.browser_failure.clone());
+    assert_eq!(
+        failure.as_deref(),
+        Some("The browser sign-in didn't finish: the provider answered access_denied.")
+    );
+    assert!(check.parts().is_empty());
+    assert!(harness.store.list_accounts().expect("accounts").is_empty());
+    assert!(keychain_is_empty(cx));
+
+    // Continue signs in again.
+    click("account-setup-continue", cx);
+    assert_eq!(browser.started(), 2);
+    assert!(!drawn("account-setup-browser-failed".into(), cx));
+    assert!(browser.approve("token-2", cx));
+    assert_eq!(stage(&setup, cx), Stage::Colour);
+    only_account(&harness);
+}
+
+#[gpui::test]
+fn a_refused_token_marks_the_oauth_client_and_can_be_saved_anyway(cx: &mut TestAppContext) {
+    let (view, cx, harness) = open_workspace(cx, Setup::NoAccount);
+    let check = fake_sign_in_check(cx);
+    check.fail(CheckPart::Incoming, true);
+    let browser = fake_browser(cx);
+    let setup = microsoft_filled(&view, cx);
+    click("account-setup-continue", cx);
+    assert!(browser.approve("token-1", cx));
+
+    // The server refused the token: the client is marked where it was
+    // typed, and nothing is stored, the grant included.
+    assert_eq!(check.parts(), [CheckPart::Incoming]);
+    assert_eq!(stage(&setup, cx), Stage::Credentials);
+    assert_eq!(errors(&setup, cx), [AccountField::OauthClientId]);
+    assert!(drawn("account-setup-check-failed".into(), cx));
+    assert!(harness.store.list_accounts().expect("accounts").is_empty());
+    assert!(keychain_is_empty(cx));
+    // A token is not an app password: no provider help.
+    assert_eq!(cx.read_entity(&setup, |setup, _| setup.check_help), None);
+
+    // Save anyway stores the account with the grant it was tested with,
+    // without signing in or testing again.
+    click("account-setup-save-anyway", cx);
+    assert_eq!(browser.started(), 1);
+    assert_eq!(check.parts(), [CheckPart::Incoming]);
+    assert_eq!(stage(&setup, cx), Stage::Colour);
+    let account = only_account(&harness);
+    assert_eq!(
+        secrets(cx)
+            .get_account_secret_from_slot(account.id, SecretSlot::AccessToken)
+            .expect("the access token is kept")
+            .as_str(),
+        "token-1"
+    );
+}
+
+#[gpui::test]
+fn save_anyway_with_a_changed_client_signs_in_again_first(cx: &mut TestAppContext) {
+    let (view, cx, harness) = open_workspace(cx, Setup::NoAccount);
+    let check = fake_sign_in_check(cx);
+    check.fail(CheckPart::Incoming, false);
+    let browser = fake_browser(cx);
+    let setup = microsoft_filled(&view, cx);
+    click("account-setup-continue", cx);
+    assert!(browser.approve("token-1", cx));
+    assert_eq!(stage(&setup, cx), Stage::Manual, "fix the server");
+
+    // The grant was for the old client, so Save anyway signs in with the
+    // new one before storing it untested.
+    fill(
+        &setup,
+        AccountField::OauthClientId,
+        "00000000-0000-4000-8000-000000000002",
+        cx,
+    );
+    click("account-setup-save-anyway", cx);
+    assert_eq!(browser.started(), 2);
+    assert!(drawn("account-setup-browser-wait".into(), cx));
+    assert!(harness.store.list_accounts().expect("accounts").is_empty());
+    assert!(browser.approve("token-2", cx));
+    assert_eq!(check.parts(), [CheckPart::Incoming], "not tested again");
+    assert_eq!(stage(&setup, cx), Stage::Colour);
+    let account = only_account(&harness);
+    assert_eq!(
+        secrets(cx)
+            .get_account_secret_from_slot(account.id, SecretSlot::AccessToken)
+            .expect("the access token is kept")
+            .as_str(),
+        "token-2"
+    );
+}
+
+#[gpui::test]
+fn a_refused_password_says_what_the_provider_needs(cx: &mut TestAppContext) {
+    let (view, cx, harness) = open_workspace(cx, Setup::NoAccount);
+    let check = fake_sign_in_check(cx);
+    check.fail(CheckPart::Incoming, true);
+    cx.simulate_resize(size(px(1200.), px(1600.)));
+    let setup = onboarding(&view, cx);
+    let help = |setup: &Entity<AccountSetupView>, cx: &mut VisualTestContext| {
+        cx.read_entity(setup, |setup, _| setup.check_help.unwrap_or_default())
+    };
+    keys("secondary-enter", cx);
+
+    // Google and iCloud: an app password, not the account's own.
+    for (tile, starts) in [
+        (
+            "account-setup-provider-google",
+            "Google needs an app password",
+        ),
+        (
+            "account-setup-provider-icloud",
+            "iCloud needs an app-specific password",
+        ),
+    ] {
+        click(tile, cx);
+        fill(&setup, AccountField::Email, "me@example.test", cx);
+        fill(&setup, AccountField::Password, "my-account-password", cx);
+        click("account-setup-continue", cx);
+        assert!(drawn("account-setup-check-failed".into(), cx), "{tile}");
+        let text = help(&setup, cx);
+        assert!(text.starts_with(starts), "{tile}: {text}");
+        click("account-setup-back", cx);
+    }
+
+    // Microsoft 365 with a password: OAuth2.
+    click("account-setup-provider-microsoft365", cx);
+    cx.update(|_, cx| setup.update(cx, |setup, cx| setup.set_use_oauth(false, cx)));
+    fill(&setup, AccountField::Email, "me@example.test", cx);
+    fill(&setup, AccountField::Password, "my-account-password", cx);
+    click("account-setup-continue", cx);
+    let text = help(&setup, cx);
+    assert!(text.contains("OAuth2"), "{text}");
+
+    // A server that can't be reached is not about the password.
+    check.pass();
+    check.fail(CheckPart::Incoming, false);
+    click("account-setup-continue", cx);
+    assert_eq!(stage(&setup, cx), Stage::Manual);
+    assert_eq!(help(&setup, cx), "");
+    assert!(harness.store.list_accounts().expect("accounts").is_empty());
 }

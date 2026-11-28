@@ -577,6 +577,86 @@ mod tests {
         );
     }
 
+    /// An IMAP server on this machine, in clear text, that greets and
+    /// then refuses every sign-in, as a provider refusing the account's
+    /// own password does. Returns its port.
+    fn refusing_imap_server() -> u16 {
+        use std::io::{BufRead as _, BufReader, Write as _};
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+        let port = listener.local_addr().expect("its address").port();
+        std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let Ok(reading) = stream.try_clone() else {
+                return;
+            };
+            let mut reader = BufReader::new(reading);
+            let mut writer = stream;
+            let _ = writer.write_all(b"* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] ready\r\n");
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|read| read > 0) {
+                let mut words = line.split_whitespace();
+                let tag = words.next().unwrap_or("*").to_owned();
+                let reply = match words.next().map(str::to_ascii_uppercase).as_deref() {
+                    Some("CAPABILITY") => {
+                        format!("* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\n{tag} OK done\r\n")
+                    }
+                    Some("LOGOUT") => format!("* BYE\r\n{tag} OK bye\r\n"),
+                    _ => format!("{tag} NO [AUTHENTICATIONFAILED] Invalid credentials\r\n"),
+                };
+                if writer.write_all(reply.as_bytes()).is_err() {
+                    break;
+                }
+                line.clear();
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn a_refused_password_says_what_the_provider_needs() {
+        let port = refusing_imap_server();
+        // An iCloud address, known by its domain.
+        let account = NewAccount {
+            display_name: "Jane".to_owned(),
+            protocol: ProtocolKind::Imap,
+            auth: AuthKind::Password,
+            endpoint: format!("imap://127.0.0.1:{port}"),
+            username: "jane@icloud.com".to_owned(),
+            cache_policy: CachePolicySummary::performance_first(),
+            outgoing: Some(OutgoingConfig::smtp_default("127.0.0.1".to_owned())),
+            identities: Vec::new(),
+        };
+        let store = LocalStore::open_ephemeral().expect("the store opens");
+        let secrets = zmail_security::InMemorySecretStore::shared();
+        let runtime = BackgroundRuntime::start(1).expect("a runtime");
+        let error = store_checked_account(
+            &runtime,
+            &store,
+            secrets.as_ref(),
+            &account,
+            &AccountSecret::Password("my-apple-account-password".to_owned()),
+            None,
+            &|_| {},
+        )
+        .expect_err("the server refuses the password");
+        let message = format!("{error:#}");
+        assert!(
+            message.starts_with(&format!(
+                "The incoming server refused the sign-in (127.0.0.1:{port})"
+            )),
+            "{message}"
+        );
+        assert!(
+            message.contains("iCloud needs an app-specific password"),
+            "{message}"
+        );
+        assert!(message.ends_with("Nothing was added."), "{message}");
+        assert!(store.list_accounts().expect("accounts").is_empty());
+    }
+
     #[test]
     fn identity_addresses_are_checked() {
         for address in ["ada@example.com", "ops@localhost"] {

@@ -1779,6 +1779,7 @@ mod tests {
             "onboarding-google-guide",
             "onboarding-google-guide-invalid",
             "onboarding-sign-in-refused",
+            "onboarding-browser-sign-in",
             "onboarding-result-outside-domain",
             "settings-appearance",
             "settings-mail",

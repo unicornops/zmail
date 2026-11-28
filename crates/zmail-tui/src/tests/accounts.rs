@@ -1827,3 +1827,85 @@ fn a_new_server_waits_for_the_outbox_to_settle_an_unconfirmed_send() {
         "imaps://mail.example.com:1993"
     );
 }
+
+/// A refused sign-in, as the fake connection test answers it.
+fn refused_sign_in(server: &str) -> zmail_setup::check::CheckFailure {
+    zmail_setup::check::CheckFailure {
+        part: CheckPart::Incoming,
+        server: server.to_owned(),
+        message: "IMAP authentication failed: [AUTHENTICATIONFAILED] Invalid credentials"
+            .to_owned(),
+        refused: true,
+    }
+}
+
+#[test]
+fn a_refused_app_password_says_what_the_provider_needs() {
+    let (mut app, secrets) = empty_app();
+    fake_check(&mut app, Some(refused_sign_in("imap.mail.me.com:993")));
+    start_adding(&mut app);
+    keys(&mut app, "jane@icloud.com");
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(add(&app).step, Step::Credentials);
+    keys(&mut app, "Jane Doe");
+    key(&mut app, KeyCode::Tab);
+    keys(&mut app, "my-apple-account-password");
+    key(&mut app, KeyCode::Enter);
+    if add(&app).step == Step::Servers {
+        submit(&mut app);
+    }
+    wait_for(&mut app, "the connection test", |app| {
+        app.add
+            .as_ref()
+            .is_some_and(|add| add.step != Step::Testing)
+    });
+
+    // Back to the password, with iCloud's help after the server's answer.
+    assert_eq!(add(&app).step, Step::Credentials);
+    let error = add(&app).error.clone().unwrap_or_default();
+    assert!(
+        error.starts_with("The incoming server refused the sign-in (imap.mail.me.com:993)"),
+        "{error}"
+    );
+    assert!(
+        error.contains("iCloud needs an app-specific password"),
+        "{error}"
+    );
+    let text = screen(&mut app, 80, 24);
+    assert!(text.contains("iCloud needs an"), "on screen:\n{text}");
+    assert!(app.store.list_accounts().expect("accounts").is_empty());
+    assert!(secrets.get_account_secret(1).is_err(), "no secret kept");
+}
+
+#[test]
+fn a_refused_password_on_microsofts_servers_says_to_use_oauth() {
+    let (mut app, _) = empty_app();
+    fake_check(&mut app, Some(refused_sign_in("outlook.office365.com:993")));
+    start_adding(&mut app);
+    keys(&mut app, "jane@example.test");
+    {
+        // Servers typed by hand: Microsoft 365's, signing in with a
+        // password, which it refuses.
+        let add = add_mut(&mut app);
+        add.form.name = "Jane".to_owned();
+        add.form.password = PASSWORD.to_owned();
+        add.form.imap_host = "outlook.office365.com".to_owned();
+        add.form.imap_port = "993".to_owned();
+        add.form.smtp_host = "smtp.office365.com".to_owned();
+        add.form.smtp_port = "587".to_owned();
+        add.step = Step::Servers;
+    }
+    submit(&mut app);
+    wait_for(&mut app, "the connection test", |app| {
+        app.add
+            .as_ref()
+            .is_some_and(|add| add.step != Step::Testing)
+    });
+    let error = add(&app).error.clone().unwrap_or_default();
+    assert!(
+        error.contains("Microsoft 365 doesn't accept passwords") && error.contains("OAuth2"),
+        "{error}"
+    );
+    assert!(app.store.list_accounts().expect("accounts").is_empty());
+}
