@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.42.0](https://github.com/unicornops/zmail/compare/v0.41.0...v0.42.0) (2026-11-28)
+
+
+### Features
+
+* **imap:** STARTTLS on port 143, with no fallback to clear text ([#565](https://github.com/unicornops/zmail/issues/565)) ([b999cbb](https://github.com/unicornops/zmail/commit/b999cbb1486f4aa6c0bd278897266b2dadf3ba28))
+
 ## [0.41.0](https://github.com/unicornops/zmail/compare/v0.40.1...v0.41.0) (2026-11-28)
 
 
