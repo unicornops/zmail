@@ -5,7 +5,7 @@
 
 ### Features
 
-* **accounts:** edit the server settings of an existing account ([#562](https://github.com/unicornops/zmail/issues/562)) ([01c63a4](https://github.com/unicornops/zmail/commit/01c63a460c681afd46b1f4bf9b0309c65ef50f1e))
+* **accounts:** edit the server settings of an existing account ([#562](https://github.com/unicornops/zmail/issues/562)) ([01c63a4](https://github.com/unicornops/zmail/commit/01c63a460c681afd46b1f4bf9b0309c65ef50f1e)), closes [#469](https://github.com/unicornops/zmail/issues/469)
 
 ## [0.40.1](https://github.com/unicornops/zmail/compare/v0.40.0...v0.40.1) (2026-11-28)
 
