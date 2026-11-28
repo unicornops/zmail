@@ -16,6 +16,11 @@
 //!   password is tested against the incoming server before it replaces
 //!   the saved one (`zmail_setup::check`); when the test fails, the dialog
 //!   says why and offers Save anyway.
+//! - **Server Settings…** opens the add-account flow's manual form on
+//!   the account's servers, port, security and user name (#469,
+//!   `zmail_setup::servers`), tested before they are saved. Proton and
+//!   OAuth accounts keep their servers: the button is disabled, its
+//!   tooltip saying why.
 //! - **Remove** confirms in a dialog that says what goes: the account's
 //!   local data and its keychain secrets, never the mail on the server.
 //!   It also lists unsent Outbox messages and drafts, which exist only
@@ -123,6 +128,8 @@ struct AccountCard {
     identities: Vec<SyncedIdentity>,
     /// All the account's identities, for the Identities group.
     all_identities: AccountIdentities,
+    /// Why Server Settings… is disabled, if it is.
+    servers_blocker: Option<String>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -285,6 +292,7 @@ impl AccountsSettings {
                 .filter(|identity| identity.status.needs_attention())
                 .cloned()
                 .collect();
+            card.servers_blocker = zmail_setup::servers::edit_blocker(&store, account.id);
             card.account = account;
             card.auth = auth;
             card.google_oauth = google_oauth;
@@ -331,6 +339,7 @@ impl AccountsSettings {
                 identities: Vec::new(),
                 hidden: Vec::new(),
             },
+            servers_blocker: None,
             _subscriptions: [color_subscription, budget_subscription],
         }
     }
@@ -491,6 +500,19 @@ impl AccountsSettings {
         cx.emit(SettingsEvent::Error(
             "This build of Zmail has no Proton Mail support, so it can't sign in to Proton. A build with Proton keeps the account and signs in again.".to_owned(),
         ));
+    }
+
+    /// Server Settings…: the manual form on the account's servers, in the
+    /// Add Account window.
+    pub(crate) fn edit_servers(&mut self, account_id: i64, cx: &mut Context<Self>) {
+        let Some(card) = self.cards.iter().find(|card| card.account.id == account_id) else {
+            return;
+        };
+        if let Some(blocker) = card.servers_blocker.clone() {
+            cx.emit(SettingsEvent::Error(blocker));
+            return;
+        }
+        crate::account_setup::open_edit_servers(account_id, cx);
     }
 
     /// Try again: syncs the account now, instead of waiting for its next
@@ -988,6 +1010,26 @@ impl AccountsSettings {
                                         .on_click(
                                             cx.listener(move |this, _, window, cx| {
                                                 this.reauthenticate(account_id, window, cx)
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .debug_selector(move || format!("edit-servers-{account_id}"))
+                                    .child(
+                                        Button::new(
+                                            ("edit-servers", account_id as u64),
+                                            "Server Settings…",
+                                        )
+                                        .size(ButtonSize::Small)
+                                        .disabled(card.servers_blocker.is_some())
+                                        .tooltip(card.servers_blocker.clone().unwrap_or_else(
+                                            || zmail_setup::servers::ACTION.to_owned(),
+                                        ))
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.edit_servers(account_id, cx)
                                             }),
                                         ),
                                     ),

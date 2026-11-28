@@ -180,8 +180,21 @@ impl AccountSetupView {
                 path.push(Stage::Discovering);
                 Stage::Manual
             }
-            // Not written yet (#469).
-            OnboardingStep::EditServers => return,
+            OnboardingStep::EditServers => {
+                let store = cx.global::<AccountSetupServices>().store.clone();
+                let Some(account) = store
+                    .list_accounts()
+                    .ok()
+                    .and_then(|accounts| accounts.into_iter().next())
+                else {
+                    return;
+                };
+                self.edit_servers(account.id, window, cx);
+                self.form
+                    .set_text(AccountField::ImapHost, "mail.example.net", cx);
+                cx.notify();
+                return;
+            }
             OnboardingStep::Colour | OnboardingStep::Syncing => {
                 let store = cx.global::<AccountSetupServices>().store.clone();
                 let Some(account) = store

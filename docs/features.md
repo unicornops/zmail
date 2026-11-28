@@ -19,6 +19,7 @@ What is built so far (Zmail is beta, so expect gaps and rough edges):
 - Zmail as your mail app: a `mailto:` link from a browser or another app, or one in a message (after the link dialog), opens a new message in Zmail, filled from the link; while Zmail is open, the running app takes the link ([Make Zmail your mail app](./install.md#make-zmail-your-mail-app))
 - multiple identities from day one, with JMAP identity discovery and manual identity setup for generic accounts
 - OS keychain-backed credential storage
+- an account's servers, port, security and user name changed in place (Settings → Accounts → Server Settings…, or Change in the terminal UI), tested before they are saved; a new port keeps the account's mail, a new server or user name downloads it again; Proton and OAuth accounts keep their servers
 - per-account cache policy persisted with each configured account
 - unchanged Zed theme file parsing and semantic theme mapping
 - coalesced UI refresh polling so background sync and outbox jobs do not flood the GUI thread

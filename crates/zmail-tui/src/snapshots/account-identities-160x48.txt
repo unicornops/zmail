@@ -4,6 +4,7 @@
 
   New password :    (Enter saves it)
   Cache budget : < No limit >
+  Edit server settings (Enter)
 
   The cache budget caps the downloaded bodies and attachments kept for this account; the oldest go first and download again when opened.
 
@@ -17,7 +18,6 @@
   U: Update the server   S: Use the server's
 
   Ret/E: Edit   D: Remove   *: Make primary   A: Add Identity
-
 
 
 

@@ -769,7 +769,11 @@ impl AccountSetupView {
     /// refused it there.
     fn render_password_with_servers(&self, colors: &UiColors) -> Option<gpui::Div> {
         self.password_with_servers.then(|| {
-            section_card("Sign-in", colors).child(field(self, AccountField::Password, colors))
+            section_card("Sign-in", colors)
+                .child(field(self, AccountField::Password, colors))
+                .when(self.editing.is_some(), |this| {
+                    this.child(caption(zmail_setup::servers::PASSWORD_NOTE, colors))
+                })
         })
     }
 
@@ -794,6 +798,37 @@ impl AccountSetupView {
             );
         }
         let failure = self.check_failure.as_ref()?;
+        if self.editing.is_some() {
+            // Nothing was saved, and there is no Save anyway: the account
+            // keeps the settings it has.
+            let (title, text) = if failure.refused {
+                (
+                    "The server refused the sign-in",
+                    format!(
+                        "{} Correct the password or the user name and try again.",
+                        zmail_setup::servers::NOTHING_CHANGED
+                    ),
+                )
+            } else {
+                (
+                    "Zmail couldn't reach the server",
+                    format!(
+                        "{} Check the server marked above and try again.",
+                        zmail_setup::servers::NOTHING_CHANGED
+                    ),
+                )
+            };
+            return Some(
+                div()
+                    .debug_selector(|| "account-setup-check-failed".into())
+                    .child(
+                        Banner::new("account-setup-check-failed", text)
+                            .tone(BannerTone::Caution)
+                            .title(title),
+                    )
+                    .into_any_element(),
+            );
+        }
         let (title, text) = if failure.refused {
             (
                 "The server refused the sign-in",
@@ -871,15 +906,35 @@ impl AccountSetupView {
                     )),
             ],
         };
+        let values = self.form.values(cx);
+        let resets_mail = self.edit_resets_mail(&values);
+        let (title, detail) = match &self.editing {
+            Some(edit) => (
+                zmail_setup::servers::heading(&edit.name),
+                zmail_setup::servers::DETAIL.to_owned(),
+            ),
+            None => (
+                "Server settings".to_owned(),
+                "Enter the settings from your provider's help pages.".to_owned(),
+            ),
+        };
         div()
             .flex()
             .flex_col()
             .gap(px(SPACE_4))
-            .child(heading(
-                "Server settings",
-                "Enter the settings from your provider's help pages.",
-                colors,
-            ))
+            .child(heading(title, detail, colors))
+            .when(resets_mail, |this| {
+                this.child(
+                    div().debug_selector(|| "account-setup-resets-mail".into()).child(
+                        Banner::new(
+                            "account-setup-resets-mail",
+                            zmail_setup::servers::RESET_TEXT,
+                        )
+                        .tone(BannerTone::Caution)
+                        .title(zmail_setup::servers::RESET_TITLE),
+                    ),
+                )
+            })
             .when_some(domain.filter(|_| discovery_failed), |this, domain| {
                 this.child(
                     Banner::new(
@@ -892,7 +947,10 @@ impl AccountSetupView {
             })
             // Above the servers, where it can't be scrolled past.
             .when(cleartext, |this| this.child(self.render_cleartext_warning(colors, cx)))
-            .child(labelled("Protocol", self.protocol_select.clone(), colors).max_w(rems_from_px(240.0)))
+            // An edited account keeps its protocol.
+            .when(self.editing.is_none(), |this| {
+                this.child(labelled("Protocol", self.protocol_select.clone(), colors).max_w(rems_from_px(240.0)))
+            })
             .children(servers)
             .children(self.render_password_with_servers(colors))
             .into_any_element()
@@ -1112,6 +1170,9 @@ impl AccountSetupView {
                     .into_any_element(),
                 primary("account-setup-add", "Add account", cx).into_any_element(),
             ],
+            Stage::Manual if self.editing.is_some() => {
+                vec![primary("account-setup-save-servers", "Save", cx).into_any_element()]
+            }
             Stage::Manual => {
                 vec![primary("account-setup-add", "Add account", cx).into_any_element()]
             }

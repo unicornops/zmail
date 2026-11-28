@@ -28,6 +28,10 @@
 //! account untested, for setting up offline. An OAuth2 account signs in
 //! in the browser once stored, as before.
 //!
+//! The same manual form edits a stored account's server settings
+//! (`servers.rs`, #469): filled from the account, saved only once the
+//! sign-in test passes, with no Save anyway.
+//!
 //! The account is stored at the end of step 5. On first launch the main
 //! window shows this view instead of its panes; afterwards
 //! [`open_add_account`] opens it in an Add Account window of its own, from
@@ -60,6 +64,7 @@ mod google_guide;
 #[cfg(feature = "proton")]
 mod proton;
 mod render;
+mod servers;
 mod window;
 
 pub(crate) use form::{AccountField, Check, validate_account_form};
@@ -126,6 +131,13 @@ impl SignInCheck {
         let check = self.0.clone();
         cx.background_spawn(async move { check(&account, &secret, part) })
     }
+}
+
+/// Opens the Add Account window on the server settings of `account_id`
+/// (Settings → Accounts' Server Settings…), keeping the account and, for
+/// the same server, its mail.
+pub(crate) fn open_edit_servers(account_id: i64, cx: &mut App) {
+    window::open_edit_servers(account_id, cx);
 }
 
 /// Opens the add-account flow in the Add Account window, at the provider
@@ -242,8 +254,8 @@ pub enum OnboardingStep {
     Colour,
     /// The first sync of the first seeded account.
     Syncing,
-    /// Server Settings… on the first seeded account (#469; not written
-    /// yet).
+    /// Server Settings… on the first seeded account, with a new IMAP
+    /// server typed, so the form warns that the mail downloads again.
     EditServers,
 }
 
@@ -305,6 +317,9 @@ pub(crate) struct AccountSetupView {
     /// The server settings steps show the password too: the server refused
     /// it, and that is where the user is.
     pub(crate) password_with_servers: bool,
+    /// The stored account whose server settings the manual form edits,
+    /// when it does (`servers.rs`).
+    pub(crate) editing: Option<zmail_setup::servers::ServerEdit>,
     /// The Proton sign-in in progress.
     #[cfg(feature = "proton")]
     pub(crate) proton: proton::ProtonFlow,
@@ -392,16 +407,11 @@ impl AccountSetupView {
             check_task: None,
             check_failure: None,
             password_with_servers: false,
+            editing: None,
             #[cfg(feature = "proton")]
             proton: proton::ProtonFlow::default(),
             _subscriptions: subscriptions,
         }
-    }
-
-    /// The account whose servers this flow edits (#469; not written yet).
-    #[allow(dead_code)]
-    pub(crate) fn editing_servers(&self) -> Option<&zmail_setup::servers::ServerEdit> {
-        None
     }
 
     /// Sets the note shown at the top of the flow.
@@ -822,6 +832,9 @@ impl AccountSetupView {
         if self.checking.is_some() || self.awaiting_confirmation() {
             return;
         }
+        if self.editing.is_some() {
+            return self.save_servers(window, cx);
+        }
         let Some(values) = self.validated(window, cx) else {
             return;
         };
@@ -840,7 +853,8 @@ impl AccountSetupView {
     /// Save anyway, after a failed sign-in test: stores the account
     /// untested, as someone setting up offline needs.
     pub(crate) fn save_anyway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.checking.is_some() || self.awaiting_confirmation() {
+        // Editing a stored account's servers saves only what was tested.
+        if self.checking.is_some() || self.awaiting_confirmation() || self.editing.is_some() {
             return;
         }
         let Some(values) = self.validated(window, cx) else {
@@ -947,6 +961,10 @@ impl AccountSetupView {
         self.checking = None;
         self.check_task = None;
         let failure = match result {
+            Ok(()) if self.editing.is_some() => {
+                self.store_servers(values, cx);
+                return;
+            }
             Ok(()) => {
                 self.store(values, window, cx);
                 return;

@@ -468,6 +468,9 @@ fn draw_title(app: &App, frame: &mut Frame, theme: Theme, area: Rect) {
         Screen::Outbox => "OUTBOX",
         Screen::Attachments => "ATTACHMENT INDEX",
         Screen::Accounts => "SETUP ACCOUNTS",
+        Screen::AddAccount if app.add.as_ref().is_some_and(|add| add.editing.is_some()) => {
+            "SERVER SETTINGS"
+        }
         Screen::AddAccount => "ADD ACCOUNT",
         Screen::EditAccount => match app.edit.as_ref().and_then(|edit| edit.form.as_ref()) {
             Some(form) if form.mode == zmail_setup::identity_editor::FormMode::Add => {

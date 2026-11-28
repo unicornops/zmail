@@ -252,6 +252,7 @@ impl FixtureView {
             "onboarding-sign-in-refused" => Self::Onboarding(OnboardingStep::SignInRefused),
             "onboarding-colour" => Self::Onboarding(OnboardingStep::Colour),
             "onboarding-syncing" => Self::Onboarding(OnboardingStep::Syncing),
+            "onboarding-edit-servers" => Self::Onboarding(OnboardingStep::EditServers),
             "sidebar" => Self::Sidebar,
             "accounts" => Self::Accounts,
             "multi-select" => Self::MultiSelect,
@@ -341,7 +342,10 @@ pub(crate) fn seed(store: &LocalStore, view: FixtureView, now: u64) -> Result<In
         FixtureView::Empty | FixtureView::Unlock(_) => return Ok(InitialView::Inbox),
         // Nothing is stored until the end of the server settings.
         FixtureView::Onboarding(step)
-            if !matches!(step, OnboardingStep::Colour | OnboardingStep::Syncing) =>
+            if !matches!(
+                step,
+                OnboardingStep::Colour | OnboardingStep::Syncing | OnboardingStep::EditServers
+            ) =>
         {
             return Ok(InitialView::Onboarding(step));
         }

@@ -496,6 +496,9 @@ pub enum Check {
     Credentials,
     /// Everything, before the account is stored.
     All,
+    /// The server settings alone, when an account's servers are edited
+    /// (`crate::servers`): the sign-in fields are not part of it.
+    Servers,
 }
 
 /// Checks the form and returns an error message for each field that needs
@@ -506,22 +509,35 @@ pub fn validate_account_form(
     check: Check,
 ) -> Vec<(AccountField, String)> {
     let mut errors = Vec::new();
-    /// Records `message` when `value` is empty; returns whether it isn't.
-    fn require(
-        errors: &mut Vec<(AccountField, String)>,
-        field: AccountField,
-        value: &str,
-        message: &str,
-    ) -> bool {
-        let present = !value.trim().is_empty();
-        if !present {
-            errors.push((field, message.to_owned()));
-        }
-        present
+    if check != Check::Servers {
+        validate_credentials(form, &mut errors);
     }
+    if check == Check::Credentials {
+        return errors;
+    }
+    validate_servers(form, &mut errors);
+    errors
+}
 
+/// Records `message` when `value` is empty; returns whether it isn't.
+fn require(
+    errors: &mut Vec<(AccountField, String)>,
+    field: AccountField,
+    value: &str,
+    message: &str,
+) -> bool {
+    let present = !value.trim().is_empty();
+    if !present {
+        errors.push((field, message.to_owned()));
+    }
+    present
+}
+
+/// The sign-in step's checks: the address, and the password or the
+/// OAuth2 client.
+fn validate_credentials(form: &AccountFormValues, errors: &mut Vec<(AccountField, String)>) {
     if require(
-        &mut errors,
+        errors,
         AccountField::Email,
         &form.email,
         "Enter your email address.",
@@ -531,7 +547,7 @@ pub fn validate_account_form(
     }
     if form.use_oauth {
         require(
-            &mut errors,
+            errors,
             AccountField::OauthClientId,
             &form.oauth_client_id,
             "Enter the OAuth client ID (under Advanced).",
@@ -566,7 +582,7 @@ pub fn validate_account_form(
                     "Enter the token endpoint as an https:// address.",
                 ),
             ] {
-                if require(&mut errors, field, value, missing)
+                if require(errors, field, value, missing)
                     && zmail_auth::check_endpoint(value).is_err()
                 {
                     errors.push((field, cleartext.to_owned()));
@@ -575,22 +591,23 @@ pub fn validate_account_form(
         }
     } else {
         require(
-            &mut errors,
+            errors,
             AccountField::Password,
             &form.password,
             "Enter the password or app password.",
         );
     }
-    if check == Check::Credentials {
-        return errors;
-    }
+}
 
+/// The server settings' checks, and the opt-in an unencrypted connection
+/// needs.
+fn validate_servers(form: &AccountFormValues, errors: &mut Vec<(AccountField, String)>) {
     match form.protocol {
         // Proton accounts are added by signing in to Proton, not here.
         ProtocolKind::Proton => {}
         ProtocolKind::Jmap => {
             if require(
-                &mut errors,
+                errors,
                 AccountField::JmapUrl,
                 &form.jmap_url,
                 "Enter the JMAP session URL.",
@@ -601,7 +618,7 @@ pub fn validate_account_form(
         }
         ProtocolKind::Imap => {
             if require(
-                &mut errors,
+                errors,
                 AccountField::ImapHost,
                 &form.imap_host,
                 "Enter the IMAP server.",
@@ -623,7 +640,7 @@ pub fn validate_account_form(
                 ));
             }
             if require(
-                &mut errors,
+                errors,
                 AccountField::SmtpHost,
                 &form.smtp_host,
                 "Enter the SMTP server.",
@@ -645,7 +662,6 @@ pub fn validate_account_form(
             "Confirm that you want to connect without encryption, or choose TLS.".to_owned(),
         ));
     }
-    errors
 }
 
 /// The OAuth2 provider preset the form's provider has, if any.
@@ -743,29 +759,7 @@ pub fn build_account_from_form(
         name => name.to_owned(),
     };
 
-    let (endpoint, username, outgoing) = match form.protocol {
-        ProtocolKind::Proton => bail!("Proton Mail accounts are added by signing in to Proton"),
-        ProtocolKind::Jmap => (
-            form.jmap_url.trim().to_owned(),
-            address.clone(),
-            OutgoingConfig::jmap_default(),
-        ),
-        ProtocolKind::Imap => {
-            let host = form.imap_host.trim();
-            let scheme = match form.imap_security {
-                Security::Tls => "imaps",
-                Security::None => "imap",
-                Security::StartTls => bail!("Zmail can't use STARTTLS for IMAP yet"),
-            };
-            let endpoint = format!("{scheme}://{host}:{}", parse_port(&form.imap_port)?);
-            let username = or_default(&form.imap_username, &address);
-            let mut outgoing = OutgoingConfig::smtp_default(form.smtp_host.trim());
-            outgoing.port = Some(parse_port(&form.smtp_port)?);
-            outgoing.security = Some(submission_security(form.smtp_security));
-            outgoing.username = Some(or_default(&form.smtp_username, &username));
-            (endpoint, username, outgoing)
-        }
-    };
+    let (endpoint, username, outgoing) = server_settings(form, &address)?;
 
     Ok((
         NewAccount {
@@ -791,6 +785,39 @@ pub fn build_account_from_form(
         },
         secret,
     ))
+}
+
+/// The incoming endpoint, the user name and the outgoing settings the
+/// form's server fields describe. An empty IMAP user name is
+/// `default_username`, as is a JMAP account's; an empty SMTP user name is
+/// the IMAP one.
+pub(crate) fn server_settings(
+    form: &AccountFormValues,
+    default_username: &str,
+) -> Result<(String, String, OutgoingConfig)> {
+    Ok(match form.protocol {
+        ProtocolKind::Proton => bail!("Proton Mail accounts are added by signing in to Proton"),
+        ProtocolKind::Jmap => (
+            form.jmap_url.trim().to_owned(),
+            default_username.to_owned(),
+            OutgoingConfig::jmap_default(),
+        ),
+        ProtocolKind::Imap => {
+            let host = form.imap_host.trim();
+            let scheme = match form.imap_security {
+                Security::Tls => "imaps",
+                Security::None => "imap",
+                Security::StartTls => bail!("Zmail can't use STARTTLS for IMAP yet"),
+            };
+            let endpoint = format!("{scheme}://{host}:{}", parse_port(&form.imap_port)?);
+            let username = or_default(&form.imap_username, default_username);
+            let mut outgoing = OutgoingConfig::smtp_default(form.smtp_host.trim());
+            outgoing.port = Some(parse_port(&form.smtp_port)?);
+            outgoing.security = Some(submission_security(form.smtp_security));
+            outgoing.username = Some(or_default(&form.smtp_username, &username));
+            (endpoint, username, outgoing)
+        }
+    })
 }
 
 /// The provider-agnostic OAuth2 client, from the Advanced fields.

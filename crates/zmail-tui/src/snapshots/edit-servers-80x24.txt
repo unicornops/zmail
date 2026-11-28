@@ -1,0 +1,24 @@
+  ZMAIL 0.0.0-test              SERVER SETTINGS           Folder: Unified Inbox
+  Server settings for Work
+  Change the servers this account connects to. Zmail tests the new settings
+  before it saves them.
+
+  IMAP server : mail.example.com
+         Port : 1993
+     Security : < TLS >
+    User name : me@work.example
+  SMTP server : mail.example.com
+         Port : 587
+     Security : < STARTTLS >
+    User name : me@work.example
+     Password : Password or app password
+
+  Leave the password empty to keep the saved one. A new server or user name
+  needs it again.
+
+
+
+
+
+Ret NextFld  ^U Clear     ^C Cancel
+Tab NextFld  Esc Back

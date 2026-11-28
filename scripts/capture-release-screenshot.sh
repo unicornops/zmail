@@ -116,6 +116,8 @@ MATRIX=(
   "onboarding-colour-dark onboarding-colour dark 1440 920"
   "onboarding-colour-light onboarding-colour light 1440 920"
   "onboarding-syncing-dark onboarding-syncing dark 1440 920"
+  "onboarding-edit-servers-dark onboarding-edit-servers dark 1440 920"
+  "onboarding-edit-servers-light onboarding-edit-servers light 1440 920"
   "onboarding-manual-dark-720 onboarding-manual dark 720 720"
   "inbox-dark-720 inbox dark 720 720"
   "inbox-light-720 inbox light 720 720"

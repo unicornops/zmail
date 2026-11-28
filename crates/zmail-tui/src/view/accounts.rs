@@ -313,9 +313,17 @@ pub(super) fn draw_edit(app: &mut App, frame: &mut Frame, theme: Theme, body: Re
         AuthKind::OAuth2 => "Sign in again in the browser (Enter)".to_owned(),
         AuthKind::ProtonSession => "Sign in to Proton again (Enter)".to_owned(),
     };
+    let servers = match &edit.servers_blocker {
+        None => format!("{} (Enter)", zmail_setup::servers::ACTION),
+        Some(_) => format!(
+            "{}: not for this account (Enter says why)",
+            zmail_setup::servers::ACTION
+        ),
+    };
     let rows = [
         sign_in,
         format!("Cache budget : < {} >", budget_label(edit.budget)),
+        servers,
     ];
     for (index, text) in rows.iter().enumerate().take(EDIT_ROWS) {
         let style = if index == edit.cursor {
@@ -536,12 +544,31 @@ pub(super) fn draw_add(app: &mut App, frame: &mut Frame, theme: Theme, body: Rec
             focus_line = form_lines(&mut out, add);
         }
         Step::Servers => {
-            out.heading(
-                "Your servers",
-                "Check them, or change them if your provider says otherwise.",
-            );
-            found_lines(&mut out, add);
+            match &add.editing {
+                Some(edit) => {
+                    out.heading(
+                        &zmail_setup::servers::heading(&sanitize_line(&edit.name)),
+                        zmail_setup::servers::DETAIL,
+                    );
+                    if edit.resets_mail(&add.form) {
+                        out.line(zmail_setup::servers::RESET_TITLE, theme.bold());
+                        out.para(zmail_setup::servers::RESET_TEXT, Style::new(), 0);
+                        out.blank();
+                    }
+                }
+                None => {
+                    out.heading(
+                        "Your servers",
+                        "Check them, or change them if your provider says otherwise.",
+                    );
+                    found_lines(&mut out, add);
+                }
+            }
             focus_line = form_lines(&mut out, add);
+            if add.editing.is_some() {
+                out.blank();
+                out.para(zmail_setup::servers::PASSWORD_NOTE, theme.faint(), 0);
+            }
             if add.form.uses_cleartext() {
                 out.blank();
                 out.para(
@@ -1139,7 +1166,7 @@ fn testing_lines(out: &mut Lines, add: &AddAccount) {
         "Testing the connection",
         "Zmail signs in and out again, and sends nothing.",
     );
-    let Ok((account, _)) = zmail_setup::build_account_from_form(&add.form) else {
+    let Some(account) = add.check_account() else {
         return;
     };
     let mut parts = vec![CheckPart::Incoming];

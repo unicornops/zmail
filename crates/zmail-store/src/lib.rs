@@ -1361,16 +1361,8 @@ impl LocalStore {
 
         // The rows are gone; a file that cannot be removed now is only
         // disk space, so it does not fail the removal.
-        let storage = self.attachment_storage_dir();
-        for (path, used) in attachments.iter().zip(still_used) {
-            let relative = Path::new(path);
-            let contained = relative
-                .components()
-                .all(|component| matches!(component, std::path::Component::Normal(_)));
-            if !used && contained {
-                let _ = fs::remove_file(storage.join(relative));
-            }
-        }
+        let attachments: Vec<(String, bool)> = attachments.into_iter().zip(still_used).collect();
+        self.remove_unused_attachment_files(&attachments);
         for path in draft_files {
             let _ = fs::remove_file(path);
         }
@@ -3409,10 +3401,64 @@ impl LocalStore {
         account_id: i64,
         snapshot: &AccountSyncSnapshot,
     ) -> Result<()> {
+        self.replace_snapshot(account_id, None, snapshot)
+    }
+
+    /// [`LocalStore::replace_account_snapshot`] for a sync that read the
+    /// account's server as `endpoint` and `username`: refused, with
+    /// nothing written, when the account's server settings have changed
+    /// since (#469). Mail read from the old server never lands in an
+    /// account that now points at another one; the sync runs again
+    /// against the new server.
+    pub fn replace_account_snapshot_from(
+        &self,
+        account_id: i64,
+        endpoint: &str,
+        username: &str,
+        snapshot: &AccountSyncSnapshot,
+    ) -> Result<()> {
+        self.replace_snapshot(account_id, Some((endpoint, username)), snapshot)
+    }
+
+    fn replace_snapshot(
+        &self,
+        account_id: i64,
+        source: Option<(&str, &str)>,
+        snapshot: &AccountSyncSnapshot,
+    ) -> Result<()> {
         let mut conn = self.connection()?;
         let transaction = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .context("failed to begin the snapshot transaction")?;
+
+        if let Some((endpoint, username)) = source {
+            let current = transaction
+                .query_row(
+                    "SELECT protocol_kind, endpoint, username FROM accounts WHERE id = ?1",
+                    params![account_id],
+                    |row| {
+                        Ok((
+                            protocol_from_db(row.get::<_, String>(0)?)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()
+                .context("failed to read the account's server")?;
+            let same = current.is_some_and(|(protocol, current_endpoint, current_username)| {
+                servers::same_login(
+                    protocol,
+                    (endpoint, username),
+                    (&current_endpoint, &current_username),
+                )
+            });
+            if !same {
+                bail!(
+                    "the account's server settings changed during the sync, so the mail it read from the old server was not kept"
+                );
+            }
+        }
 
         if let Some(identities) = &snapshot.identities {
             replace_account_identities(&transaction, account_id, identities)?;
@@ -3541,19 +3587,6 @@ impl LocalStore {
             .context("failed to commit the snapshot transaction")?;
         lap.mark(MergePhase::Commit);
         Ok(())
-    }
-
-    /// [`LocalStore::replace_account_snapshot`] for a sync that read the
-    /// account's server as `endpoint` and `username` (#469; not written
-    /// yet).
-    pub fn replace_account_snapshot_from(
-        &self,
-        account_id: i64,
-        _endpoint: &str,
-        _username: &str,
-        snapshot: &AccountSyncSnapshot,
-    ) -> Result<()> {
-        self.replace_account_snapshot(account_id, snapshot)
     }
 
     /// Stores a checkpoint in the middle of a sync, once a write it

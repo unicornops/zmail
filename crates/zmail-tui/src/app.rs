@@ -650,8 +650,7 @@ pub struct App {
     /// Counts Adds and their steps, so background work for one left
     /// behind is ignored.
     pub(crate) setup_generation: u64,
-    /// The connection test (#469; not wired up yet).
-    #[allow(dead_code)]
+    /// The connection test Add and the server settings run.
     pub(crate) sign_in_check: crate::accounts::SignInCheck,
 
     /// The Attachment Index.

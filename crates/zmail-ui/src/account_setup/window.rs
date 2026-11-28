@@ -62,13 +62,37 @@ pub(super) fn open_sign_in_again(account_id: i64, cx: &mut App) {
 #[cfg(feature = "proton")]
 const SIGN_IN_AGAIN_TITLE: &str = "Sign In Again";
 
-/// Shows `message` in every main window, and re-reads their store.
-#[cfg(feature = "proton")]
+/// Opens the window on editing the server settings of `account_id`. An
+/// open window is reused unless its flow has stored an account.
+pub(super) fn open_edit_servers(account_id: i64, cx: &mut App) {
+    let Some(handle) = open_window_with(None, cx) else {
+        return;
+    };
+    let _ = handle.update(cx, |this, window, cx| {
+        this.setup.update(cx, |setup, cx| {
+            if setup.account_id.is_none() {
+                setup.edit_servers(account_id, window, cx);
+            }
+        });
+        if this.setup.read(cx).editing_servers().is_some() {
+            window.set_window_title(EDIT_SERVERS_TITLE);
+        }
+    });
+}
+
+/// The window's title while it edits an account's server settings.
+const EDIT_SERVERS_TITLE: &str = "Server Settings";
+
+/// Shows `message` in every main window, and re-reads their store and
+/// the Settings window's.
 pub(super) fn show_status_everywhere(message: &str, cx: &mut App) {
     for_each_workspace(cx, |view, cx| {
         view.refresh_from_store(cx);
         view.show_status(message.to_owned(), cx);
     });
+    if let Some(settings) = crate::settings::window(cx) {
+        let _ = settings.update(cx, |root, _, cx| root.refresh(cx));
+    }
 }
 
 /// Opens the window, or brings the open one forward with `notice`, and
@@ -201,7 +225,9 @@ impl AddAccountWindow {
         if self.setup.read(cx).signing_in_again().is_some() {
             return SIGN_IN_AGAIN_TITLE;
         }
-        let _ = cx;
+        if self.setup.read(cx).editing_servers().is_some() {
+            return EDIT_SERVERS_TITLE;
+        }
         WINDOW_TITLE
     }
 }

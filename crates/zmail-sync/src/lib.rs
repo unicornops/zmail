@@ -991,7 +991,7 @@ impl SyncService {
     ///
     /// Credentials are re-resolved on every reconnect so OAuth2 accounts
     /// pick up refreshed access tokens without restarting the watcher.
-    async fn run_mail_watcher(&self, target: SyncTarget, poll_interval: Duration) {
+    async fn run_mail_watcher(&self, mut target: SyncTarget, poll_interval: Duration) {
         let mut backoff = Backoff::reconnect();
         let mut notify_allowed = true;
         let mut wake = self.inner.wake.subscribe();
@@ -1002,6 +1002,12 @@ impl SyncService {
                 self.unwatch_account(target.id);
                 self.forget_proton_session(target.id).await;
                 return;
+            }
+            // Each connection reads the account's server again, so one
+            // whose server settings changed (#469) connects to the new
+            // server once woken, never to the old one.
+            if let Ok(Some(current)) = self.inner.store.sync_target(target.id) {
+                target = current;
             }
 
             if target.protocol == ProtocolKind::Proton {
@@ -1580,9 +1586,14 @@ impl SyncService {
                 target.protocol
             ),
         )?;
-        self.inner
-            .store
-            .replace_account_snapshot(target.id, snapshot)?;
+        // Refused when the account's server changed while this sync read
+        // the old one (#469); the retry reads the new one.
+        self.inner.store.replace_account_snapshot_from(
+            target.id,
+            &target.endpoint,
+            &target.username,
+            snapshot,
+        )?;
         self.notify_new_mail(target, existing_mailboxes, snapshot);
         Ok(())
     }

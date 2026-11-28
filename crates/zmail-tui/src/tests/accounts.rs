@@ -455,6 +455,7 @@ fn change_lists_identities_and_offers_both_directions_for_a_differing_one() {
     keys(&mut app, "c");
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Down);
     for (width, height) in [(80, 24), (160, 48)] {
         let text = screen(&mut app, width, height);
         assert!(
@@ -514,7 +515,10 @@ fn change_lists_identities_and_offers_both_directions_for_a_differing_one() {
         app.status.as_deref(),
         Some("Removed help@work.example from Zmail")
     );
-    assert_eq!(app.edit.as_ref().expect("still changing").cursor, 2);
+    assert_eq!(
+        app.edit.as_ref().expect("still changing").cursor,
+        crate::accounts::EDIT_ROWS
+    );
 }
 
 #[test]
@@ -524,6 +528,7 @@ fn the_identity_form_edits_an_identity_and_new_mail_uses_it() {
     let work = app.accounts[0].id;
     keys(&mut app, "sa");
     keys(&mut app, "c");
+    key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Down);
 
@@ -653,6 +658,7 @@ fn a_jmap_identity_keeps_its_address_and_the_server_is_offered_each_change() {
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Down);
     keys(&mut app, "c");
+    key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Down);
     for (width, height) in [(80, 24), (160, 48)] {
@@ -839,6 +845,7 @@ fn a_jmap_identity_keeps_its_address_and_the_server_is_offered_each_change() {
         "{:?}",
         app.status
     );
+    key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Enter);
     let form = app

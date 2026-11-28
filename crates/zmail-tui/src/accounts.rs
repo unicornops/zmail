@@ -14,8 +14,13 @@
 //! identity; then the account is saved and its first sync starts, here when
 //! this Zmail holds the sync lock, otherwise in the Zmail that does.
 //!
-//! **Change** has the account's sign-in and cache budget, then its
-//! identities. Its sign-in row takes a new password, runs the browser
+//! **Change** has the account's sign-in, cache budget and server
+//! settings, then its identities. Its server settings row opens Add's
+//! servers step on the account (#469, `zmail_setup::servers`): the
+//! protocol fixed, the password last (left empty, the saved one is used
+//! and kept), the connection test, then the settings are saved in place
+//! and Change shows again. A failed test saves nothing. Proton and OAuth
+//! accounts keep their servers, and Enter on the row says why. Its sign-in row takes a new password, runs the browser
 //! sign-in again for OAuth2, or, for a Proton account, opens Proton's
 //! sign-in steps for it, its address fixed, whether or not Proton has
 //! ended the session: the new session replaces the old one (signed out
@@ -44,17 +49,17 @@
 //!   There is no device flow: Google doesn't allow the Gmail scope with
 //!   it. The URL is always shown, so it can be opened by hand.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use zeroize::Zeroize;
 use zmail_auth::{OAuth2Client, TokenSet};
 use zmail_autodiscover::{Discovery, EmailAddress, MailSettings, Provider, Security, Source};
 use zmail_core::{
-    AccountSummary, AuthKind, ProtocolKind,
+    AccountSummary, AuthKind, NewAccount, ProtocolKind,
     identity_sync::{IdentitySyncStatus, SyncedIdentity},
 };
-use zmail_security::terminal::sanitize_line;
+use zmail_security::{Zeroizing, terminal::sanitize_line};
 use zmail_setup::{
     AccountField, AccountFormValues, AccountSetupSecret, Check, SyncProgress,
     accounts::{self, RemoveError},
@@ -63,7 +68,9 @@ use zmail_setup::{
     discovery::{self, Next, Outcome},
     form::{IMAP_SECURITY, SMTP_SECURITY},
     oauth::{BrowserSignIn, CancelSignIn, REDIRECT_TIMEOUT},
-    providers, validate_account_form,
+    providers,
+    servers::{self, ServerEdit},
+    validate_account_form,
 };
 
 use crate::app::{App, CommandEntry, Effect, Notice, Prompt, Screen, entry};
@@ -198,23 +205,18 @@ impl Row {
 }
 
 /// What the connection test answers, in the background.
-pub(crate) type CheckFuture =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CheckFailure>> + Send>>;
+pub(crate) type CheckFuture = Pin<Box<dyn Future<Output = Result<(), CheckFailure>> + Send>>;
 
-/// The connection test (#469: a seam for tests; not wired up yet).
+/// The connection test Add and the server settings run:
+/// `zmail_setup::check`, unless a test puts a fake in its place.
 #[derive(Clone)]
-#[allow(dead_code)]
 pub(crate) struct SignInCheck(
-    pub(crate)  std::sync::Arc<
-        dyn Fn(zmail_core::NewAccount, zmail_security::Zeroizing<String>, CheckPart) -> CheckFuture
-            + Send
-            + Sync,
-    >,
+    pub(crate) Arc<dyn Fn(NewAccount, Zeroizing<String>, CheckPart) -> CheckFuture + Send + Sync>,
 );
 
 impl Default for SignInCheck {
     fn default() -> Self {
-        Self(std::sync::Arc::new(|account, secret, part| {
+        Self(Arc::new(|account, secret, part| {
             Box::pin(async move { check::check_part(&account, &secret, part).await })
         }))
     }
@@ -363,10 +365,9 @@ pub struct AddAccount {
     /// (Change); `None` adds an account.
     #[cfg(feature = "proton")]
     pub again: Option<SignInAgain>,
-    /// The stored account whose server settings are edited (#469; not
-    /// written yet).
-    #[allow(dead_code)]
-    pub editing: Option<zmail_setup::servers::ServerEdit>,
+    /// The stored account whose server settings the servers step edits
+    /// (Change); `None` adds an account.
+    pub editing: Option<ServerEdit>,
 }
 
 /// Signing in to a Proton account again: the account keeps its id, its
@@ -438,7 +439,13 @@ impl AddAccount {
             }
             Step::Credentials => vec![field(AccountField::Name), field(AccountField::Password)],
             Step::Servers => {
-                let mut rows = vec![Row::Protocol];
+                // An edited account keeps its protocol, and its password
+                // is asked for under the servers.
+                let mut rows = if self.editing.is_some() {
+                    Vec::new()
+                } else {
+                    vec![Row::Protocol]
+                };
                 match self.form.protocol {
                     ProtocolKind::Jmap => rows.push(field(AccountField::JmapUrl)),
                     _ => rows.extend([
@@ -454,6 +461,9 @@ impl AddAccount {
                 }
                 if self.form.uses_cleartext() {
                     rows.push(Row::Cleartext);
+                }
+                if self.editing.is_some() {
+                    rows.push(field(AccountField::Password));
                 }
                 rows
             }
@@ -473,6 +483,20 @@ impl AddAccount {
             #[cfg(feature = "proton")]
             Step::ProtonMailboxPassword => vec![field(AccountField::ProtonMailboxPassword)],
             _ => Vec::new(),
+        }
+    }
+
+    /// The account the connection test signs in to: the form's, or with
+    /// an edited account's settings.
+    pub fn check_account(&self) -> Option<NewAccount> {
+        match &self.editing {
+            Some(edit) => edit
+                .settings(&self.form)
+                .ok()
+                .map(|settings| edit.check_account(&settings)),
+            None => build_account_from_form(&self.form)
+                .ok()
+                .map(|(account, _)| account),
         }
     }
 
@@ -671,13 +695,15 @@ pub struct EditAccount {
     pub identity_busy: bool,
     /// The identity form, while it is open.
     pub form: Option<IdentityEditor>,
+    /// Why the server settings can't be changed, if they can't.
+    pub servers_blocker: Option<String>,
 }
 
-/// The fixed rows of Change, before the identities.
-pub const EDIT_ROWS: usize = 2;
+/// The fixed rows of Change, before the identities: the sign-in, the
+/// cache budget and the server settings.
+pub const EDIT_ROWS: usize = 3;
 
-/// Change's server settings row (#469; not written yet).
-#[allow(dead_code)]
+/// Change's server settings row.
 pub const SERVERS_ROW: usize = 2;
 
 impl EditAccount {
@@ -775,6 +801,7 @@ impl App {
             .store
             .list_hidden_identities(account.id)
             .unwrap_or_default();
+        let servers_blocker = servers::edit_blocker(&self.store, account.id);
         self.edit = Some(EditAccount {
             account,
             auth,
@@ -787,6 +814,7 @@ impl App {
             hidden,
             identity_busy: false,
             form: None,
+            servers_blocker,
         });
         self.goto(Screen::EditAccount);
     }
@@ -1063,6 +1091,7 @@ impl App {
     /// again, back to the account's Change, which it came from.
     fn cancel_add(&mut self) {
         let again = self.add.as_ref().is_some_and(AddAccount::signing_in_again);
+        let editing = self.add.as_ref().is_some_and(|add| add.editing.is_some());
         if let Some(mut add) = self.add.take() {
             #[cfg(feature = "proton")]
             if let Some(abort) = add.proton.abort() {
@@ -1074,6 +1103,11 @@ impl App {
         if again {
             self.back_to_change();
             self.status = Some("Not signed in to Proton again".to_owned());
+            return;
+        }
+        if editing {
+            self.back_to_change();
+            self.status = Some("Server settings not changed".to_owned());
             return;
         }
         self.goto(Screen::Accounts);
@@ -1299,6 +1333,9 @@ impl App {
     }
 
     fn submit_servers(&mut self) {
+        if self.add.as_ref().is_some_and(|add| add.editing.is_some()) {
+            return self.submit_edited_servers();
+        }
         let over_ssh = self.env.over_ssh;
         let sender = self.notice_sender();
         let Some(add) = self.add.as_mut() else {
@@ -1363,11 +1400,47 @@ impl App {
         });
     }
 
+    /// The servers step's Enter on an edited account: checks the form,
+    /// then tests the new settings with the typed password or the saved
+    /// one.
+    fn submit_edited_servers(&mut self) {
+        let secrets = self.secrets.clone();
+        let Some(add) = self.add.as_mut() else {
+            return;
+        };
+        let Some(edit) = add.editing.clone() else {
+            return;
+        };
+        let errors = edit.validate(&add.form);
+        if !errors.is_empty() {
+            add.errors = errors.into_iter().collect();
+            add.focus_error();
+            return;
+        }
+        add.errors.clear();
+        add.error = None;
+        let Some(account) = add.check_account() else {
+            return;
+        };
+        let secret = match secrets
+            .as_deref()
+            .map(|secrets| servers::sign_in_secret(secrets, edit.account_id, &add.form))
+        {
+            Some(Ok(secret)) => secret,
+            Some(Err(error)) => {
+                add.errors
+                    .insert(AccountField::Password, sentence(&format!("{error:#}")));
+                add.focus_error();
+                return;
+            }
+            None => return,
+        };
+        self.run_check(account, secret);
+    }
+
     /// Starts the connection test with the password or the browser's
     /// token.
     fn start_check(&mut self) {
-        let runtime = self.runtime.clone();
-        let sender = self.notice_sender();
         let Some(add) = self.add.as_mut() else {
             return;
         };
@@ -1383,6 +1456,18 @@ impl App {
                 return;
             }
         };
+        self.run_check(account, Zeroizing::new(secret));
+    }
+
+    /// Tests `account`'s sign-in with `secret` in the background, the
+    /// incoming server first.
+    fn run_check(&mut self, account: NewAccount, secret: Zeroizing<String>) {
+        let runtime = self.runtime.clone();
+        let sender = self.notice_sender();
+        let check = self.sign_in_check.clone();
+        let Some(add) = self.add.as_mut() else {
+            return;
+        };
         let Some(runtime) = runtime else {
             add.error = Some("This Zmail has no network runtime to test the connection".to_owned());
             return;
@@ -1397,7 +1482,7 @@ impl App {
                     generation,
                     part,
                 })));
-                result = check::check_part(&account, &secret, part).await;
+                result = (check.0)(account.clone(), secret.clone(), part).await;
                 if result.is_err() {
                     break;
                 }
@@ -1457,6 +1542,45 @@ impl App {
         self.refresh_add_progress();
     }
 
+    /// The connection test passed on an edited account: saves its
+    /// settings, then back to Change. A failure to save changes nothing.
+    fn save_edited_servers(&mut self) {
+        let (Some(secrets), Some(add)) = (self.secrets.clone(), self.add.as_mut()) else {
+            return;
+        };
+        let Some(edit) = add.editing.clone() else {
+            return;
+        };
+        match servers::save(
+            &self.store,
+            secrets.as_ref(),
+            self.sync.as_ref(),
+            &edit,
+            &add.form,
+        ) {
+            Ok(message) => {
+                if let Some(mut add) = self.add.take() {
+                    add.forget_secrets();
+                }
+                self.setup_generation += 1;
+                self.back_to_change();
+                if let Some(edit) = self.edit.as_mut()
+                    && let Some(account) = self
+                        .accounts
+                        .iter()
+                        .find(|account| account.id == edit.account.id)
+                {
+                    edit.account = account.clone();
+                }
+                self.status = Some(sanitize_line(&message));
+            }
+            Err(error) => {
+                add.error = Some(format!("{error:#}"));
+                add.return_to(Step::Servers);
+            }
+        }
+    }
+
     /// Reads the new account's first sync from the store.
     pub(crate) fn refresh_add_progress(&mut self) {
         let Some(add) = self.add.as_mut() else {
@@ -1510,6 +1634,39 @@ impl App {
                 self.run_discovery();
             }
             SetupEvent::Checking { part, .. } => add.checking = Some(part),
+            SetupEvent::Checked { result, .. } if add.editing.is_some() => {
+                add.checking = None;
+                match result {
+                    Ok(()) => self.save_edited_servers(),
+                    Err(failure) => {
+                        let field = if failure.refused {
+                            AccountField::Password
+                        } else {
+                            match (failure.field(), add.form.protocol) {
+                                (AccountField::ImapHost, ProtocolKind::Jmap) => {
+                                    AccountField::JmapUrl
+                                }
+                                (field, _) => field,
+                            }
+                        };
+                        add.error = Some(format!(
+                            "{} {}",
+                            servers::NOTHING_CHANGED,
+                            failure.summary()
+                        ));
+                        add.errors.insert(
+                            field,
+                            if failure.refused {
+                                "The server refused this sign-in.".to_owned()
+                            } else {
+                                "Check this server.".to_owned()
+                            },
+                        );
+                        add.return_to(Step::Servers);
+                        add.focus_error();
+                    }
+                }
+            }
             SetupEvent::Checked { result, .. } => {
                 add.checking = None;
                 match result {
@@ -1615,6 +1772,7 @@ impl App {
                 self.goto(Screen::Accounts);
             }
             KeyCode::Enter if edit.cursor == 0 => self.sign_in_again(),
+            KeyCode::Enter if edit.cursor == SERVERS_ROW => self.edit_servers(),
             KeyCode::Enter | KeyCode::Right | KeyCode::Char(' ' | '>' | '.')
                 if edit.cursor == 1 =>
             {
@@ -1758,6 +1916,31 @@ impl App {
             .list_hidden_identities(edit.account.id)
             .unwrap_or_default();
         edit.cursor = edit.cursor.min(edit.rows() - 1);
+    }
+
+    /// Change's server settings row: Add's servers step on the account,
+    /// or why its servers can't be changed.
+    fn edit_servers(&mut self) {
+        let Some(account_id) = self.edit.as_ref().map(|edit| edit.account.id) else {
+            return;
+        };
+        if !self.can_add_accounts() {
+            return;
+        }
+        let edit = match ServerEdit::open(&self.store, account_id) {
+            Ok(edit) => edit,
+            Err(reason) => {
+                self.status = Some(reason);
+                return;
+            }
+        };
+        self.setup_generation += 1;
+        let mut add = AddAccount::new(self.setup_generation);
+        add.form = edit.form();
+        add.editing = Some(edit);
+        add.step = Step::Servers;
+        self.add = Some(add);
+        self.goto(Screen::AddAccount);
     }
 
     /// Change's first row: a new password, or the browser sign-in again.
