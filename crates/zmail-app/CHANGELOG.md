@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.44.0](https://github.com/unicornops/zmail/compare/v0.43.0...v0.44.0) (2026-11-28)
+
+
+### Features
+
+* **ui:** let notifications show only "New mail" ([#569](https://github.com/unicornops/zmail/issues/569)) ([0af6c7b](https://github.com/unicornops/zmail/commit/0af6c7b6caf50954ece32834635f2c435f032bdf))
+
 ## [0.43.0](https://github.com/unicornops/zmail/compare/v0.42.0...v0.43.0) (2026-11-28)
 
 
