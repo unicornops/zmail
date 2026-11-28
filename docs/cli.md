@@ -19,10 +19,10 @@ $ echo $?
 2
 ```
 
-The help of Zmail 0.34.1, `zmail-app --help`:
+The help of Zmail 0.44.0, `zmail-app --help`:
 
 ```text
-Zmail 0.34.1: email on the desktop and in the terminal.
+Zmail 0.44.0: email on the desktop and in the terminal.
 
 Usage: zmail-app [COMMAND] [ARGUMENTS] [OPTIONS]
 With no command, zmail-app opens the desktop app.
