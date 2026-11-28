@@ -48,7 +48,9 @@ pub struct SetupServices {
 /// Stores a validated form and returns the new account id and the status
 /// message for the user. Then starts the first sync, or the OAuth2 browser
 /// flow that ends in it, when there is a sync service (a frontend reading
-/// a fixture store has none).
+/// a fixture store has none). Both frontends store an OAuth2 account with
+/// [`store_authorized_account`] instead, once it has signed in and been
+/// tested; the browser flow here is for callers that store first.
 pub fn store_account(
     store: &Arc<LocalStore>,
     secrets: &Arc<dyn SecretStore>,
@@ -93,8 +95,8 @@ pub fn store_account(
 }
 
 /// Stores a validated OAuth2 form whose browser sign-in already finished
-/// (the terminal UI signs in before saving, so it can test the
-/// connection first): the account, then its grant, then the first sync.
+/// (the terminal UI and the desktop app sign in before saving, so they can
+/// test the connection first): the account, then its grant, then the first sync.
 /// An account whose grant can't be kept is removed again.
 pub fn store_authorized_account(
     store: &LocalStore,

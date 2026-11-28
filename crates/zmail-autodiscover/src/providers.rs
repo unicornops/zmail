@@ -127,18 +127,23 @@ impl Provider {
 
     /// Whether `host` is one of a built-in provider's servers.
     pub fn is_known_host(host: &str) -> bool {
+        Self::for_host(host).is_some()
+    }
+
+    /// The built-in provider whose own server `host` is (incoming or
+    /// outgoing), if any: `imap.gmail.com` is Google's. Only exact names
+    /// match.
+    pub fn for_host(host: &str) -> Option<Self> {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         Self::ALL
             .into_iter()
-            .flat_map(|provider| match provider.servers() {
+            .find(|provider| match provider.servers() {
                 Servers::Jmap(session_url) => url::Url::parse(session_url)
                     .ok()
                     .and_then(|url| url.host_str().map(str::to_owned))
-                    .into_iter()
-                    .collect::<Vec<_>>(),
-                Servers::ImapSmtp { imap, smtp } => vec![imap.0.to_owned(), smtp.0.to_owned()],
+                    .is_some_and(|known| known == host),
+                Servers::ImapSmtp { imap, smtp } => imap.0 == host || smtp.0 == host,
             })
-            .any(|known| known == host)
     }
 
     /// The provider whose mail servers `mx_host` belongs to, if any.

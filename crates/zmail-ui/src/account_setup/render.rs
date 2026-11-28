@@ -777,13 +777,68 @@ impl AccountSetupView {
         })
     }
 
-    /// The sign-in test's progress, or why it failed, with Save anyway.
+    /// The browser sign-in's wait, the sign-in test's progress, or why
+    /// either failed, with Save anyway after a failed test.
     fn render_check_status(&self, colors: &UiColors, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !matches!(
             self.stage,
-            Stage::Credentials | Stage::Result | Stage::Manual
+            Stage::Credentials | Stage::GoogleGuide | Stage::Result | Stage::Manual
         ) {
             return None;
+        }
+        if self.browser.is_some() {
+            let provider = self.form.provider.map_or_else(
+                || "your provider".to_owned(),
+                |provider| provider.to_string(),
+            );
+            return Some(
+                div()
+                    .debug_selector(|| "account-setup-browser-wait".into())
+                    .child(
+                        Banner::new(
+                            "account-setup-browser-wait",
+                            format!(
+                                "Zmail opened {provider}'s sign-in page in your browser. Once you approve access there, Zmail tests the sign-in and adds the account. Nothing is saved until then; Back stops waiting."
+                            ),
+                        )
+                        .tone(BannerTone::Info)
+                        .title("Finish signing in in your browser")
+                        .action(
+                            div()
+                                .debug_selector(|| "account-setup-browser-reopen".into())
+                                .child(
+                                    Button::new(
+                                        "account-setup-browser-reopen",
+                                        "Open the page again",
+                                    )
+                                    .icon("external-link")
+                                    .on_click(cx.listener(
+                                        |this, _: &ClickEvent, _, cx| this.reopen_browser(cx),
+                                    )),
+                                ),
+                        ),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if let Some(error) = &self.browser_failure {
+            // Nothing was saved, and with no grant there is nothing to save
+            // anyway: Continue signs in again.
+            return Some(
+                div()
+                    .debug_selector(|| "account-setup-browser-failed".into())
+                    .child(
+                        Banner::new(
+                            "account-setup-browser-failed",
+                            format!(
+                                "{error} Nothing was saved. Check the OAuth client, then continue to sign in again."
+                            ),
+                        )
+                        .tone(BannerTone::Caution)
+                        .title("The browser sign-in didn't finish"),
+                    )
+                    .into_any_element(),
+            );
         }
         if let Some((_, label)) = &self.checking {
             return Some(
@@ -798,6 +853,11 @@ impl AccountSetupView {
             );
         }
         let failure = self.check_failure.as_ref()?;
+        // What the provider needs, before what to do next.
+        let help = self
+            .check_help
+            .map(|help| format!("{help} "))
+            .unwrap_or_default();
         if self.editing.is_some() {
             // Nothing was saved, and there is no Save anyway: the account
             // keeps the settings it has.
@@ -805,7 +865,7 @@ impl AccountSetupView {
                 (
                     "The server refused the sign-in",
                     format!(
-                        "{} Correct the password or the user name and try again.",
+                        "{} {help}Correct the password or the user name and try again.",
                         zmail_setup::servers::NOTHING_CHANGED
                     ),
                 )
@@ -829,16 +889,21 @@ impl AccountSetupView {
                     .into_any_element(),
             );
         }
-        let (title, text) = if failure.refused {
-            (
+        let (title, text) = match (failure.refused, self.form.use_oauth) {
+            (true, false) => (
                 "The server refused the sign-in",
-                "Correct the password (or the user name) and try again. To set the account up now and sign in later, save it anyway.",
-            )
-        } else {
-            (
+                format!(
+                    "{help}Correct the password (or the user name) and try again. To set the account up now and sign in later, save it anyway."
+                ),
+            ),
+            (true, true) => (
+                "The server refused the sign-in",
+                "The browser sign-in finished, but the mail server refused its token. Check the OAuth client and its scopes, and that the account allows IMAP and SMTP (or JMAP) sign-in, then try again. To set the account up now and sign in later, save it anyway.".to_owned(),
+            ),
+            (false, _) => (
                 "Zmail couldn't reach the server",
-                "Check the server marked above and try again. If you're offline or the server is down, save the account anyway: it syncs once the server answers.",
-            )
+                "Check the server marked above and try again. If you're offline or the server is down, save the account anyway: it syncs once the server answers.".to_owned(),
+            ),
         };
         Some(
             Banner::new("account-setup-check-failed", text)
@@ -1130,7 +1195,7 @@ impl AccountSetupView {
     fn render_footer(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
         // Nothing moves on while the sign-in is tested, or before servers
         // outside the mail domain are confirmed.
-        let disabled = self.checking.is_some() || self.awaiting_confirmation();
+        let disabled = self.busy() || self.awaiting_confirmation();
         let primary = |id: &'static str, label: &'static str, cx: &mut Context<Self>| {
             div().debug_selector(move || id.into()).child(
                 Button::new(id, label)

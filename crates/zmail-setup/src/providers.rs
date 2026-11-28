@@ -5,8 +5,13 @@
 //! this module adds the rules around them that both frontends show.
 
 use zmail_autodiscover::{EmailAddress, Provider};
+use zmail_core::{NewAccount, ProtocolKind};
 
 use crate::google;
+
+/// What a provider that only takes OAuth2 (Microsoft 365) says when a
+/// password is refused.
+pub const OAUTH_ONLY_HELP: &str = "Microsoft 365 doesn't accept passwords from mail apps. Sign in with OAuth2 instead, with an OAuth client ID from your organisation.";
 
 /// Where to learn how to make an app password, for a provider that needs
 /// one: what to say, and the provider's help page.
@@ -69,6 +74,33 @@ pub fn provider_for_address(email: &EmailAddress) -> Option<Provider> {
         "icloud.com" | "me.com" | "mac.com" => Some(Provider::ICloud),
         _ => None,
     }
+}
+
+/// The provider an account belongs to, read from its servers
+/// (`imap.gmail.com` is Google's), or else from the consumer domain of its
+/// user name. A Google Workspace address on a company's own domain is
+/// found by its servers; one at a domain hosted elsewhere is not anyone's.
+pub fn provider_for_account(account: &NewAccount) -> Option<Provider> {
+    let incoming = match account.protocol {
+        ProtocolKind::Imap | ProtocolKind::Jmap => url::Url::parse(&account.endpoint)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned)),
+        ProtocolKind::Proton => None,
+    };
+    let outgoing = account
+        .outgoing
+        .as_ref()
+        .and_then(|outgoing| outgoing.host.clone());
+    incoming
+        .into_iter()
+        .chain(outgoing)
+        .find_map(|host| Provider::for_host(&host))
+        .or_else(|| {
+            EmailAddress::parse(&account.username)
+                .ok()
+                .as_ref()
+                .and_then(provider_for_address)
+        })
 }
 
 /// Whether `email` is at one of Proton's own domains, where the account

@@ -95,9 +95,7 @@ fn store_checked_account(
                 secret.sign_in_secret(),
                 part,
             ))
-            .map_err(|failure| {
-                anyhow::anyhow!("{}. Nothing was added.", line(&failure.summary()))
-            })?;
+            .map_err(|failure| anyhow::anyhow!("{}", check_failed_message(account, &failure)))?;
     }
     let account_id = store.insert_account(account)?;
     // As the window and the terminal UI do: nothing left under the new
@@ -114,6 +112,21 @@ fn store_checked_account(
         return Err(error.context("the account was not added"));
     }
     Ok(account_id)
+}
+
+/// What a failed connection test prints: the check's summary (filtered:
+/// it quotes the server), what the provider needs when that is likely the
+/// trouble, which the account's servers or address tell, and that nothing
+/// was added.
+fn check_failed_message(
+    account: &NewAccount,
+    failure: &zmail_setup::check::CheckFailure,
+) -> String {
+    let summary = line(&failure.summary());
+    match failure.provider_help(account, None) {
+        Some(help) => format!("{summary}. {help} Nothing was added."),
+        None => format!("{summary}. Nothing was added."),
+    }
 }
 
 /// Everything `add-imap` and `add-jmap` ask, checked.

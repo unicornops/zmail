@@ -250,6 +250,7 @@ impl FixtureView {
             "onboarding-manual" => Self::Onboarding(OnboardingStep::Manual),
             "onboarding-manual-cleartext" => Self::Onboarding(OnboardingStep::ManualCleartext),
             "onboarding-sign-in-refused" => Self::Onboarding(OnboardingStep::SignInRefused),
+            "onboarding-browser-sign-in" => Self::Onboarding(OnboardingStep::BrowserSignIn),
             "onboarding-colour" => Self::Onboarding(OnboardingStep::Colour),
             "onboarding-syncing" => Self::Onboarding(OnboardingStep::Syncing),
             "onboarding-edit-servers" => Self::Onboarding(OnboardingStep::EditServers),

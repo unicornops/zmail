@@ -26,7 +26,10 @@ in the browser's authorization URL.
 1. Launch Zmail, open **Add Account**, pick the **Gmail** preset, enter
    the client id and secret, and complete the browser consent on the
    loopback redirect. The preset fills `imaps://imap.gmail.com:993` and
-   `smtp.gmail.com:465` (implicit TLS).
+   `smtp.gmail.com:465` (implicit TLS). Nothing is saved until the
+   browser sign-in finishes and Zmail has signed in to both servers with
+   the new token; check that Back while the browser waits, or a denied
+   consent, leaves no account behind.
 2. Sync the account; confirm messages land in the local mirror and the
    IDLE watcher reports new mail.
 3. Compose and send a message; confirm Gmail accepts the submission with

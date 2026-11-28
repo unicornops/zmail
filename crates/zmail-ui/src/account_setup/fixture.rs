@@ -2,22 +2,25 @@
 //! view as if the user had got there, with made-up values on the reserved
 //! `example.com` domain and without touching the network.
 
-use gpui::{Context, Window};
+use gpui::{Context, Task, Window};
 use zmail_autodiscover::{
     AuthMethod, Discovery, EmailAddress, Found, Provider, Security, ServerSettings, Source, Step,
     StepFindings,
 };
 use zmail_core::AccountColor;
 use zmail_setup::check::{CheckFailure, CheckPart};
+use zmail_setup::oauth::CancelSignIn;
 
 use super::{
-    AccountField, AccountSetupServices, AccountSetupView, Check, OnboardingStep, Stage,
-    validate_account_form,
+    AccountField, AccountSetupServices, AccountSetupView, BrowserWait, Check, OnboardingStep,
+    Stage, validate_account_form,
 };
 
 /// A made-up Google client, shaped like a real one.
 const FIXTURE_CLIENT_ID: &str = "123456789012-fixture0example.apps.googleusercontent.com";
 const FIXTURE_SECRET: &str = "GOCSPX-fixture-not-a-secret";
+/// A made-up Microsoft Entra application ID.
+const FIXTURE_MICROSOFT_CLIENT_ID: &str = "00000000-0000-4000-8000-00000000f1c7";
 
 const NAME: &str = "Sam Taylor";
 const EMAIL: &str = "sam.taylor@example.com";
@@ -76,7 +79,26 @@ impl AccountSetupView {
                 self.form
                     .errors
                     .insert(AccountField::Password, failure.summary());
+                // What `CheckFailure::provider_help` says for Google.
+                self.check_help = zmail_setup::providers::app_password_help(Provider::Google)
+                    .map(|help| help.text);
                 self.check_failure = Some(failure);
+                Stage::Credentials
+            }
+            OnboardingStep::BrowserSignIn => {
+                fill(self, Some(Provider::Microsoft365), cx);
+                self.form.set_text(AccountField::Password, "", cx);
+                self.form.use_oauth = true;
+                self.advanced_open = true;
+                self.form
+                    .set_text(AccountField::OauthClientId, FIXTURE_MICROSOFT_CLIENT_ID, cx);
+                // Waiting for a browser that never answers.
+                self.browser = Some(BrowserWait {
+                    url: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+                        .to_owned(),
+                    cancel: CancelSignIn::default(),
+                    _task: Task::ready(()),
+                });
                 Stage::Credentials
             }
             OnboardingStep::GoogleGuide | OnboardingStep::GoogleGuideInvalid => {

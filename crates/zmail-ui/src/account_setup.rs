@@ -21,12 +21,16 @@
 //!    section 6, `discovery::needs_confirmation`).
 //! 6. **Colour**, then the **first sync** with progress.
 //!
-//! Before a password account is stored, its sign-in is tested on both
-//! servers (`zmail_setup::check`, [`SignInCheck`]), with progress. A
-//! failure is shown against the field to fix (the password, or the
-//! server's host), the form stays editable, and Save anyway stores the
-//! account untested, for setting up offline. An OAuth2 account signs in
-//! in the browser once stored, as before.
+//! Before an account is stored, its sign-in is tested on both servers
+//! (`zmail_setup::check`, [`SignInCheck`]), with progress. An OAuth2
+//! account signs in in the browser first ([`BrowserAuthorize`]), as the
+//! terminal UI does, and is tested with the access token it gets; a
+//! cancelled or failed browser sign-in stores nothing. A failure is shown
+//! against the field to fix (the password or the OAuth client, or the
+//! server's host), with the provider's help when it has some (an app
+//! password for Google and iCloud, OAuth2 for Microsoft 365). The form
+//! stays editable, and Save anyway stores the account untested, for
+//! setting up offline.
 //!
 //! The same manual form edits a stored account's server settings
 //! (`servers.rs`, #469): filled from the account, saved only once the
@@ -42,15 +46,18 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::FutureExt as _;
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, Global,
     SharedString, Subscription, Task, Window,
 };
+use zmail_auth::{OAuth2Client, TokenSet};
 use zmail_autodiscover::{Discovery, EmailAddress, MailSettings, Provider, Step};
 use zmail_core::{AccountColor, NewAccount, ProtocolKind};
 use zmail_security::SecretStore;
 use zmail_setup::check::{CheckFailure, CheckPart, check_label};
 use zmail_setup::discovery::{self, Next, Outcome};
+use zmail_setup::oauth::{BrowserSignIn, CancelSignIn, REDIRECT_TIMEOUT};
 use zmail_setup::{AccountFormValues, AccountSetupSecret};
 use zmail_store::LocalStore;
 use zmail_sync::SyncService;
@@ -131,6 +138,109 @@ impl SignInCheck {
         let check = self.0.clone();
         cx.background_spawn(async move { check(&account, &secret, part) })
     }
+}
+
+/// The OAuth2 browser sign-in an OAuth2 account goes through before it is
+/// tested and stored: `zmail_setup::oauth::BrowserSignIn` on a thread of
+/// its own, unless a test installs a fake as a global.
+#[derive(Clone)]
+pub(crate) struct BrowserAuthorize(pub(crate) Arc<AuthorizeFn>);
+
+/// Starts a browser sign-in for a client.
+pub(crate) type AuthorizeFn = dyn Fn(OAuth2Client) -> PendingSignIn + Send + Sync;
+
+/// A browser sign-in under way.
+pub(crate) struct PendingSignIn {
+    /// The page the browser opens.
+    pub(crate) url: String,
+    /// Stops the wait and frees the loopback port.
+    pub(crate) cancel: CancelSignIn,
+    /// The client and its tokens once the user approves access, or why
+    /// not.
+    pub(crate) finished:
+        futures_util::future::BoxFuture<'static, Result<(OAuth2Client, TokenSet), String>>,
+}
+
+impl Global for BrowserAuthorize {}
+
+impl BrowserAuthorize {
+    /// The installed sign-in, or the real one.
+    pub(crate) fn get(cx: &App) -> Self {
+        cx.try_global::<Self>()
+            .cloned()
+            .unwrap_or_else(|| Self(Arc::new(browser_sign_in)))
+    }
+}
+
+/// The real browser sign-in: the loopback wait blocks for up to
+/// [`REDIRECT_TIMEOUT`], so it runs on a thread of its own rather than
+/// holding one of the background executor's.
+fn browser_sign_in(client: OAuth2Client) -> PendingSignIn {
+    let sign_in = BrowserSignIn::new(client);
+    let url = sign_in.url().to_owned();
+    let cancel = sign_in.canceller();
+    let (sender, receiver) = futures_channel::oneshot::channel();
+    let spawned = std::thread::Builder::new()
+        .name("zmail-oauth2-sign-in".to_owned())
+        .spawn(move || {
+            let result = sign_in
+                .wait(REDIRECT_TIMEOUT)
+                .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(result);
+        });
+    let finished = async move {
+        if let Err(error) = spawned {
+            return Err(format!("Zmail couldn't start the browser sign-in: {error}"));
+        }
+        receiver
+            .await
+            .unwrap_or_else(|_| Err("the browser sign-in stopped before it finished".to_owned()))
+    }
+    .boxed();
+    PendingSignIn {
+        url,
+        cancel,
+        finished,
+    }
+}
+
+/// The browser sign-in the flow is waiting for. Dropping it (Back, a new
+/// attempt, closing the window) stops the wait.
+pub(crate) struct BrowserWait {
+    /// The page the browser was sent to, to open again.
+    pub(crate) url: String,
+    cancel: CancelSignIn,
+    _task: Task<()>,
+}
+
+impl Drop for BrowserWait {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+/// A finished browser sign-in, kept until the account is stored (or the
+/// flow moves away) so Save anyway can store it after a failed test.
+struct Authorized {
+    client: OAuth2Client,
+    /// The user name the tokens were tested for.
+    username: String,
+    tokens: TokenSet,
+}
+
+/// `text` with a capital first letter and a full stop, for an error chain
+/// shown as a sentence.
+fn sentence(text: &str) -> String {
+    let text = text.trim_end();
+    let mut chars = text.chars();
+    let mut sentence: String = match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => return String::new(),
+    };
+    if !sentence.ends_with(['.', '!', '?']) {
+        sentence.push('.');
+    }
+    sentence
 }
 
 /// Opens the Add Account window on the server settings of `account_id`
@@ -248,8 +358,10 @@ pub enum OnboardingStep {
     /// The manual form with an unencrypted SMTP server chosen.
     ManualCleartext,
     /// Google's sign-in step after the server refused the password, with
-    /// Save anyway.
+    /// the app password help and Save anyway.
     SignInRefused,
+    /// Microsoft 365's sign-in step, waiting for the browser sign-in.
+    BrowserSignIn,
     /// The colour step for the first seeded account.
     Colour,
     /// The first sync of the first seeded account.
@@ -314,6 +426,16 @@ pub(crate) struct AccountSetupView {
     check_task: Option<Task<()>>,
     /// Why the last sign-in test failed. The flow then offers Save anyway.
     pub(crate) check_failure: Option<CheckFailure>,
+    /// What the provider needs, when the failure is likely that
+    /// (`CheckFailure::provider_help`).
+    pub(crate) check_help: Option<&'static str>,
+    /// The browser sign-in an OAuth2 account is waiting for. Nothing is
+    /// stored while it runs.
+    pub(crate) browser: Option<BrowserWait>,
+    /// Why the last browser sign-in did not finish. Nothing was stored.
+    pub(crate) browser_failure: Option<String>,
+    /// The last browser sign-in's grant, until the account is stored.
+    authorized: Option<Authorized>,
     /// The server settings steps show the password too: the server refused
     /// it, and that is where the user is.
     pub(crate) password_with_servers: bool,
@@ -408,6 +530,10 @@ impl AccountSetupView {
             checking: None,
             check_task: None,
             check_failure: None,
+            check_help: None,
+            browser: None,
+            browser_failure: None,
+            authorized: None,
             password_with_servers: false,
             editing: None,
             servers_blocked: None,
@@ -508,8 +634,16 @@ impl AccountSetupView {
         if self.account_id.is_some() {
             return;
         }
-        // Leaving stops a sign-in test.
+        // Back while the browser sign-in waits only stops the wait (and
+        // frees the loopback port), so it can be tried again from here.
+        if self.browser.is_some() {
+            self.browser = None;
+            cx.notify();
+            return;
+        }
+        // Leaving stops a sign-in test, and forgets the browser's grant.
         self.stop_check();
+        self.authorized = None;
         // Leaving the guide goes back to the app password.
         if self.stage == Stage::GoogleGuide {
             self.form.use_oauth = false;
@@ -682,7 +816,7 @@ impl AccountSetupView {
     /// The sign-in step's Continue: a provider preset fills the servers
     /// and stores the account; Other runs autodiscovery.
     fn submit_credentials(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.checking.is_some() {
+        if self.busy() {
             return;
         }
         let values = self.form.values(cx);
@@ -829,10 +963,24 @@ impl AccountSetupView {
     // Storing the account
     // -----------------------------------------------------------------------
 
-    /// Validates everything, tests a password sign-in, and stores the
-    /// account, then moves to the colour step.
+    /// Whether a sign-in test or a browser sign-in is running: nothing
+    /// moves on meanwhile.
+    pub(crate) fn busy(&self) -> bool {
+        self.checking.is_some() || self.browser.is_some()
+    }
+
+    /// Forgets the last failure, before trying again.
+    fn clear_failure(&mut self) {
+        self.check_failure = None;
+        self.check_help = None;
+        self.browser_failure = None;
+    }
+
+    /// Validates everything, then tests the sign-in (for an OAuth2
+    /// account, after signing in in the browser) and stores the account,
+    /// then moves to the colour step.
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.checking.is_some() || self.awaiting_confirmation() {
+        if self.busy() || self.awaiting_confirmation() {
             return;
         }
         if self.editing.is_some() {
@@ -841,30 +989,136 @@ impl AccountSetupView {
         let Some(values) = self.validated(window, cx) else {
             return;
         };
-        // An OAuth2 account signs in in the browser once it is stored.
         match zmail_setup::build_account_from_form(&values) {
             Ok((account, AccountSetupSecret::Password(secret))) => {
-                self.check_failure = None;
+                self.clear_failure();
                 let secret = Arc::from(secret.as_str());
                 self.start_check(values, Arc::new(account), secret, window, cx);
             }
-            Ok((_, AccountSetupSecret::OAuth2(_))) => self.store(&values, window, cx),
+            // Every attempt signs in in the browser again: the user may
+            // have changed the client or the account since.
+            Ok((account, AccountSetupSecret::OAuth2(client))) => {
+                self.clear_failure();
+                self.start_browser_sign_in(values, Arc::new(account), client, true, window, cx);
+            }
             Err(error) => cx.emit(AccountSetupEvent::Error(format!("{error:#}"))),
         }
     }
 
     /// Save anyway, after a failed sign-in test: stores the account
-    /// untested, as someone setting up offline needs.
+    /// untested, as someone setting up offline needs. An OAuth2 account
+    /// keeps the grant it was tested with, or, when its client or user
+    /// name changed since, signs in in the browser again first.
     pub(crate) fn save_anyway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Editing a stored account's servers saves only what was tested.
-        if self.checking.is_some() || self.awaiting_confirmation() || self.editing.is_some() {
+        if self.busy() || self.awaiting_confirmation() || self.editing.is_some() {
             return;
         }
         let Some(values) = self.validated(window, cx) else {
             return;
         };
-        self.check_failure = None;
+        self.clear_failure();
+        if values.use_oauth {
+            match zmail_setup::build_account_from_form(&values) {
+                Ok((account, AccountSetupSecret::OAuth2(client))) => {
+                    let granted = self.authorized.as_ref().is_some_and(|authorized| {
+                        authorized.client == client && authorized.username == account.username
+                    });
+                    if !granted {
+                        self.start_browser_sign_in(
+                            values,
+                            Arc::new(account),
+                            client,
+                            false,
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    cx.emit(AccountSetupEvent::Error(format!("{error:#}")));
+                    return;
+                }
+            }
+        }
         self.store(&values, window, cx);
+    }
+
+    /// Opens the browser on `client`'s sign-in page and waits for it off
+    /// the UI thread. Then tests `account` with the access token
+    /// (`test`), or stores it untested (Save anyway).
+    fn start_browser_sign_in(
+        &mut self,
+        values: AccountFormValues,
+        account: Arc<NewAccount>,
+        client: OAuth2Client,
+        test: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.authorized = None;
+        let PendingSignIn {
+            url,
+            cancel,
+            finished,
+        } = (BrowserAuthorize::get(cx).0)(client);
+        cx.open_url(&url);
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = finished.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.browser_finished(values, account, result, test, window, cx);
+            });
+        });
+        self.browser = Some(BrowserWait {
+            url,
+            cancel,
+            _task: task,
+        });
+        cx.notify();
+    }
+
+    /// The browser sign-in page, opened again (the browser was closed, or
+    /// opened somewhere out of sight).
+    pub(crate) fn reopen_browser(&self, cx: &mut Context<Self>) {
+        if let Some(browser) = &self.browser {
+            cx.open_url(&browser.url);
+        }
+    }
+
+    /// The browser sign-in's answer: test the account with its access
+    /// token (or store it, for Save anyway), or say why it didn't finish.
+    /// A failed sign-in stores nothing.
+    fn browser_finished(
+        &mut self,
+        values: AccountFormValues,
+        account: Arc<NewAccount>,
+        result: Result<(OAuth2Client, TokenSet), String>,
+        test: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.browser = None;
+        match result {
+            Ok((client, tokens)) => {
+                let secret = Arc::from(tokens.access_token.as_str());
+                self.authorized = Some(Authorized {
+                    client,
+                    username: account.username.clone(),
+                    tokens,
+                });
+                if test {
+                    self.start_check(values, account, secret, window, cx);
+                } else {
+                    self.store(&values, window, cx);
+                }
+            }
+            Err(error) => {
+                self.browser_failure = Some(sentence(&error));
+                cx.notify();
+            }
+        }
     }
 
     /// The form's values when every field checks out; otherwise shows the
@@ -940,16 +1194,17 @@ impl AccountSetupView {
                 }
             }
             let _ = this.update_in(cx, |this, window, cx| {
-                this.check_finished(&values, result, window, cx);
+                this.check_finished(&values, &account, result, window, cx);
             });
         }));
         cx.notify();
     }
 
-    /// Stops a sign-in test that is running.
+    /// Stops a sign-in test or a browser sign-in that is running.
     fn stop_check(&mut self) {
         self.checking = None;
         self.check_task = None;
+        self.browser = None;
     }
 
     /// The sign-in test's answer: store the account, or show the failure
@@ -957,6 +1212,7 @@ impl AccountSetupView {
     fn check_finished(
         &mut self,
         values: &AccountFormValues,
+        account: &NewAccount,
         result: Result<(), CheckFailure>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -978,27 +1234,69 @@ impl AccountSetupView {
             (AccountField::ImapHost, ProtocolKind::Jmap) => AccountField::JmapUrl,
             (field, _) => field,
         };
-        if field == AccountField::Password {
+        let field = if field == AccountField::Password && values.use_oauth && self.editing.is_none()
+        {
+            // A refused token: the OAuth client is fixed where it was
+            // typed, the guide or the sign-in step's Advanced fields.
+            if self.stage != Stage::GoogleGuide {
+                let guide =
+                    self.stage != Stage::Credentials && self.history.contains(&Stage::GoogleGuide);
+                self.advanced_open |= !guide;
+                self.go(
+                    if guide {
+                        Stage::GoogleGuide
+                    } else {
+                        Stage::Credentials
+                    },
+                    window,
+                    cx,
+                );
+            }
+            AccountField::OauthClientId
+        } else if field == AccountField::Password {
             // The password is on the sign-in step; the server steps show
             // it as well, so it is fixed without going back.
             self.password_with_servers = true;
-        } else if self.stage != Stage::Manual {
-            self.go(Stage::Manual, window, cx);
-        }
+            field
+        } else {
+            if self.stage != Stage::Manual {
+                self.go(Stage::Manual, window, cx);
+            }
+            field
+        };
         self.show_errors(vec![(field, failure.summary())], window, cx);
+        self.check_help = failure.provider_help(account, values.provider);
         self.check_failure = Some(failure);
         cx.notify();
     }
 
-    /// Stores the account, then moves to the colour step.
+    /// Stores the account, then moves to the colour step. An OAuth2
+    /// account is stored only with the grant from its browser sign-in.
     fn store(&mut self, values: &AccountFormValues, window: &mut Window, cx: &mut Context<Self>) {
         let services = cx.global::<AccountSetupServices>().clone();
-        match zmail_setup::accounts::store_account(
-            &services.store,
-            &services.secrets,
-            Some(&services.sync_service),
-            values,
-        ) {
+        let stored = if values.use_oauth {
+            let Some(authorized) = self.authorized.take() else {
+                cx.emit(AccountSetupEvent::Error(
+                    "Sign in in the browser before the account is added.".to_owned(),
+                ));
+                return;
+            };
+            zmail_setup::accounts::store_authorized_account(
+                &services.store,
+                services.secrets.as_ref(),
+                Some(&services.sync_service),
+                values,
+                &authorized.tokens,
+            )
+        } else {
+            zmail_setup::accounts::store_account(
+                &services.store,
+                &services.secrets,
+                Some(&services.sync_service),
+                values,
+            )
+        };
+        match stored {
             Ok((account_id, message)) => {
                 self.account_id = Some(account_id);
                 self.color = AccountColor::derived(account_id);

@@ -113,6 +113,8 @@ MATRIX=(
   "onboarding-manual-cleartext-dark onboarding-manual-cleartext dark 1440 920"
   "onboarding-sign-in-refused-dark onboarding-sign-in-refused dark 1440 920"
   "onboarding-sign-in-refused-light onboarding-sign-in-refused light 1440 920"
+  "onboarding-browser-sign-in-dark onboarding-browser-sign-in dark 1440 920"
+  "onboarding-browser-sign-in-light onboarding-browser-sign-in light 1440 920"
   "onboarding-colour-dark onboarding-colour dark 1440 920"
   "onboarding-colour-light onboarding-colour light 1440 920"
   "onboarding-syncing-dark onboarding-syncing dark 1440 920"

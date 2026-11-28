@@ -500,6 +500,16 @@ impl AddAccount {
         }
     }
 
+    /// What a failed connection test says: its summary, then what the
+    /// provider needs when that is likely the trouble (an app password
+    /// for Google and iCloud, OAuth2 for Microsoft 365).
+    pub fn failure_text(&self, failure: &CheckFailure) -> String {
+        match self.check_account() {
+            Some(account) => failure.summary_with_help(&account, self.form.provider),
+            None => failure.summary(),
+        }
+    }
+
     /// Whether this signs in to a Proton account again, rather than adding
     /// an account.
     pub fn signing_in_again(&self) -> bool {
@@ -1657,7 +1667,7 @@ impl App {
                         add.error = Some(format!(
                             "{} {}",
                             servers::NOTHING_CHANGED,
-                            failure.summary()
+                            add.failure_text(&failure)
                         ));
                         add.errors.insert(
                             field,
@@ -1687,7 +1697,7 @@ impl App {
                         } else {
                             failure.field()
                         };
-                        add.error = Some(failure.summary());
+                        add.error = Some(add.failure_text(&failure));
                         add.errors.insert(
                             field,
                             if failure.refused {

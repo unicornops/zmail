@@ -52,6 +52,11 @@ impl CancelSignIn {
     pub fn cancel(&self) {
         self.0.store(true, Ordering::Relaxed);
     }
+
+    /// Whether [`Self::cancel`] was called, on this handle or a clone.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
 }
 
 impl std::fmt::Debug for BrowserSignIn {

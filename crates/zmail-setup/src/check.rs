@@ -8,9 +8,11 @@
 //! sign-in. Server replies quoted in the failure are untrusted text.
 
 use anyhow::Result;
-use zmail_core::{NewAccount, OutgoingConfig, ProtocolKind, SubmissionKind, SyncTarget};
+use zmail_autodiscover::Provider;
+use zmail_core::{AuthKind, NewAccount, OutgoingConfig, ProtocolKind, SubmissionKind, SyncTarget};
 
 use crate::form::AccountField;
+use crate::providers;
 
 /// Which half of the account a test step signs in to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +57,47 @@ impl CheckFailure {
             (CheckPart::Outgoing, false) => "Zmail couldn't connect to the outgoing server",
         };
         format!("{what} ({}): {}", self.server, self.message)
+    }
+
+    /// What the provider needs, when a refused sign-in is likely to be
+    /// that: Google, iCloud and Fastmail refuse the account's own password
+    /// and need an app password; Microsoft 365 refuses passwords and needs
+    /// OAuth2. `provider` is the one chosen in the form, if any; otherwise
+    /// it is read from the account's servers and address
+    /// ([`providers::provider_for_account`]). Every frontend shows it under
+    /// [`Self::summary`].
+    pub fn provider_help(
+        &self,
+        account: &NewAccount,
+        provider: Option<Provider>,
+    ) -> Option<&'static str> {
+        if !self.refused || account.auth != AuthKind::Password {
+            return None;
+        }
+        let provider = provider.or_else(|| providers::provider_for_account(account))?;
+        if provider.needs_oauth2() {
+            return Some(providers::OAUTH_ONLY_HELP);
+        }
+        providers::app_password_help(provider).map(|help| help.text)
+    }
+
+    /// [`Self::summary`], then [`Self::provider_help`] when there is any:
+    /// the text a frontend without room for two shows.
+    pub fn summary_with_help(&self, account: &NewAccount, provider: Option<Provider>) -> String {
+        match self.provider_help(account, provider) {
+            Some(help) => format!("{} {help}", sentence_end(&self.summary())),
+            None => self.summary(),
+        }
+    }
+}
+
+/// `text` ending in a full stop, so a second sentence can follow it.
+fn sentence_end(text: &str) -> String {
+    let text = text.trim_end();
+    if text.ends_with(['.', '!', '?']) {
+        text.to_owned()
+    } else {
+        format!("{text}.")
     }
 }
 
