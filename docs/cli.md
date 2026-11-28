@@ -104,6 +104,8 @@ zmail-app add-jmap
 
 Both ask for the account's details at prompts and check each answer as it is given. Before anything is stored, Zmail tests the sign-in on the incoming server (IMAP, or the JMAP session) and on the outgoing one (SMTP), as the desktop app and the terminal UI do; if either fails it says why and adds nothing. Then it stores the account, with its password or token in the system keychain, and runs the first sync.
 
+An IMAP endpoint is `imaps://host:993` (TLS), `imap+starttls://host:143` (STARTTLS, which stops rather than carry on unencrypted) or `imap://host:143` (no encryption).
+
 A server without TLS (`imap://`, `http://` for JMAP, or SMTP security `plain`) is refused unless it is on this machine (loopback) or `--allow-cleartext` is given:
 
 ```bash

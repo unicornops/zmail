@@ -283,17 +283,18 @@ impl ServerEdit {
 }
 
 /// The host, port and security of a stored IMAP endpoint: an
-/// `imaps://` or `imap://` URL, or a bare `host:port` (TLS).
+/// `imaps://`, `imap+starttls://` or `imap://` URL, or a bare `host:port`
+/// (TLS).
 fn imap_endpoint(endpoint: &str) -> (String, u16, Security) {
     if let Ok(url) = url::Url::parse(endpoint)
         && let Some(host) = url.host_str()
-        && matches!(url.scheme(), "imap" | "imaps")
+        && let Some(security) = match url.scheme() {
+            "imaps" => Some(Security::Tls),
+            "imap+starttls" => Some(Security::StartTls),
+            "imap" => Some(Security::None),
+            _ => None,
+        }
     {
-        let security = if url.scheme() == "imap" {
-            Security::None
-        } else {
-            Security::Tls
-        };
         return (
             host.to_owned(),
             url.port().unwrap_or_else(|| imap_default_port(security)),

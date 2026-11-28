@@ -192,9 +192,9 @@ pub fn oauth_secret_placeholder(provider: Option<Provider>) -> &'static str {
 // Security choices
 // ---------------------------------------------------------------------------
 
-/// The security choices the IMAP Select offers. zmail's IMAP client speaks
-/// implicit TLS or cleartext, not STARTTLS.
-pub const IMAP_SECURITY: [Security; 2] = [Security::Tls, Security::None];
+/// The security choices the IMAP Select offers, best first: implicit TLS,
+/// STARTTLS (never falling back to clear text, #225), then none.
+pub const IMAP_SECURITY: [Security; 3] = [Security::Tls, Security::StartTls, Security::None];
 
 /// The security choices the SMTP Select offers.
 pub const SMTP_SECURITY: [Security; 3] = [Security::Tls, Security::StartTls, Security::None];
@@ -632,13 +632,6 @@ fn validate_servers(form: &AccountFormValues, errors: &mut Vec<(AccountField, St
                     "Enter a port number, for example 993.".to_owned(),
                 ));
             }
-            if !IMAP_SECURITY.contains(&form.imap_security) {
-                errors.push((
-                    AccountField::ImapSecurity,
-                    "Zmail can't use STARTTLS for IMAP yet. Choose TLS (usually port 993)."
-                        .to_owned(),
-                ));
-            }
             if require(
                 errors,
                 AccountField::SmtpHost,
@@ -804,10 +797,12 @@ pub(crate) fn server_settings(
         ),
         ProtocolKind::Imap => {
             let host = form.imap_host.trim();
+            // `imap://` stays clear text, as it was before STARTTLS was
+            // offered, so accounts stored then mean what they did.
             let scheme = match form.imap_security {
                 Security::Tls => "imaps",
+                Security::StartTls => "imap+starttls",
                 Security::None => "imap",
-                Security::StartTls => bail!("Zmail can't use STARTTLS for IMAP yet"),
             };
             let endpoint = format!("{scheme}://{host}:{}", parse_port(&form.imap_port)?);
             let username = or_default(&form.imap_username, default_username);

@@ -35,8 +35,9 @@
 //!   held back: it is used only when the domain's own HTTPS sources
 //!   (autoconfig and `/.well-known/jmap`) found nothing, and it is marked
 //!   [`Source::needs_confirmation`] so the user confirms the host first.
-//! - Plain-text servers are never offered. IMAP over STARTTLS is skipped
-//!   too, because zmail's IMAP client only speaks implicit TLS.
+//! - Plain-text servers are never offered. STARTTLS is, ranked below
+//!   implicit TLS (RFC 8314); zmail never falls back to clear text when
+//!   the upgrade fails.
 //!
 //! [`Discovery`] keeps the state between steps so the UI can run each step
 //! off the main thread, show progress, and stop to ask for ISPDB consent;

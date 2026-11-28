@@ -56,6 +56,11 @@ impl<S> StallTimeout<S> {
         }
     }
 
+    /// The wrapped stream, for STARTTLS to start TLS on.
+    pub(crate) fn into_inner(self) -> S {
+        self.inner
+    }
+
     /// The current timeout.
     pub(crate) fn timeout(&self) -> Option<Duration> {
         self.timeout

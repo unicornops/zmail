@@ -389,9 +389,11 @@ pub(crate) fn validate_endpoint(
         .with_context(|| format!("failed to parse endpoint {endpoint}"))?;
     let cleartext = match protocol {
         ProtocolKind::Imap => match parsed.scheme() {
-            "imaps" => false,
+            // STARTTLS is encrypted before anything is sent, and never
+            // falls back to clear text (#225).
+            "imaps" | "imap+starttls" => false,
             "imap" => true,
-            _ => bail!("IMAP endpoints must use imap:// or imaps://"),
+            _ => bail!("IMAP endpoints must use imaps://, imap+starttls:// or imap://"),
         },
         ProtocolKind::Jmap => match parsed.scheme() {
             "https" => false,

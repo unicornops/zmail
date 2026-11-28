@@ -69,7 +69,7 @@ Cargo unifies features, so every `reqwest` client in the app could fall back to 
 
 `zmail-security`'s `test-ca` feature (dev-dependencies only) has a throwaway CA and a server certificate from it for `localhost`, `127.0.0.1` and `::1` (`tls::test_ca`). The CA's private key was deleted once it had signed that certificate, so it vouches for loopback names alone. The shared configuration trusts it on top of the system's only in a process where a test has called `test_ca::trust()`; a build with the feature on but no such call behaves as without it. Each client's test connects to a loopback server with that certificate through the client's own code path, so it passes only if the client uses the shared configuration (each failed with `UnknownIssuer` before this change):
 
-- `zmail-imap`: sign-in over implicit TLS; and in a child process whose `SSL_CERT_FILE` holds a certificate that does not parse and then the CA (Linux and the BSDs), the same sign-in with the CA as a system root.
+- `zmail-imap`: sign-in over implicit TLS and over STARTTLS (#225); and in a child process whose `SSL_CERT_FILE` holds a certificate that does not parse and then the CA (Linux and the BSDs), the same sign-in with the CA as a system root.
 - `zmail-smtp`: the sign-in check over implicit TLS and over STARTTLS.
 - `zmail-jmap`: the sign-in over HTTPS, and WebSocket push with the session over plain HTTP so that only the WebSocket is over TLS.
 - `zmail-auth`: a token refresh.

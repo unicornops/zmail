@@ -37,7 +37,7 @@ enum Upgrade {
     Tls,
     /// Answers `NO`.
     Refuse,
-    /// Answers `OK`, then carries on in clear text instead of TLS.
+    /// Answers `OK`, then answers the client's handshake in clear text.
     NoHandshake,
     /// Answers `OK` with more responses in the same clear-text write
     /// (made to look like the answers to the client's next commands),
@@ -103,8 +103,13 @@ async fn read_command<S: AsyncRead + Unpin>(
     socket: &mut BufReader<S>,
 ) -> std::io::Result<Option<(String, String)>> {
     let mut line = String::new();
-    if socket.read_line(&mut line).await? == 0 {
-        return Ok(None);
+    match socket.read_line(&mut line).await {
+        Ok(0) => return Ok(None),
+        Ok(_) => {}
+        // A client that gives up drops the connection without a TLS
+        // close_notify.
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(error),
     }
     let line = line.trim_end().to_owned();
     let tag = line.split_whitespace().next().unwrap_or("*").to_owned();
@@ -159,7 +164,6 @@ async fn run_script(script: Script, listener: TcpListener) -> std::io::Result<Tr
             "STARTTLS" => {
                 let mut reply = format!("{tag} OK begin TLS now\r\n");
                 match script.upgrade {
-                    Upgrade::NoHandshake => reply.push_str("* OK this is not TLS\r\n"),
                     // Answers to the CAPABILITY and LOGIN a client would
                     // send next, numbered either way a client might count.
                     Upgrade::Inject => reply.push_str(
@@ -167,16 +171,28 @@ async fn run_script(script: Script, listener: TcpListener) -> std::io::Result<Tr
                          A0001 OK injected\r\nA0002 OK injected\r\n\
                          A0003 OK injected\r\nA0004 OK injected\r\n",
                     ),
-                    Upgrade::Tls | Upgrade::Refuse => {}
+                    Upgrade::Tls | Upgrade::Refuse | Upgrade::NoHandshake => {}
                 }
                 // One write, so the injected lines arrive with the OK.
                 socket.get_mut().write_all(reply.as_bytes()).await?;
                 socket.get_mut().flush().await?;
                 transcript.pipelined_after_starttls = !socket.buffer().is_empty();
                 if script.upgrade == Upgrade::NoHandshake {
+                    // The client's first handshake bytes, answered in
+                    // clear text.
+                    let mut hello = [0_u8; 512];
+                    let read = socket.read(&mut hello).await?;
+                    transcript
+                        .clear_after_starttls
+                        .extend_from_slice(&hello[..read]);
                     socket
-                        .read_to_end(&mut transcript.clear_after_starttls)
+                        .get_mut()
+                        .write_all(b"* OK this is not TLS\r\n")
                         .await?;
+                    // Whatever else comes, until the client gives up.
+                    let _ = socket
+                        .read_to_end(&mut transcript.clear_after_starttls)
+                        .await;
                     return Ok(transcript);
                 }
                 let tcp = socket.into_inner();
@@ -222,7 +238,7 @@ async fn sign_in(endpoint: &str) -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn starttls_upgrades_before_signing_in() {
+async fn shared_tls_starttls_upgrades_before_signing_in() {
     let (endpoint, server) = serve(PROPER).await;
     sign_in(&endpoint).await.expect("signs in over STARTTLS");
     let transcript = server.await.expect("the server task");

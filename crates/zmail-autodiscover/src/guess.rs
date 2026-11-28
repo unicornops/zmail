@@ -1,6 +1,6 @@
 //! [`crate::Step::HostnameGuess`]: the last resort, which tries the server
 //! names most providers use (`imap.`, `smtp.` and `mail.<domain>`) on the
-//! standard TLS ports.
+//! standard ports: implicit TLS first, then STARTTLS.
 //!
 //! A port that accepts a TCP connection is only a hint; the UI shows the
 //! result as a guess for the user to check, and the first sign-in proves it.
@@ -48,13 +48,15 @@ impl PortProbe for TcpProbe {
     }
 }
 
-/// The IMAP candidates, best first. Implicit TLS only: zmail's IMAP client
-/// has no STARTTLS.
+/// The IMAP candidates, best first: implicit TLS on 993 (RFC 8314), then
+/// STARTTLS on 143, for each name.
 fn imap_candidates(domain: &str) -> Vec<(String, u16, Security)> {
-    vec![
-        (format!("imap.{domain}"), 993, Security::Tls),
-        (format!("mail.{domain}"), 993, Security::Tls),
-    ]
+    let mut candidates = Vec::new();
+    for host in [format!("imap.{domain}"), format!("mail.{domain}")] {
+        candidates.push((host.clone(), 993, Security::Tls));
+        candidates.push((host, 143, Security::StartTls));
+    }
+    candidates
 }
 
 /// The SMTP submission candidates, best first: implicit TLS on 465

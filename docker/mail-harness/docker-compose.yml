@@ -29,6 +29,10 @@ services:
     build: ./dovecot
     ports:
       - "3243:143"
+    volumes:
+      # The STARTTLS certificate: the test CA's, which tests trust with
+      # `zmail_security::tls::test_ca::trust()`.
+      - ../../crates/zmail-security/src/tls/testdata:/etc/dovecot/zmail-tls:ro
 
   jmap-proxy:
     image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10

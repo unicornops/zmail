@@ -889,7 +889,7 @@ impl AccountSetupView {
                         180.0,
                     ))
                     .child(caption(
-                        "Zmail connects to IMAP over TLS, usually on port 993. STARTTLS on port 143 isn't supported yet.",
+                        "Use TLS (usually port 993) or STARTTLS (usually port 143). If STARTTLS can't encrypt the connection, Zmail stops rather than continue unencrypted.",
                         colors,
                     )),
                 section_card("Outgoing mail (SMTP)", colors)

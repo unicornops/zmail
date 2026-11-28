@@ -159,7 +159,7 @@ fn the_terminal_ui_adds_an_imap_account_and_syncs_it() -> Result<()> {
     key(&mut app, KeyCode::Tab);
     replace(&mut app, &imap_port.to_string());
     key(&mut app, KeyCode::Tab);
-    type_text(&mut app, " "); // TLS → None
+    type_text(&mut app, "  "); // TLS → STARTTLS → None
     key(&mut app, KeyCode::Tab);
     replace(&mut app, MAIL_HARNESS_RECIPIENT_LOGIN);
     key(&mut app, KeyCode::Tab);

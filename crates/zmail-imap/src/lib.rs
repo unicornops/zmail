@@ -15,6 +15,7 @@ use std::{collections::BTreeMap, time::Duration};
 use anyhow::{Context, Result, anyhow, bail};
 use async_imap::{
     Authenticator, Client, Session,
+    imap_proto::{Capability, Response, Status},
     types::{Fetch, Flag, Mailbox, Name, NameAttribute},
 };
 use futures_util::TryStreamExt;
@@ -22,7 +23,7 @@ use mail_parser::{AddressList, MessageParser, PartKind};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt as _},
     net::TcpStream,
     time::timeout,
 };
@@ -470,9 +471,9 @@ pub struct IndexedBodies {
     pub oversized: Vec<u32>,
 }
 
-/// Connects and signs in to `endpoint` (`imaps://host:port` or
-/// `imap://host:port`), then logs out: the add-account flow's connection
-/// test, before anything is stored.
+/// Connects and signs in to `endpoint` (`imaps://host:port`,
+/// `imap+starttls://host:port` or `imap://host:port`), then logs out: the
+/// add-account flow's connection test, before anything is stored.
 pub async fn check_sign_in(
     endpoint: &str,
     username: &str,
@@ -898,9 +899,17 @@ async fn store_flags(
         .context("failed to apply the IMAP flag operation")
 }
 
+/// How an IMAP connection is secured, from the endpoint's scheme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ImapSecurity {
+    /// `imap://`: clear text from start to end. Only for this computer or
+    /// a server the user confirmed.
     Plain,
+    /// `imap+starttls://` (#225): clear text upgraded with STARTTLS before
+    /// anything else is sent, and never carried on in clear text if the
+    /// upgrade doesn't happen. See [`starttls_client`].
+    StartTls,
+    /// `imaps://`, or a bare `host:port`: TLS from the first byte.
     ImplicitTls,
 }
 
@@ -963,6 +972,7 @@ fn parse_endpoint(endpoint: &str) -> Result<ImapEndpoint> {
             .to_owned();
         let (port, security) = match url.scheme() {
             "imap" => (url.port().unwrap_or(143), ImapSecurity::Plain),
+            "imap+starttls" => (url.port().unwrap_or(143), ImapSecurity::StartTls),
             "imaps" => (url.port().unwrap_or(993), ImapSecurity::ImplicitTls),
             scheme => bail!("unsupported IMAP endpoint scheme {scheme}"),
         };
@@ -1044,32 +1054,14 @@ async fn connect_session_with(
     .context("timed out while connecting to the IMAP server")?
     .with_context(|| format!("failed to connect to {}:{}", endpoint.host, endpoint.port))?;
 
-    let stream: Box<dyn ImapIo> = match endpoint.security {
-        ImapSecurity::Plain => Box::new(tcp),
+    let client = match endpoint.security {
+        ImapSecurity::Plain => greeted_client(Box::new(tcp), stall_timeout).await?,
         ImapSecurity::ImplicitTls => {
-            // The shared configuration of every mail connection (ADR 0009):
-            // the operating system's verifier, built once.
-            let connector = TlsConnector::from(
-                zmail_security::tls::client_config()
-                    .context("failed to set up TLS for the IMAP connection")?,
-            );
-            let server_name = ServerName::try_from(endpoint.host.clone())
-                .with_context(|| format!("invalid IMAP server name {}", endpoint.host))?;
-            let tls_stream = timeout(CONNECT_TIMEOUT, connector.connect(server_name, tcp))
-                .await
-                .context("timed out while establishing IMAP TLS")?
-                .with_context(|| format!("failed to negotiate TLS with {}", endpoint.host))?;
-            Box::new(tls_stream)
+            let tls = tls_handshake(endpoint, tcp).await?;
+            greeted_client(Box::new(tls), stall_timeout).await?
         }
+        ImapSecurity::StartTls => starttls_client(endpoint, tcp, stall_timeout).await?,
     };
-    let stream = stall::StallTimeout::new(stream, Some(stall_timeout));
-
-    let mut client = Client::new(stream);
-    timeout(GREETING_TIMEOUT, client.read_response())
-        .await
-        .context("the IMAP server accepted the connection but sent no greeting")?
-        .context("failed to read the IMAP greeting")?
-        .context("the IMAP server closed the connection before greeting")?;
 
     // The secret is borrowed from the caller's wiping buffer (#474).
     // `async-imap` copies it into the `LOGIN` command it formats, or the
@@ -1092,6 +1084,184 @@ async fn connect_session_with(
                 .context("IMAP XOAUTH2 authentication failed")
         }
         AuthKind::ProtonSession => bail!("Proton accounts do not sign in over IMAP"),
+    }
+}
+
+/// The client on `stream` once the server has greeted it.
+async fn greeted_client(
+    stream: Box<dyn ImapIo>,
+    stall_timeout: Duration,
+) -> Result<Client<DynImapStream>> {
+    let mut client = Client::new(stall::StallTimeout::new(stream, Some(stall_timeout)));
+    timeout(GREETING_TIMEOUT, client.read_response())
+        .await
+        .context("the IMAP server accepted the connection but sent no greeting")?
+        .context("failed to read the IMAP greeting")?
+        .context("the IMAP server closed the connection before greeting")?;
+    Ok(client)
+}
+
+/// The TLS handshake on `tcp`, with the shared configuration of every
+/// mail connection (ADR 0009): the operating system's verifier, built
+/// once.
+async fn tls_handshake(
+    endpoint: &ImapEndpoint,
+    tcp: TcpStream,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let connector = TlsConnector::from(
+        zmail_security::tls::client_config()
+            .context("failed to set up TLS for the IMAP connection")?,
+    );
+    let server_name = ServerName::try_from(endpoint.host.clone())
+        .with_context(|| format!("invalid IMAP server name {}", endpoint.host))?;
+    timeout(CONNECT_TIMEOUT, connector.connect(server_name, tcp))
+        .await
+        .context("timed out while establishing IMAP TLS")?
+        .with_context(|| format!("failed to negotiate TLS with {}", endpoint.host))
+}
+
+/// Why a STARTTLS connection stopped before TLS, said the same way each
+/// time: nothing more goes over it in clear text.
+fn refuse_clear_text(why: impl std::fmt::Display) -> anyhow::Error {
+    anyhow!("{why}, so Zmail won't continue without encryption")
+}
+
+/// Upgrades a clear-text connection with STARTTLS (RFC 3501 section
+/// 6.2.1, RFC 2595) and returns the client on the TLS stream, before
+/// anything secret is sent. There is no fallback to clear text:
+///
+/// - a `PREAUTH` greeting (signed in before encryption could start) is
+///   refused;
+/// - the capabilities are read first, and a server that doesn't list
+///   STARTTLS is refused;
+/// - a `NO` or `BAD` to STARTTLS, or a failed handshake, ends the
+///   connection;
+/// - anything the server sent after its `OK` and before the handshake is
+///   dropped with the clear-text client and its buffer, so a response
+///   injected into the clear-text stream is never read as if it came
+///   over TLS (the client side of CVE-2011-0411). Bytes not yet read fail
+///   the handshake instead;
+/// - over TLS the capabilities are asked for again, and what the server
+///   listed in clear text is forgotten.
+async fn starttls_client(
+    endpoint: &ImapEndpoint,
+    tcp: TcpStream,
+    stall_timeout: Duration,
+) -> Result<Client<DynImapStream>> {
+    let server = format!("{}:{}", endpoint.host, endpoint.port);
+    let mut clear = Client::new(stall::StallTimeout::new(tcp, Some(stall_timeout)));
+    let greeting = timeout(GREETING_TIMEOUT, clear.read_response())
+        .await
+        .context("the IMAP server accepted the connection but sent no greeting")?
+        .context("failed to read the IMAP greeting")?
+        .context("the IMAP server closed the connection before greeting")?;
+    match greeting.parsed() {
+        Response::Data {
+            status: Status::Ok, ..
+        } => {}
+        Response::Data {
+            status: Status::PreAuth,
+            ..
+        } => {
+            return Err(refuse_clear_text(format!(
+                "the IMAP server {server} signed in before encryption started (PREAUTH)"
+            )));
+        }
+        _ => bail!("the IMAP server {server} refused the connection"),
+    }
+
+    let (ok, _, capabilities) = run_before_sign_in(&mut clear, "S1", "CAPABILITY").await?;
+    if !ok {
+        bail!("the IMAP server {server} didn't list its capabilities");
+    }
+    if !capabilities
+        .iter()
+        .any(|capability| capability.eq_ignore_ascii_case("STARTTLS"))
+    {
+        return Err(refuse_clear_text(format!(
+            "the IMAP server {server} doesn't offer STARTTLS"
+        )));
+    }
+    let (ok, text, _) = run_before_sign_in(&mut clear, "S2", "STARTTLS").await?;
+    if !ok {
+        return Err(refuse_clear_text(format!(
+            "the IMAP server {server} refused STARTTLS ({text})"
+        )));
+    }
+
+    // The clear-text client goes here, with whatever it had read past
+    // the OK.
+    let tcp = clear.into_inner().into_inner();
+    let tls = tls_handshake(endpoint, tcp).await?;
+    let mut client = Client::new(stall::StallTimeout::new(
+        Box::new(tls) as Box<dyn ImapIo>,
+        Some(stall_timeout),
+    ));
+    // No greeting follows STARTTLS. The capabilities may differ over TLS
+    // (AUTH= mechanisms, LOGINDISABLED), so they are read again.
+    let (ok, _, _) = run_before_sign_in(&mut client, "S3", "CAPABILITY")
+        .await
+        .context("failed to read the IMAP server's capabilities after STARTTLS")?;
+    if !ok {
+        bail!("the IMAP server {server} didn't list its capabilities after STARTTLS");
+    }
+    Ok(client)
+}
+
+/// Sends `command` tagged `tag` before signing in and reads to its tagged
+/// answer: whether it was `OK`, its text (untrusted, the server's words) and the
+/// capabilities listed on the way. Other untagged responses are ignored.
+///
+/// The command is written straight to the stream: an `async-imap`
+/// [`Client`] can't run a command of its own before signing in. The
+/// tags (`S1`, `S2`...) can't collide with the `A0001` style ones it
+/// numbers its commands with.
+async fn run_before_sign_in<S>(
+    client: &mut Client<S>,
+    tag: &str,
+    command: &str,
+) -> Result<(bool, String, Vec<String>)>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    let stream = client.get_mut();
+    stream
+        .write_all(format!("{tag} {command}\r\n").as_bytes())
+        .await
+        .and(stream.flush().await)
+        .with_context(|| format!("failed to send {command} to the IMAP server"))?;
+    let mut capabilities = Vec::new();
+    loop {
+        let response = client
+            .read_response()
+            .await
+            .with_context(|| format!("failed to read the IMAP server's answer to {command}"))?
+            .with_context(|| {
+                format!("the IMAP server closed the connection instead of answering {command}")
+            })?;
+        match response.parsed() {
+            Response::Capabilities(listed) => {
+                capabilities.extend(listed.iter().map(|capability| match capability {
+                    Capability::Imap4rev1 => "IMAP4rev1".to_owned(),
+                    Capability::Auth(mechanism) => format!("AUTH={mechanism}"),
+                    Capability::Atom(atom) => atom.to_string(),
+                }));
+            }
+            Response::Done {
+                tag: done,
+                status,
+                outcome,
+            } if done.0 == tag => {
+                let text = outcome
+                    .information
+                    .as_deref()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+                return Ok((*status == Status::Ok, text, capabilities));
+            }
+            _ => {}
+        }
     }
 }
 
@@ -2568,6 +2738,14 @@ mod tests {
         assert_eq!(endpoint.port, 993);
         assert_eq!(endpoint.security, ImapSecurity::ImplicitTls);
 
+        let endpoint = parse_endpoint("imap+starttls://mail.example.test").expect("valid endpoint");
+        assert_eq!(endpoint.host, "mail.example.test");
+        assert_eq!(endpoint.port, 143);
+        assert_eq!(endpoint.security, ImapSecurity::StartTls);
+
+        // Endpoints stored before STARTTLS mean what they always did.
+        let endpoint = parse_endpoint("192.0.2.1:993").expect("valid endpoint");
+        assert_eq!(endpoint.security, ImapSecurity::ImplicitTls);
         let endpoint = parse_endpoint("imap://mail.example.test:3143").expect("valid endpoint");
         assert_eq!(endpoint.host, "mail.example.test");
         assert_eq!(endpoint.port, 3143);

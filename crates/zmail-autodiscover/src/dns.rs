@@ -205,10 +205,9 @@ pub(crate) fn trusted_target(domain: &str, host: &str) -> bool {
         || Provider::is_known_host(&host)
 }
 
-/// [`crate::Step::DnsSrv`]: `_jmap._tcp`, then `_imaps._tcp`, then
-/// `_submissions._tcp` (TLS) before `_submission._tcp` (STARTTLS).
-/// `_imap._tcp` (STARTTLS) is not looked up: zmail's IMAP client only
-/// speaks implicit TLS.
+/// [`crate::Step::DnsSrv`]: `_jmap._tcp`, then `_imaps._tcp` (TLS)
+/// before `_imap._tcp` (STARTTLS), then `_submissions._tcp` (TLS) before
+/// `_submission._tcp` (STARTTLS), as RFC 8314 section 5.1 ranks them.
 pub(crate) fn srv_step(email: &EmailAddress, dns: &dyn DnsLookup) -> StepResult {
     let domain = email.domain();
     let mut findings = StepFindings::default();
@@ -266,9 +265,15 @@ pub(crate) fn srv_step(email: &EmailAddress, dns: &dyn DnsLookup) -> StepResult 
         username: email.to_string(),
         auth: AuthMethod::Password,
     };
-    if let Some((record, (host, port))) = lookup("_imaps._tcp") {
-        let source = source(record, &host);
-        findings.imap = Some(Found::new(server(host, port, Security::Tls), source));
+    for (service, security) in [
+        ("_imaps._tcp", Security::Tls),
+        ("_imap._tcp", Security::StartTls),
+    ] {
+        if let Some((record, (host, port))) = lookup(service) {
+            let source = source(record, &host);
+            findings.imap = Some(Found::new(server(host, port, security), source));
+            break;
+        }
     }
     for (service, security) in [
         ("_submissions._tcp", Security::Tls),

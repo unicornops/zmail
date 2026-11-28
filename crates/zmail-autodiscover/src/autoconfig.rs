@@ -23,7 +23,7 @@ const ISPDB_BASE: &str = "https://autoconfig.thunderbird.net/v1.1/";
 /// The servers an autoconfig file offers that zmail can use.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Autoconfig {
-    /// The best IMAP server: implicit TLS with a password or OAuth2.
+    /// The best IMAP server: implicit TLS, then STARTTLS.
     pub imap: Option<ServerSettings>,
     /// The best SMTP server: implicit TLS, then STARTTLS.
     pub smtp: Option<ServerSettings>,
@@ -98,24 +98,16 @@ pub fn parse(bytes: &[u8], email: &EmailAddress) -> Result<Autoconfig, ParseErro
         }
     }
 
-    // IMAP: implicit TLS only; zmail's IMAP client has no STARTTLS.
-    config.imap = imap
-        .iter()
-        .find(|server| server.security == Security::Tls)
-        .cloned();
-    if config.imap.is_none()
-        && imap
-            .iter()
-            .any(|server| server.security == Security::StartTls)
-    {
-        config
-            .skipped
-            .push("the IMAP server only offers STARTTLS, which zmail doesn't support yet".into());
-    }
-    config.smtp = [Security::Tls, Security::StartTls]
-        .into_iter()
-        .find_map(|security| smtp.iter().find(|server| server.security == security))
-        .cloned();
+    // Implicit TLS first, then STARTTLS, whichever order the file lists
+    // them in (RFC 8314 section 3).
+    let best = |servers: &[ServerSettings]| {
+        [Security::Tls, Security::StartTls]
+            .into_iter()
+            .find_map(|security| servers.iter().find(|server| server.security == security))
+            .cloned()
+    };
+    config.imap = best(&imap);
+    config.smtp = best(&smtp);
     Ok(config)
 }
 
