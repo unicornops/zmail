@@ -33,7 +33,7 @@ pub(super) fn settings_window(
     (root, window_cx)
 }
 
-fn pick(select: &Entity<Select>, index: usize, cx: &mut VisualTestContext) {
+pub(super) fn pick(select: &Entity<Select>, index: usize, cx: &mut VisualTestContext) {
     select.update(cx, |select, cx| select.pick(index, cx));
     cx.run_until_parked();
 }

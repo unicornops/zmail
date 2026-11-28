@@ -99,6 +99,12 @@ impl Select {
         cx.notify();
     }
 
+    /// Whether the picker is disabled.
+    #[cfg(test)]
+    pub(crate) fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
     /// The chosen option's index.
     pub(crate) fn selected_index(&self) -> Option<usize> {
         self.selected
