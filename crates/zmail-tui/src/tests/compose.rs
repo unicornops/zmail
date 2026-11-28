@@ -997,7 +997,7 @@ fn the_outbox_shows_queued_failed_and_refused_messages() {
     app.outbox_cursor = row(&app, "Interrupted");
     assert_eq!(
         app.outbox[app.outbox_cursor].status,
-        "Sending interrupted \u{2014} check Sent"
+        "Sending interrupted, check Sent"
     );
     app.outbox_details();
     assert!(

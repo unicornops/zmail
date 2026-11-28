@@ -1151,27 +1151,27 @@ mod tests {
         assert_eq!(text(OutboxJobState::Sending, None), "Sending\u{2026}");
         assert_eq!(
             text(OutboxJobState::Retrying, Some("2026-10-18T10:05:00Z")),
-            "Failed \u{2014} retrying in 5 min"
+            "Failed, retrying in 5 min"
         );
         assert_eq!(
             text(OutboxJobState::Retrying, Some("2026-10-18T10:04:01Z")),
-            "Failed \u{2014} retrying in 5 min",
+            "Failed, retrying in 5 min",
             "waits round up"
         );
         assert_eq!(
             text(OutboxJobState::Retrying, Some("2026-10-18T10:00:30Z")),
-            "Failed \u{2014} retrying in 30 sec"
+            "Failed, retrying in 30 sec"
         );
         assert_eq!(
             text(OutboxJobState::Retrying, Some("2026-10-18T12:00:00Z")),
-            "Failed \u{2014} retrying in 2 h"
+            "Failed, retrying in 2 h"
         );
         assert_eq!(
             text(OutboxJobState::Retrying, Some("2026-10-18T09:00:00Z")),
-            "Failed \u{2014} retrying now"
+            "Failed, retrying now"
         );
         assert_eq!(text(OutboxJobState::Failed, None), "Couldn\u{2019}t send");
-        // No state names, attempt counts or job ids.
+        // No state names, attempt counts, job ids or dashes.
         for state in [
             OutboxJobState::Queued,
             OutboxJobState::Sending,
@@ -1183,6 +1183,7 @@ mod tests {
                 !status.contains("attempt") && !status.contains('3'),
                 "{status}"
             );
+            assert!(!status.contains('\u{2014}'), "{status}");
         }
         let failed = outbox_status(&job(OutboxJobState::Failed, None), &now);
         assert!(failed.failed && failed.can_retry);
@@ -1218,7 +1219,7 @@ mod tests {
         let mut interrupted = job(OutboxJobState::Failed, None);
         interrupted.last_error_message = Some(zmail_core::INTERRUPTED_SEND_MESSAGE.to_owned());
         let status = outbox_status(&interrupted, &now);
-        assert_eq!(status.text, "Sending interrupted \u{2014} check Sent");
+        assert_eq!(status.text, "Sending interrupted, check Sent");
         assert!(status.failed && status.can_retry);
         assert!(!status.needs_reauth && status.key_change.is_none());
         let row = MessageRow::outbox_job("row".into(), &interrupted, None, &now, HourCycle::H24);

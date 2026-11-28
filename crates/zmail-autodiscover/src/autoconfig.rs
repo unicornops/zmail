@@ -361,8 +361,17 @@ mod tests {
         let config =
             parse(include_bytes!("../fixtures/oauth-only.xml"), &email()).expect("fixture parses");
         assert_eq!(config.imap.map(|imap| imap.auth), Some(AuthMethod::OAuth2));
-        // NTLM alone is not something zmail can do.
+        // NTLM alone is not something Zmail can do, and the progress list
+        // says so in the product's own name.
         assert_eq!(config.smtp, None);
+        assert!(
+            config
+                .skipped
+                .iter()
+                .any(|reason| reason.ends_with("needs a sign-in method Zmail doesn't support")),
+            "{:?}",
+            config.skipped
+        );
     }
 
     #[test]

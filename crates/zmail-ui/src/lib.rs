@@ -90,6 +90,7 @@ mod outbox_detail;
 mod pane;
 mod preferences;
 mod reader;
+mod refusals;
 mod search;
 mod settings;
 mod sidebar;

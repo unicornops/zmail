@@ -548,6 +548,16 @@ mod tests {
         assert!(body.contains("… and 2 more"));
     }
 
+    #[test]
+    fn an_arrival_line_names_the_sender_then_the_subject() {
+        let sink = Arc::new(RecordingSink::default());
+        let notifier = NewMailNotifier::with_sink(sink.clone());
+        notifier.notify_new_mail(&batch(1));
+        let body = &sink.notifications()[0].body;
+        assert_eq!(body, "Work\nsender@example.test: Subject 0");
+        assert!(!body.contains('\u{2014}'), "{body:?}");
+    }
+
     fn hostile_batch() -> NewMailBatch {
         NewMailBatch {
             account_id: 7,

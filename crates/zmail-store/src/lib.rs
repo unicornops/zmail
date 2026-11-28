@@ -13284,4 +13284,124 @@ mod tests {
                 .expect("a missing message is not an error")
         );
     }
+
+    /// The outbox's refusals are typed, so a frontend can say them in
+    /// plain words; their text stays what logs and the command line show.
+    #[test]
+    fn outbox_refusals_say_what_they_refused() {
+        use super::Refusal;
+        use zmail_core::{DraftUpdate, OutboxJobState};
+
+        let store = LocalStore::open_ephemeral().expect("store should open");
+        let account_id = store
+            .create_demo_account(ProtocolKind::Imap)
+            .expect("account should be created");
+        let identity_id = store.list_identities(account_id).expect("identities")[0].id;
+        let draft = |to: &[&str]| {
+            store
+                .create_draft(&NewDraft {
+                    account_id,
+                    identity_id,
+                    to: to.iter().map(|to| (*to).to_owned()).collect(),
+                    cc: Vec::new(),
+                    bcc: Vec::new(),
+                    subject: "Refused".to_owned(),
+                    body: "Body".to_owned(),
+                    threading: Default::default(),
+                })
+                .expect("draft should be created")
+        };
+        let refusal = |error: anyhow::Error| {
+            error
+                .downcast_ref::<Refusal>()
+                .cloned()
+                .unwrap_or_else(|| panic!("not a refusal: {error:#}"))
+        };
+
+        let queued = draft(&["recipient@example.test"]);
+        store.queue_draft(queued).expect("queued");
+        let again = store.queue_draft(queued).expect_err("queued twice");
+        assert_eq!(
+            again.to_string(),
+            format!("draft {queued} is already queued")
+        );
+        assert_eq!(
+            refusal(again),
+            Refusal::DraftAlreadyQueued { draft_id: queued }
+        );
+        let edit = store
+            .update_draft(
+                queued,
+                &DraftUpdate {
+                    identity_id,
+                    to: vec!["recipient@example.test".to_owned()],
+                    cc: Vec::new(),
+                    bcc: Vec::new(),
+                    subject: "Changed".to_owned(),
+                    body: "Body".to_owned(),
+                },
+            )
+            .expect_err("a queued draft is not editable");
+        assert_eq!(
+            edit.to_string(),
+            "draft cannot be modified while it is Queued"
+        );
+        assert_eq!(
+            refusal(edit),
+            Refusal::DraftNotEditable {
+                state: DraftState::Queued
+            }
+        );
+        assert_eq!(
+            refusal(store.delete_draft(queued).expect_err("not deletable")),
+            Refusal::DraftNotEditable {
+                state: DraftState::Queued
+            }
+        );
+
+        let nobody = draft(&[]);
+        let empty = store.queue_draft(nobody).expect_err("no recipients");
+        assert_eq!(
+            empty.to_string(),
+            format!("draft {nobody} has no recipients")
+        );
+        assert_eq!(
+            refusal(empty),
+            Refusal::DraftHasNoRecipients { draft_id: nobody }
+        );
+
+        let job = store
+            .claim_due_outbox_job(Some(account_id))
+            .expect("claim runs")
+            .expect("a job is due");
+        let sending = store.retry_outbox_job(job.job_id).expect_err("sending now");
+        assert_eq!(
+            sending.to_string(),
+            format!(
+                "outbox job {} cannot be requeued from state Sending",
+                job.job_id
+            )
+        );
+        assert_eq!(
+            refusal(sending),
+            Refusal::JobNotRetryable {
+                job_id: job.job_id,
+                state: OutboxJobState::Sending
+            }
+        );
+        store.record_outbox_sent(job.job_id).expect("sent");
+        let sent = store.queue_draft(queued).expect_err("sent already");
+        assert_eq!(
+            sent.to_string(),
+            format!("draft {queued} has already been sent")
+        );
+        assert_eq!(
+            refusal(sent),
+            Refusal::DraftAlreadySent { draft_id: queued }
+        );
+
+        // Other failures are not refusals.
+        let missing = store.queue_draft(i64::MAX).expect_err("no such draft");
+        assert!(missing.downcast_ref::<Refusal>().is_none(), "{missing:#}");
+    }
 }

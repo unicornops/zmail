@@ -198,7 +198,20 @@ mod tests {
                 );
             }
         }
-        assert!(GUIDE_STEPS[5].link.is_none(), "the last step is in zmail");
+        assert!(GUIDE_STEPS[5].link.is_none(), "the last step is in Zmail");
         assert!(GUIDE_STEPS[3].body.contains(super::MAIL_SCOPE));
+    }
+
+    #[test]
+    fn the_guide_names_zmail_with_a_capital() {
+        let texts = GUIDE_STEPS
+            .iter()
+            .flat_map(|step| [step.title, step.body])
+            .chain([super::TESTING_EXPIRY, super::EXPIRED_ADVICE]);
+        for text in texts {
+            assert!(!text.contains("zmail"), "{text}");
+        }
+        assert!(GUIDE_STEPS[1].body.contains("such as Zmail"));
+        assert_eq!(GUIDE_STEPS[5].title, "Paste them into Zmail");
     }
 }

@@ -120,6 +120,39 @@ mod tests {
     }
 
     #[test]
+    fn messages_stored_with_the_old_sentences_are_still_recognised() {
+        // What outbox jobs and sync statuses stored before the product
+        // name was capitalised (#473).
+        for (stored, reason) in [
+            (
+                "Sign in again to send: the mail server refused zmail's sign-in. \
+                 (535 5.7.3 Authentication unsuccessful)",
+                ReauthReason::SendRefused,
+            ),
+            (
+                "Sign in again: the provider no longer accepts zmail's saved sign-in. \
+                 (invalid_grant: Token has been expired or revoked.)",
+                ReauthReason::GrantExpired,
+            ),
+            (
+                "Sign in again: the provider no longer accepts zmail's saved sign-in.",
+                ReauthReason::GrantExpired,
+            ),
+        ] {
+            assert_eq!(ReauthReason::of_message(stored), Some(reason), "{stored}");
+        }
+    }
+
+    #[test]
+    fn the_sentences_name_zmail_with_a_capital() {
+        for reason in ReauthReason::ALL {
+            let message = ReauthRequired::new(reason, "").to_string();
+            assert!(message.contains("Zmail"), "{message}");
+            assert!(!message.contains("zmail"), "{message}");
+        }
+    }
+
+    #[test]
     fn other_errors_are_not_reauth_failures() {
         for message in [
             "",
