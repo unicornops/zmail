@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.46.0](https://github.com/unicornops/zmail/compare/v0.45.0...v0.46.0) (2026-11-29)
+
+
+### Features
+
+* **ui:** a user keymap file for the desktop app ([#578](https://github.com/unicornops/zmail/issues/578)) ([6f84f87](https://github.com/unicornops/zmail/commit/6f84f87fed9b87c469d56fc43e00a433776cd746)), closes [#470](https://github.com/unicornops/zmail/issues/470)
+
 ## [0.45.0](https://github.com/unicornops/zmail/compare/v0.44.1...v0.45.0) (2026-11-29)
 
 
