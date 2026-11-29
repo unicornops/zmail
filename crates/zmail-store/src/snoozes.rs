@@ -56,7 +56,7 @@ pub struct WokenSnooze {
 impl LocalStore {
     /// The account's Snoozed folder, if it has one.
     pub fn snoozed_mailbox_id(&self, account_id: i64) -> Result<Option<i64>> {
-        todo!("#138")
+        self.mailbox_id_by_role(account_id, SNOOZED_ROLE)
     }
 
     /// When each of `thread_ids` that is snoozed here comes back, as the
@@ -64,12 +64,35 @@ impl LocalStore {
     /// another device (in a Snoozed folder with no time recorded here),
     /// are left out.
     pub fn snooze_wake_times(&self, thread_ids: &[i64]) -> Result<HashMap<i64, String>> {
-        todo!("#138")
+        let conn = self.connection()?;
+        let mut statement = conn.prepare_cached(
+            r#"
+            SELECT snoozes.wake_at
+            FROM threads
+            JOIN mailboxes ON mailboxes.id = threads.mailbox_id
+            JOIN snoozes ON snoozes.account_id = mailboxes.account_id
+                        AND snoozes.remote_thread_id = threads.remote_thread_id
+            WHERE threads.id = ?1
+            "#,
+        )?;
+        let mut times = HashMap::new();
+        for &thread_id in thread_ids {
+            let wake_at = statement
+                .query_row(params![thread_id], |row| row.get::<_, String>(0))
+                .optional()
+                .context("failed to load a snooze time")?;
+            if let Some(wake_at) = wake_at {
+                times.insert(thread_id, wake_at);
+            }
+        }
+        Ok(times)
     }
 
     /// The earliest recorded wake time, so a timer can sleep until then.
     pub fn next_snooze_wake(&self) -> Result<Option<String>> {
-        todo!("#138")
+        let conn = self.connection()?;
+        conn.query_row("SELECT MIN(wake_at) FROM snoozes", [], |row| row.get(0))
+            .context("failed to load the next snooze time")
     }
 
     /// Wakes every snooze due at `now` (a UTC timestamp as
@@ -83,7 +106,44 @@ impl LocalStore {
     /// A snooze whose account has no Inbox stays recorded, to be tried
     /// again; nothing is lost either way.
     pub fn wake_due_snoozes(&self, now: &str, account_id: Option<i64>) -> Result<Vec<WokenSnooze>> {
-        todo!("#138")
+        let mut conn = self.connection()?;
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("failed to begin waking snoozed conversations")?;
+        let due = {
+            let mut statement = transaction.prepare(
+                r#"
+                SELECT account_id, remote_thread_id
+                FROM snoozes
+                WHERE wake_at <= ?1 AND (?2 IS NULL OR account_id = ?2)
+                ORDER BY wake_at ASC
+                "#,
+            )?;
+            statement
+                .query_map(params![now, account_id], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .context("failed to load the snoozes that are due")?
+        };
+        let mut woken = Vec::new();
+        for (account_id, remote_thread_id) in due {
+            let Some(inbox) = mailbox_id_by_role(&transaction, account_id, "inbox")? else {
+                continue;
+            };
+            for thread_id in snoozed_threads(&transaction, account_id, &remote_thread_id)? {
+                wake_thread(&transaction, thread_id, inbox)?;
+                woken.push(WokenSnooze {
+                    account_id,
+                    thread_id,
+                });
+            }
+            forget(&transaction, account_id, &remote_thread_id)?;
+        }
+        transaction
+            .commit()
+            .context("failed to save the woken conversations")?;
+        Ok(woken)
     }
 }
 
@@ -97,19 +157,47 @@ impl ThreadBatch<'_> {
     /// Fails, changing nothing, when the account has no Snoozed folder or
     /// the conversation has no remote thread id to record it by.
     pub fn snooze_thread(&self, thread_id: i64, wake_at: &str) -> Result<()> {
-        todo!("#138")
+        self.atomic(|transaction| {
+            let Some((account_id, remote_thread_id)) = thread_key(transaction, thread_id)? else {
+                return Ok(());
+            };
+            let Some(snoozed) = mailbox_id_by_role(transaction, account_id, SNOOZED_ROLE)? else {
+                bail!("This account has no Snoozed folder.");
+            };
+            move_thread(transaction, thread_id, snoozed)?;
+            record(transaction, account_id, &remote_thread_id, wake_at)
+        })
     }
 
     /// Unsnoozes the conversation: forgets its wake time and, when it is
     /// in its account's Snoozed folder, moves it to the Inbox (queued for
     /// the server) as it is, read or not.
     pub fn unsnooze_thread(&self, thread_id: i64) -> Result<()> {
-        todo!("#138")
+        self.atomic(|transaction| {
+            let Some((account_id, remote_thread_id)) = thread_key(transaction, thread_id)? else {
+                return Ok(());
+            };
+            forget(transaction, account_id, &remote_thread_id)?;
+            let Some(state) = thread_state(transaction, thread_id)? else {
+                return Ok(());
+            };
+            if mailbox_id_by_role(transaction, account_id, SNOOZED_ROLE)? != Some(state.mailbox_id)
+            {
+                return Ok(());
+            }
+            let Some(inbox) = mailbox_id_by_role(transaction, account_id, "inbox")? else {
+                bail!("This account has no Inbox to put the conversation back in.");
+            };
+            move_thread(transaction, thread_id, inbox)
+        })
     }
 
     /// When the conversation comes back, if it is snoozed here.
     pub fn snooze_wake_time(&self, thread_id: i64) -> Result<Option<String>> {
-        todo!("#138")
+        let Some((account_id, remote_thread_id)) = thread_key(&self.transaction, thread_id)? else {
+            return Ok(None);
+        };
+        wake_time(&self.transaction, account_id, &remote_thread_id)
     }
 
     /// Puts a conversation back as it was before a snooze change, for
@@ -121,7 +209,16 @@ impl ThreadBatch<'_> {
         mailbox_id: i64,
         wake_at: Option<&str>,
     ) -> Result<()> {
-        todo!("#138")
+        self.atomic(|transaction| {
+            let Some((account_id, remote_thread_id)) = thread_key(transaction, thread_id)? else {
+                return Ok(());
+            };
+            move_thread(transaction, thread_id, mailbox_id)?;
+            match wake_at {
+                Some(wake_at) => record(transaction, account_id, &remote_thread_id, wake_at),
+                None => forget(transaction, account_id, &remote_thread_id),
+            }
+        })
     }
 }
 

@@ -19,7 +19,19 @@ const NAME: &str = "Snoozed";
 /// any case) that has no role, when no mailbox has that role: the
 /// folder Zmail makes on servers that do not set the role themselves.
 pub(crate) fn find_by_name(mailboxes: &mut [JmapMailbox]) {
-    let _ = mailboxes;
+    if mailboxes
+        .iter()
+        .any(|mailbox| mailbox.role.as_deref() == Some(ROLE))
+    {
+        return;
+    }
+    if let Some(mailbox) = mailboxes.iter_mut().find(|mailbox| {
+        mailbox.role.is_none()
+            && mailbox.parent.is_none()
+            && mailbox.name.eq_ignore_ascii_case(NAME)
+    }) {
+        mailbox.role = Some(ROLE.to_owned());
+    }
 }
 
 /// The `Mailbox/set` that makes the Snoozed folder, and the creation id
@@ -27,14 +39,46 @@ pub(crate) fn find_by_name(mailboxes: &mut [JmapMailbox]) {
 /// no role, which not every server lets a client set; [`find_by_name`]
 /// gives it one when it is listed.
 pub(crate) fn create_set(account_id: &str) -> (Set<Mailbox>, String) {
-    todo!("#138")
+    let mut set = Set::<Mailbox>::new(account_id);
+    let creation_id = set.create(NewMailbox::new(NAME));
+    (set, creation_id)
 }
 
 /// The account's Snoozed folder, made on the server when there is none,
 /// as an empty snapshot for the store to add before the next sync lists
 /// it.
 pub async fn ensure_snoozed_mailbox(target: &SyncTarget, secret: &str) -> Result<MailboxSnapshot> {
-    todo!("#138")
+    if target.protocol != ProtocolKind::Jmap {
+        bail!("JMAP adapter received a non-JMAP sync target");
+    }
+    let client = connect_client(&target.endpoint, &target.username, secret, target.auth).await?;
+    let (mailboxes, _) = fetch_mailboxes(&client).await?;
+    if let Some(mailbox) = mailboxes
+        .iter()
+        .find(|mailbox| mailbox.role.as_deref() == Some(ROLE))
+    {
+        return Ok(snapshot(mailbox.name.clone(), mailbox.parent.clone()));
+    }
+
+    let (set, creation_id) = create_set(client.account_id());
+    let response = client
+        .call(set)
+        .await
+        .map_err(wording::reported)
+        .context("failed to create the Snoozed folder")?;
+    match response.outcome_of_create(&creation_id) {
+        jmap_wire::SetOutcome::Done(_) => Ok(snapshot(NAME.to_owned(), None)),
+        jmap_wire::SetOutcome::Refused(error) => Err(anyhow!(
+            "the server refused to create the Snoozed folder: {}",
+            error
+                .description
+                .clone()
+                .unwrap_or_else(|| format!("{:?}", error.error_type))
+        )),
+        jmap_wire::SetOutcome::Unanswered => {
+            bail!("the server did not say whether it created the Snoozed folder")
+        }
+    }
 }
 
 fn snapshot(name: String, parent: Option<String>) -> MailboxSnapshot {

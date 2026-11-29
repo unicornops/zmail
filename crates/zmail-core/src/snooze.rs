@@ -53,7 +53,36 @@ impl SnoozePreset {
     /// `now`'s time zone; `None` when the preset makes no sense now
     /// ("Later today" late in the evening, "This weekend" at the weekend).
     pub fn wake_time(self, now: &ZonedDateTime) -> Option<Stamp> {
-        todo!("#138")
+        let zone = now.time_zone();
+        let now_stamp = Stamp::from(now);
+        let today = now_stamp.local_minute(zone).date;
+        match self {
+            Self::LaterToday => {
+                let soonest = Stamp::from_seconds(now_stamp.seconds() + LATER_TODAY_HOURS * 3_600)?;
+                let local = soonest.local_minute(zone);
+                let mut wake = local.date.at(local.hour, 0, zone)?;
+                if wake < soonest {
+                    wake = Stamp::from_seconds(wake.seconds() + 3_600)?;
+                }
+                (wake.local_minute(zone).date == today).then_some(wake)
+            }
+            Self::TomorrowMorning => today.checked_add_days(1)?.at(MORNING_HOUR, 0, zone),
+            Self::ThisWeekend => {
+                let weekday = today.weekday_from_monday();
+                if weekday >= 5 {
+                    return None;
+                }
+                today
+                    .checked_add_days(u64::from(5 - weekday))?
+                    .at(WEEKEND_HOUR, 0, zone)
+            }
+            Self::NextWeek => {
+                let weekday = today.weekday_from_monday();
+                today
+                    .checked_add_days(u64::from(7 - weekday))?
+                    .at(MORNING_HOUR, 0, zone)
+            }
+        }
     }
 }
 
@@ -94,7 +123,38 @@ impl CustomTimeError {
 /// `2026-12-05 09:00`, `2026-12-05T09:00`, or a date alone (08:00 that
 /// day). It must be later than `now`.
 pub fn parse_custom_time(text: &str, now: &ZonedDateTime) -> Result<Stamp, CustomTimeError> {
-    todo!("#138")
+    let text = text.trim();
+    let (date, time) = match text.split_once([' ', 'T']) {
+        Some((date, time)) => (date.trim(), Some(time.trim())),
+        None => (text, None),
+    };
+    let date = Date::parse(date)
+        .filter(|_| date.len() >= 8)
+        .ok_or(CustomTimeError::Unreadable)?;
+    let (hour, minute) = match time {
+        None => (MORNING_HOUR, 0),
+        Some(time) => {
+            let (hour, minute) = time.split_once(':').ok_or(CustomTimeError::Unreadable)?;
+            let number = |part: &str| {
+                (!part.is_empty() && part.len() <= 2 && part.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| part.parse::<u8>().ok())
+                    .flatten()
+                    .ok_or(CustomTimeError::Unreadable)
+            };
+            let (hour, minute) = (number(hour)?, number(minute)?);
+            if hour > 23 || minute > 59 {
+                return Err(CustomTimeError::Unreadable);
+            }
+            (hour, minute)
+        }
+    };
+    let wake = date
+        .at(hour, minute, now.time_zone())
+        .ok_or(CustomTimeError::Skipped)?;
+    if wake <= Stamp::from(now) {
+        return Err(CustomTimeError::InThePast);
+    }
+    Ok(wake)
 }
 
 #[cfg(test)]

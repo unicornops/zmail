@@ -28,7 +28,11 @@ pub(crate) const SNOOZE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// timestamp) and the time is `now`: until then, but at least a second
 /// and at most [`SNOOZE_CHECK_INTERVAL`].
 pub(crate) fn timer_delay(next: Option<&str>, now: Stamp) -> Duration {
-    todo!("#138")
+    let Some(next) = next.and_then(zmail_core::time::parse_timestamp) else {
+        return SNOOZE_CHECK_INTERVAL;
+    };
+    let seconds = next.seconds_since(now).max(1);
+    Duration::from_secs(seconds.unsigned_abs()).min(SNOOZE_CHECK_INTERVAL)
 }
 
 /// The time now, as the store writes wake times.
@@ -41,8 +45,7 @@ impl SyncService {
     /// when given, and returns them. Each is back in its Inbox, unread,
     /// with the change queued for its server.
     pub fn wake_due_snoozes(&self, account_id: Option<i64>) -> Result<Vec<WokenSnooze>> {
-        let _ = account_id;
-        Ok(Vec::new())
+        self.inner.store.wake_due_snoozes(&now_utc(), account_id)
     }
 
     /// Makes sure the account has a Snoozed folder, making one on the
@@ -62,7 +65,39 @@ impl SyncService {
     }
 
     async fn ensure_snoozed_mailbox(&self, account_id: i64) -> Result<i64> {
-        todo!("#138")
+        if let Some(mailbox_id) = self.inner.store.snoozed_mailbox_id(account_id)? {
+            return Ok(mailbox_id);
+        }
+        let Some(target) = self.inner.store.sync_target(account_id)? else {
+            bail!("account {account_id} no longer exists");
+        };
+        let mailbox = match target.protocol {
+            ProtocolKind::Imap => {
+                let secret = self.connect_secret(&target).await?;
+                zmail_imap::ensure_snoozed_mailbox(&target, &secret).await?
+            }
+            ProtocolKind::Jmap => {
+                let secret = self.connect_secret(&target).await?;
+                zmail_jmap::ensure_snoozed_mailbox(&target, &secret).await?
+            }
+            ProtocolKind::Proton => {
+                bail!("Snooze isn't available for Proton Mail accounts yet.")
+            }
+        };
+        // Added without touching anything else; the next sync lists it.
+        self.inner.store.merge_account_snapshot(
+            account_id,
+            &AccountSyncSnapshot {
+                checkpoint: String::new(),
+                detail: String::new(),
+                identities: None,
+                mailboxes: vec![mailbox],
+            },
+        )?;
+        self.inner
+            .store
+            .snoozed_mailbox_id(account_id)?
+            .context("the Snoozed folder was made but is not stored")
     }
 
     /// Starts the snooze timer once (see the module docs).

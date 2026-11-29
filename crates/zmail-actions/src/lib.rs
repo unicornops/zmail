@@ -573,7 +573,33 @@ impl MailActions {
         wake_at: &str,
         events: &mut impl FnMut(MailEvent),
     ) -> Result<()> {
-        todo!("#138")
+        let mut change = Change::default();
+        let result = self.each_thread(
+            thread_ids,
+            &mut change,
+            events,
+            |batch, &thread_id, change| {
+                let Some(before) = batch.thread_state(thread_id)? else {
+                    return Ok(());
+                };
+                let was = batch.snooze_wake_time(thread_id)?;
+                batch.snooze_thread(thread_id, wake_at)?;
+                let to_mailbox_id = current_mailbox_id(batch, thread_id)?;
+                change.snooze_changed(&before, to_mailbox_id, was, Some(wake_at.to_owned()));
+                Ok(())
+            },
+        );
+        let count = change.inverses.len();
+        self.record(
+            change,
+            if count == 1 {
+                "Conversation snoozed".to_owned()
+            } else {
+                format!("{} snoozed", conversations(count))
+            },
+            events,
+        );
+        result
     }
 
     /// Unsnoozes the threads: each is back in the Inbox at once, as it
@@ -585,7 +611,36 @@ impl MailActions {
         thread_ids: &[i64],
         events: &mut impl FnMut(MailEvent),
     ) -> Result<()> {
-        todo!("#138")
+        let mut change = Change::default();
+        let result = self.each_thread(
+            thread_ids,
+            &mut change,
+            events,
+            |batch, &thread_id, change| {
+                let Some(before) = batch.thread_state(thread_id)? else {
+                    return Ok(());
+                };
+                let was = batch.snooze_wake_time(thread_id)?;
+                batch.unsnooze_thread(thread_id)?;
+                let to_mailbox_id = current_mailbox_id(batch, thread_id)?;
+                if was.is_none() && to_mailbox_id == before.mailbox_id {
+                    return Ok(());
+                }
+                change.snooze_changed(&before, to_mailbox_id, was, None);
+                Ok(())
+            },
+        );
+        let count = change.inverses.len();
+        self.record(
+            change,
+            if count == 1 {
+                "Conversation unsnoozed".to_owned()
+            } else {
+                format!("{} unsnoozed", conversations(count))
+            },
+            events,
+        );
+        result
     }
 
     /// Why the threads cannot be snoozed, or `None` when they can: an
@@ -593,7 +648,25 @@ impl MailActions {
     /// no Snoozed folder yet (the frontend asks the sync service to make
     /// one first). Nothing is changed.
     pub fn snooze_unavailable(&self, thread_ids: &[i64]) -> Result<Option<SnoozeUnavailable>> {
-        todo!("#138")
+        let mut accounts = Vec::new();
+        for thread in self.store.thread_marks(thread_ids, None)? {
+            if !accounts.contains(&thread.account_id) {
+                accounts.push(thread.account_id);
+            }
+        }
+        for account_id in accounts {
+            let protocol = self
+                .store
+                .sync_target(account_id)?
+                .map(|target| target.protocol);
+            if protocol == Some(ProtocolKind::Proton) {
+                return Ok(Some(SnoozeUnavailable::Proton));
+            }
+            if self.store.snoozed_mailbox_id(account_id)?.is_none() {
+                return Ok(Some(SnoozeUnavailable::NoSnoozedFolder { account_id }));
+            }
+        }
+        Ok(None)
     }
 
     /// Marks a thread read because it stayed open for

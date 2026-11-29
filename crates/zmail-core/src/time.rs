@@ -195,7 +195,16 @@ impl Stamp {
     /// The date and time of day clocks in `zone` show at this instant,
     /// to the minute.
     pub fn local_minute(self, zone: &TimeZone) -> LocalMinute {
-        todo!("#138")
+        let local = self.fields_in(zone);
+        LocalMinute {
+            date: Date {
+                year: i32::try_from(local.year).unwrap_or(i32::MAX),
+                month: local.month,
+                day: local.day,
+            },
+            hour: local.hour,
+            minute: local.minute,
+        }
     }
 
     fn is_leap_second(self) -> bool {
@@ -339,19 +348,31 @@ impl Date {
     /// The day `days` days after this one, when the calendar reaches
     /// that far.
     pub fn checked_add_days(self, days: u64) -> Option<Self> {
-        todo!("#138")
+        let days = self.day_number().checked_add(i64::try_from(days).ok()?)?;
+        if days > MAX_SECONDS / DAY {
+            return None;
+        }
+        let (year, month, day) = civil_from_days(days);
+        Self::new(i32::try_from(year).ok()?, month, day)
     }
 
     /// The day of the week, counted from Monday (0) to Sunday (6).
     pub fn weekday_from_monday(self) -> u8 {
-        todo!("#138")
+        weekday_from_days(self.day_number()) as u8
     }
 
     /// The instant at which clocks in `zone` show `hour`:`minute` on this
     /// day; `None` when they skip that time (a daylight-saving jump) or
     /// it is not a time of day.
     pub fn at(self, hour: u8, minute: u8, zone: &TimeZone) -> Option<Stamp> {
-        todo!("#138")
+        if hour > 23 || minute > 59 {
+            return None;
+        }
+        local_instant(
+            zone,
+            self.day_number() * DAY + i64::from(hour) * 3_600 + i64::from(minute) * 60,
+        )
+        .and_then(Stamp::from_seconds)
     }
 
     /// Days from 1 January 1970 to this day.
@@ -486,7 +507,19 @@ pub struct LocalMinute {
 ///
 /// A time already past is written in full, as the last two are.
 pub fn format_wake_time(stamp: Stamp, now: &ZonedDateTime, hour_cycle: HourCycle) -> String {
-    todo!("#138")
+    let local = stamp.fields_in(now.time_zone());
+    let today = Stamp::from(now).fields_in(now.time_zone());
+    let time = format_time(&local, hour_cycle);
+    match local.days - today.days {
+        0 => format!("Today, {time}"),
+        1 => format!("Tomorrow, {time}"),
+        2..=6 => format!("{}, {time}", local.weekday()),
+        _ => format!(
+            "{} {}, {time}",
+            local.weekday(),
+            format_day_month(&local, local.year != today.year)
+        ),
+    }
 }
 
 /// The first instant of the day after `now`, in `now`'s time zone; the
