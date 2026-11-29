@@ -4,7 +4,7 @@ use std::{
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use anyhow::{Context, Result, bail};
@@ -222,6 +222,10 @@ fn launch_gui(mailto: Option<String>) -> Result<()> {
             .flatten()
     });
     let initial_view = InitialView::Inbox;
+    // The operating system's resume and network-up events, from the
+    // store's unlocking until the window closes.
+    let os_wake = Arc::new(Mutex::new(None));
+    let os_wake_slot = os_wake.clone();
     // The window unlocks the encrypted store first (ADR 0005), showing the
     // migration's progress or what went wrong; sync starts once it is open.
     zmail_ui::run_unlocking(
@@ -245,6 +249,10 @@ fn launch_gui(mailto: Option<String>) -> Result<()> {
             let _ = sync_service.bootstrap_existing_accounts();
             let _ = sync_service.start_mail_watcher();
             sync_service.start_background_indexing();
+            *os_wake_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(watch_os_wake_events(&handle, &sync_service));
             Ok(zmail_ui::Started {
                 sync_service,
                 secrets,
@@ -253,8 +261,26 @@ fn launch_gui(mailto: Option<String>) -> Result<()> {
         },
     );
     drop(listener);
+    drop(
+        os_wake
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take(),
+    );
     drop(runtime);
     Ok(())
+}
+
+/// Calls `sync`'s [`SyncService::signal_wake`] when the operating system
+/// says the machine resumed or the network came back (#171), so the mail
+/// watchers reconnect at once instead of on the clock watchdog's next
+/// tick. Linux only for now; elsewhere it watches nothing.
+fn watch_os_wake_events(
+    handle: &tokio::runtime::Handle,
+    sync: &SyncService,
+) -> wake_events::OsWakeEvents {
+    let sync = sync.clone();
+    wake_events::watch(handle, move || sync.signal_wake())
 }
 
 /// `tui`: the terminal UI (ADR 0007) on the same store as the GUI,
@@ -280,6 +306,7 @@ fn launch_tui() -> Result<()> {
     sync.configure_proton(zmail_sync::proton_production_config(env!(
         "CARGO_PKG_VERSION"
     ))?)?;
+    let os_wake = watch_os_wake_events(runtime.handle(), &sync);
     let result = zmail_tui::run(zmail_tui::Launch {
         store,
         sync: Some(sync),
@@ -288,6 +315,7 @@ fn launch_tui() -> Result<()> {
         secrets: Some(secrets),
         keymap: Some(data_dir()?.join(zmail_tui::KEYMAP_FILE)),
     });
+    drop(os_wake);
     drop(runtime);
     result
 }

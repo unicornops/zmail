@@ -53,7 +53,10 @@ fn only_reaching_connected_global_wakes() {
     // Asleep, disconnected, disconnecting, connecting, connected to the
     // local network or a site only.
     for state in [10, 20, 30, 40, 50, 60] {
-        assert!(!filter.wakes(OsSignal::NetworkState(state)), "state {state}");
+        assert!(
+            !filter.wakes(OsSignal::NetworkState(state)),
+            "state {state}"
+        );
     }
     assert!(filter.wakes(OsSignal::NetworkState(NM_STATE_CONNECTED_GLOBAL)));
     // The same state again is no change.
@@ -340,24 +343,21 @@ async fn signals_arrive_from_logind_and_network_manager_on_a_bus() {
     emit_prepare_for_sleep(&services, false).await;
     emit_network_state(&services, NM_STATE_CONNECTED_GLOBAL).await;
 
-    let mut received = Vec::new();
-    while received.len() < 3 {
+    // Each service's signals keep their order; the two services' signals
+    // are two streams, so they may interleave either way.
+    let mut sleeps = Vec::new();
+    let mut network = Vec::new();
+    while sleeps.len() + network.len() < 3 {
         let signal = tokio::time::timeout(PATIENCE, signals.next())
             .await
             .expect("the signals should arrive")
             .expect("the bus is still there");
-        if signal != OsSignal::NetworkState(4_242) {
-            received.push(signal);
-        } else {
-            panic!("a signal from another sender got through");
+        match signal {
+            OsSignal::NetworkState(4_242) => panic!("a signal from another sender got through"),
+            OsSignal::PrepareForSleep { .. } => sleeps.push(signal),
+            OsSignal::NetworkState(_) => network.push(signal),
         }
     }
-    assert_eq!(
-        received,
-        [
-            going_to_sleep(),
-            resumed(),
-            OsSignal::NetworkState(NM_STATE_CONNECTED_GLOBAL),
-        ]
-    );
+    assert_eq!(sleeps, [going_to_sleep(), resumed()]);
+    assert_eq!(network, [OsSignal::NetworkState(NM_STATE_CONNECTED_GLOBAL)]);
 }
