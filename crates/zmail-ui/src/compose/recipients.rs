@@ -55,6 +55,10 @@ pub(crate) const MAX_SUGGESTIONS: usize = 6;
 const INPUT_MIN_WIDTH: f32 = 120.0;
 /// Widest a suggestion list gets.
 const SUGGESTIONS_WIDTH: f32 = 360.0;
+/// Height of one line of chips, at the default text size: with the
+/// field's padding, a compose field row, so the row's label lines up with
+/// the first line however many the chips wrap onto.
+const CHIP_LINE_HEIGHT: f32 = super::FIELD_ROW_HEIGHT - 2.0 * SPACE_0_5;
 
 /// One recipient chip.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -405,6 +409,9 @@ impl Render for RecipientField {
         let focused = self.input.focus_handle(cx).is_focused(window);
         let showing = !self.suggestions.is_empty() && focused;
         let field_id = self.label.clone();
+        let line_height = TextScale::get(cx).fit(CHIP_LINE_HEIGHT, TYPE_BODY);
+        // Each chip and the text part sit in a line this tall.
+        let on_line = move || div().flex().items_center().min_h(line_height).min_w_0();
 
         let chips = self.chips.iter().enumerate().map(|(index, chip)| {
             let valid = chip.is_valid();
@@ -414,7 +421,7 @@ impl Render for RecipientField {
                 (colors.danger_background, colors.danger, colors.danger)
             };
             let full = SharedString::from(chip.header_value());
-            div()
+            let chip = div()
                 .id(SharedString::from(format!("recipient-{field_id}-{index}")))
                 .debug_selector({
                     let field_id = field_id.clone();
@@ -479,7 +486,8 @@ impl Render for RecipientField {
                         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                         .on_click(cx.listener(move |this, _, _, cx| this.remove_chip(index, cx)))
                         .child(icon("x", ICON_SIZE_SM - 4.0, foreground)),
-                )
+                );
+            on_line().flex_none().child(chip)
         });
 
         let suggestions = showing.then(|| {
@@ -587,10 +595,10 @@ impl Render for RecipientField {
             })
             .children(chips)
             .child(
-                div()
+                on_line()
                     .flex_1()
                     .min_w(rems_from_px(INPUT_MIN_WIDTH))
-                    .child(self.input.clone()),
+                    .child(div().w_full().child(self.input.clone())),
             )
             .children(suggestions.map(popover_below))
             .children(showing.then(|| {

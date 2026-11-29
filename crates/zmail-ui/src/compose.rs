@@ -62,7 +62,7 @@ use crate::pane::{dispatch_from, pane_focus_indicator};
 use crate::refusals::{plain_error, send_refusal};
 use crate::styles::{
     ICON_BUTTON_SIZE, ICON_SIZE_SM, PlatformStyle, RADIUS_LG, SPACE_3, SendButtonPlacement,
-    TYPE_BODY, TypeStyleExt, UiColors, rems_from_px,
+    TYPE_BODY, TextScale, TypeStyleExt, UiColors, rems_from_px,
 };
 use crate::widgets::{EllipsisExt, empty_state, format_size, icon, label_chip, status_banner};
 
@@ -1296,6 +1296,7 @@ impl ComposeView {
                 self.presentation != Presentation::Inline,
                 &self.focus_handle,
                 colors,
+                TextScale::get(cx),
             ))
             .when(!compose.attachments.is_empty(), |this| {
                 this.child(render_attachments(
@@ -1389,13 +1390,19 @@ impl ComposeView {
 /// has a reply-to (read-only), To with the Cc and Bcc toggles, Cc and Bcc
 /// once shown, and Subject (not in the inline reply, which keeps the
 /// conversation's).
+///
+/// The To, Cc and Bcc rows grow when their chips wrap; their label and the
+/// Cc and Bcc toggles stay on the first line, which is a field row tall.
 fn render_fields(
     compose: &ComposeState,
     from_menu: Option<&Entity<Select>>,
     show_subject: bool,
     focus_handle: &FocusHandle,
     colors: &UiColors,
+    text_scale: TextScale,
 ) -> gpui::Div {
+    // The first line of a row: the label and toggles centre in it.
+    let first_line = text_scale.fit(FIELD_ROW_HEIGHT, TYPE_BODY);
     let row = |label: &'static str| {
         div()
             .flex()
@@ -1406,18 +1413,32 @@ fn render_fields(
             .border_color(rgb(colors.border))
             .child(
                 div()
+                    .debug_selector(move || format!("compose-label-{label}"))
+                    .flex()
                     .flex_none()
+                    .items_center()
+                    .h(first_line)
                     .w(rems_from_px(FIELD_LABEL_WIDTH))
                     .type_style(TYPE_BODY)
                     .text_color(rgb(colors.muted))
                     .child(label),
             )
     };
+    // A recipient row: its chips wrap below the first line.
+    let recipient_row = |label: &'static str| row(label).items_start();
     let toggle = |id: &'static str, label: &'static str, tooltip: &'static str| {
         Button::new(id, label)
             .ghost()
             .size(ButtonSize::Small)
             .tooltip(tooltip)
+    };
+    let on_first_line = |selector: &'static str| {
+        div()
+            .debug_selector(move || selector.into())
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(first_line)
     };
 
     div()
@@ -1432,11 +1453,11 @@ fn render_fields(
             this.child(render_reply_to(&compose.identity_reply_to, colors))
         })
         .child(
-            row("To")
+            recipient_row("To")
                 .child(compose.to.clone())
                 .when(!compose.show_cc, |this| {
                     this.child(
-                        div().debug_selector(|| "compose-show-cc".into()).child(
+                        on_first_line("compose-show-cc").child(
                             toggle("compose-show-cc", "Cc", "Add Cc recipients")
                                 .on_click(dispatch_from(focus_handle, ShowCc)),
                         ),
@@ -1444,7 +1465,7 @@ fn render_fields(
                 })
                 .when(!compose.show_bcc, |this| {
                     this.child(
-                        div().debug_selector(|| "compose-show-bcc".into()).child(
+                        on_first_line("compose-show-bcc").child(
                             toggle("compose-show-bcc", "Bcc", "Add Bcc recipients")
                                 .on_click(dispatch_from(focus_handle, ShowBcc)),
                         ),
@@ -1452,10 +1473,10 @@ fn render_fields(
                 }),
         )
         .when(compose.show_cc, |this| {
-            this.child(row("Cc").child(compose.cc.clone()))
+            this.child(recipient_row("Cc").child(compose.cc.clone()))
         })
         .when(compose.show_bcc, |this| {
-            this.child(row("Bcc").child(compose.bcc.clone()))
+            this.child(recipient_row("Bcc").child(compose.bcc.clone()))
         })
         .when(show_subject, |this| {
             this.child(
