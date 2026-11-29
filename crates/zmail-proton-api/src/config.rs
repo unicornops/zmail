@@ -77,8 +77,8 @@ impl Default for ResponseLimits {
 }
 
 /// The Proton Mail Bridge release Zmail ports, and whose app version it
-/// sends: the `v3.27.1` pin in `docs/upstream/proton.md`.
-pub const BRIDGE_VERSION: &str = "3.27.1";
+/// sends: the `v3.27.2` pin in `docs/upstream/proton.md`.
+pub const BRIDGE_VERSION: &str = "3.27.2";
 
 /// Zmail's identity: the `x-pm-appversion` and `User-Agent` values.
 ///
@@ -321,12 +321,12 @@ mod tests {
     #[test]
     fn app_version_is_bridges_with_a_zmail_user_agent() {
         let macos = AppVersion::zmail_on("macos", "0.14.0").expect("valid");
-        assert_eq!(macos.as_str(), "macos-bridge@3.27.1");
+        assert_eq!(macos.as_str(), "macos-bridge@3.27.2");
         assert_eq!(macos.user_agent(), "zmail/0.14.0 (macos)");
         let linux = AppVersion::zmail_on("linux", "1.2.3-rc.1+build.5").expect("valid");
-        assert_eq!(linux.as_str(), "linux-bridge@3.27.1");
+        assert_eq!(linux.as_str(), "linux-bridge@3.27.2");
         assert_eq!(linux.user_agent(), "zmail/1.2.3-rc.1+build.5 (linux)");
-        for invalid in ["", "v1.0.0", "1.0 beta", "1.0@x", "linux-bridge@3.27.1"] {
+        for invalid in ["", "v1.0.0", "1.0 beta", "1.0@x", "linux-bridge@3.27.2"] {
             assert!(AppVersion::zmail(invalid).is_err(), "{invalid}");
         }
     }

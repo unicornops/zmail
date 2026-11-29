@@ -49,7 +49,7 @@ enough that upstream changes can be tracked file by file:
   upstream copyright and licence, and what Zmail changed.
 - **Client identity: Bridge's app version, Zmail's User-Agent.** Every
   request sends `x-pm-appversion: <os>-bridge@<Bridge pin>` (today
-  `macos-bridge@3.27.1`, `windows-…` or `linux-…`, the platform as
+  `macos-bridge@3.27.2`, `windows-…` or `linux-…`, the platform as
   Bridge's `getAPIOS()` names it) and `User-Agent: zmail/<version> (<os>)`.
   The plan was an honest `zmail@<version>`, but Proton's sign-in only
   accepts Proton's own clients:

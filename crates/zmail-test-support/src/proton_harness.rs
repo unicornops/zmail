@@ -343,7 +343,7 @@ mod tests {
           "base_url": "https://127.0.0.1:18443",
           "control_url": "http://127.0.0.1:18081",
           "ca_pem": "/repo/target/proton-harness/ca.pem",
-          "app_version": "linux-bridge@3.27.1",
+          "app_version": "linux-bridge@3.27.2",
           "username": "zmail",
           "password": "zmail-proton-password",
           "user_id": "user-1",

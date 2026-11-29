@@ -80,7 +80,7 @@ build_inputs() {
 IMAGE="zmail-proton-harness:$({ cat "${HARNESS_DIR}/Dockerfile"; build_inputs; } | sha256sum | cut -c1-16)"
 # Proton rejects API calls without an app version; the fake server only
 # checks that one is present.
-APP_VERSION="linux-bridge@3.27.1"
+APP_VERSION="linux-bridge@3.27.2"
 
 # The seeded account. The fake server's domain is proton.local, so the
 # primary address is <username>@proton.local.

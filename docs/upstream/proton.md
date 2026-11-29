@@ -178,4 +178,6 @@ Things that need extra attention on every bump:
   helper (`pkg/keychain/helper_linux.go`, BRIDGE-699), which Zmail does not
   port (Zmail keeps its secrets through `zmail-security`). No ported file,
   no SPKI pin and no ProtonMail module in `go.mod` changed; go-proton-api,
-  go-srp, gluon and gopenpgp stay where they were.
+  go-srp, gluon and gopenpgp stay where they were. `BRIDGE_VERSION`
+  follows the pin (ADR 0004), so the app version Zmail sends moves to
+  `<os>-bridge@3.27.2`.
