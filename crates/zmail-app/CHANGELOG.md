@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.49.0](https://github.com/unicornops/zmail/compare/v0.48.1...v0.49.0) (2026-11-29)
+
+
+### Features
+
+* **search:** JMAP background indexing and #170's other search follow-ups ([#587](https://github.com/unicornops/zmail/issues/587)) ([5f8dfe5](https://github.com/unicornops/zmail/commit/5f8dfe5eea8a5db3fc649f0aea008984ee79bf9d))
+
 ## [0.48.1](https://github.com/unicornops/zmail/compare/v0.48.0...v0.48.1) (2026-11-29)
 
 
