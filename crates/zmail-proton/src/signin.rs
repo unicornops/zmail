@@ -17,6 +17,9 @@
 // Modified by UnicornOps on 2026-11-10: a session that cannot be stored in
 // the keychain is signed out on Proton's side, so a failed add leaves no
 // session behind.
+// Modified by UnicornOps on 2026-11-29: a TOTP code refused with Proton's
+// wrong-password code (8002) is worded as a refused code: the password was
+// accepted before the code was asked for.
 
 //! Signing in to a Proton account, one step at a time.
 
@@ -159,7 +162,11 @@ impl ProtonSignIn {
             .auth_2fa(code.trim())
             .await
             .map_err(|error| match error {
-                Error::Api(_) => anyhow!("Proton did not accept that code: {error}"),
+                // The password was accepted before the code was asked for,
+                // so a "wrong password" answer here is about the code.
+                Error::Api(_) | Error::PasswordWrong(_) => {
+                    anyhow!("Proton did not accept that code: {error}")
+                }
                 other => sign_in_error(other),
             })?;
         state.needs_totp = false;
