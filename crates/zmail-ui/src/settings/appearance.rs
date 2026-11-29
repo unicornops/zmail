@@ -23,7 +23,6 @@ use super::{
     SettingsEvent, SettingsHost, apply_to_workspace, group_heading, section_heading, setting_row,
 };
 use crate::components::{Banner, BannerTone, Button, ComponentTheme, Select, SelectEvent};
-use crate::preferences::supported_reading_pane;
 use crate::styles::SPACE_2;
 
 /// Width of the section's pickers.
@@ -40,10 +39,9 @@ const DENSITIES: [(Density, &str); 2] = [
     (Density::Compact, "Compact"),
 ];
 
-/// The reading-pane positions the layout supports (see
-/// [`supported_reading_pane`]).
-const READING_PANES: [(ReadingPanePosition, &str); 2] = [
+const READING_PANES: [(ReadingPanePosition, &str); 3] = [
     (ReadingPanePosition::Right, "Beside the List"),
+    (ReadingPanePosition::Bottom, "Below the List"),
     (ReadingPanePosition::Off, "Off"),
 ];
 
@@ -160,7 +158,7 @@ impl AppearanceSettings {
                 cx,
             )
         });
-        let reading_pane = supported_reading_pane(preferences.reading_pane);
+        let reading_pane = preferences.reading_pane;
         self.reading_pane.update(cx, |select, cx| {
             select.set_selected(
                 READING_PANES
@@ -364,7 +362,8 @@ impl Render for AppearanceSettings {
             .child(setting_row(
                 "Reading pane",
                 Some(
-                    "Off opens a message in place of the list, with a Back button to return."
+                    "Below the List shows a message under the list. Off opens it in place of \
+                     the list, with a Back button to return."
                         .into(),
                 ),
                 self.reading_pane.clone(),

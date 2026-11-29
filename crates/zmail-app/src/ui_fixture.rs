@@ -16,7 +16,7 @@ use zmail_core::{
     NewIdentity, OutgoingConfig, ProtocolKind, SyncPhase, ThemeAppearance, ThreadSnapshot,
     VirtualMailbox,
     participants::thread_participants,
-    preferences::{Density, KeymapName, TEXT_SIZES},
+    preferences::{Density, KeymapName, ReadingPanePosition, TEXT_SIZES},
     time::utc_timestamp,
 };
 use zmail_store::LocalStore;
@@ -53,6 +53,9 @@ pub(crate) enum FixtureView {
     /// The reader on a longer conversation with an attachment: the read
     /// messages collapsed, the unread one expanded.
     Reader,
+    /// The `reader` conversation with the reading pane below the message
+    /// list (Settings → Appearance → Reading pane → Below the List).
+    ReaderBottom,
     /// The same conversation with every message expanded, and the quoted
     /// text folded.
     ReaderExpanded,
@@ -223,6 +226,7 @@ impl FixtureView {
             "outbox" => Self::Outbox,
             "outbox-compact" => Self::OutboxCompact,
             "reader" => Self::Reader,
+            "reader-bottom" => Self::ReaderBottom,
             "reader-expanded" => Self::ReaderExpanded,
             "reader-long" => Self::ReaderLong,
             "reader-selection" => Self::ReaderSelection,
@@ -523,6 +527,14 @@ pub(crate) fn seed(store: &LocalStore, view: FixtureView, now: u64) -> Result<In
             InitialView::DeleteForGood(thread)
         }
         FixtureView::Reader => {
+            InitialView::Thread(thread_id(store, account_id, "inbox", "Q4 roadmap review")?)
+        }
+        FixtureView::ReaderBottom => {
+            store
+                .update_ui_preferences(|preferences| {
+                    preferences.reading_pane = ReadingPanePosition::Bottom;
+                })
+                .context("failed to save the fixture reading pane")?;
             InitialView::Thread(thread_id(store, account_id, "inbox", "Q4 roadmap review")?)
         }
         FixtureView::ReaderExpanded => {

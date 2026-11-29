@@ -42,7 +42,8 @@ HARNESS_STARTED=0
 # coordinates) the mouse rests there before the capture, to show a hover
 # state such as a message row's quick actions. The inbox and reader are also captured at each layout
 # breakpoint: 720 (one pane at a time), 900 (sidebar as an overlay) and
-# 1920 (wide); `sidebar` is the overlay open at 900. `accounts` is three
+# 1920 (wide); `sidebar` is the overlay open at 900. `reader-bottom` is the
+# reader below the message list, at 1440 and at 900. `accounts` is three
 # accounts with nested folders on the Unified Inbox, and `command-palette`
 # is the palette open over it; `cheat-sheet` is the keyboard shortcuts with
 # the Gmail keymap on. The compose views are
@@ -71,6 +72,8 @@ MATRIX=(
   "outbox-compact-light outbox-compact light 1440 920"
   "reader-dark reader dark 1440 920"
   "reader-light reader light 1440 920"
+  "reader-bottom-dark reader-bottom dark 1440 920"
+  "reader-bottom-light reader-bottom light 1440 920"
   "reader-expanded-dark reader-expanded dark 1440 920"
   "reader-expanded-light reader-expanded light 1440 920"
   "reader-long-dark reader-long dark 1440 920"
@@ -129,6 +132,7 @@ MATRIX=(
   "inbox-light-900 inbox light 900 720"
   "reader-dark-900 reader dark 900 720"
   "reader-light-900 reader light 900 720"
+  "reader-bottom-dark-900 reader-bottom dark 900 720"
   "sidebar-dark-900 sidebar dark 900 720"
   "sidebar-light-900 sidebar light 900 720"
   "accounts-dark accounts dark 1440 920"

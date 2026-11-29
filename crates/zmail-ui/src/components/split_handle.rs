@@ -6,6 +6,10 @@
 //! pane widths). Arrow keys resize it too (Shift for bigger steps), Home
 //! and End jump to the limits, and a double click restores the default.
 //!
+//! A [`SplitHandle::horizontal`] handle divides a pane above from one
+//! below and sizes the height of the pane above it in the same way, with
+//! the up and down arrows.
+//!
 //! ```text
 //! div().flex()
 //!     .child(sidebar.w(px(self.sidebar_width)))
@@ -41,10 +45,12 @@ pub(crate) const KEY_STEP_LARGE: f32 = 48.0;
 /// Which side of the handle the resized pane is on.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PaneSide {
-    /// The pane before (left of) the handle: dragging right widens it.
+    /// The pane before (left of, or above) the handle: dragging right (or
+    /// down) makes it bigger.
     #[default]
     Leading,
-    /// The pane after (right of) the handle: dragging right narrows it.
+    /// The pane after (right of, or below) the handle: dragging right (or
+    /// down) makes it smaller.
     Trailing,
 }
 
@@ -81,11 +87,14 @@ pub(crate) fn dragged_width(width: f32, delta: f32, side: PaneSide, min: f32, ma
 /// Receives a pane's new width.
 pub(crate) type ResizeHandler = Rc<dyn Fn(&f32, &mut Window, &mut App)>;
 
-/// A vertical, resizable pane divider.
+/// A resizable pane divider: vertical between panes side by side, or
+/// horizontal between a pane above and one below.
 #[derive(IntoElement)]
 pub(crate) struct SplitHandle {
     id: ElementId,
+    /// The resized pane's width, or its height for a horizontal handle.
     width: f32,
+    orientation: Orientation,
     min: f32,
     max: f32,
     default_width: Option<f32>,
@@ -100,6 +109,7 @@ impl SplitHandle {
         Self {
             id: id.into(),
             width,
+            orientation: Orientation::Vertical,
             min: 0.0,
             max: f32::MAX,
             default_width: None,
@@ -107,6 +117,14 @@ impl SplitHandle {
             label: "Resize pane".into(),
             on_resize: None,
         }
+    }
+
+    /// A horizontal divider below the resized pane: the sizes it is given
+    /// and reports are that pane's height, dragging down makes it taller,
+    /// and the up and down arrows move it.
+    pub(crate) fn horizontal(mut self) -> Self {
+        self.orientation = Orientation::Horizontal;
+        self
     }
 
     /// The accessible name, such as "Resize sidebar" (default "Resize
@@ -152,6 +170,7 @@ impl RenderOnce for SplitHandle {
         let Self {
             id,
             width,
+            orientation,
             min,
             max,
             default_width,
@@ -175,6 +194,16 @@ impl RenderOnce for SplitHandle {
         let on_decrement = emit;
         let accent = colors.focus_ring;
 
+        let horizontal = orientation == Orientation::Horizontal;
+        // Overlap the panes a little so the line sits on their border and
+        // the hit area is wide without taking layout space.
+        let overlap = px(-(SPLIT_HANDLE_WIDTH - 1.0) / 2.0);
+        let (back, forward) = if horizontal {
+            ("up", "down")
+        } else {
+            ("left", "right")
+        };
+
         let target = id.clone();
         div()
             .id(id.clone())
@@ -183,16 +212,24 @@ impl RenderOnce for SplitHandle {
             .flex_none()
             .flex()
             .justify_center()
-            .w(px(SPLIT_HANDLE_WIDTH))
-            // Overlap the panes a little so the line sits on their border
-            // and the hit area is wide without taking layout space.
-            .mx(px(-(SPLIT_HANDLE_WIDTH - 1.0) / 2.0))
-            .h_full()
-            .cursor(CursorStyle::ResizeColumn)
+            .map(|this| {
+                if horizontal {
+                    this.flex_col()
+                        .h(px(SPLIT_HANDLE_WIDTH))
+                        .my(overlap)
+                        .w_full()
+                        .cursor(CursorStyle::ResizeRow)
+                } else {
+                    this.w(px(SPLIT_HANDLE_WIDTH))
+                        .mx(overlap)
+                        .h_full()
+                        .cursor(CursorStyle::ResizeColumn)
+                }
+            })
             .tab_index(0)
             .focus_ring(&theme)
             .accessible(Role::Splitter, label)
-            .aria_orientation(Orientation::Vertical)
+            .aria_orientation(orientation)
             .aria_numeric_value(f64::from(width))
             .aria_min_numeric_value(f64::from(min))
             .aria_max_numeric_value(f64::from(max.max(min)))
@@ -211,7 +248,12 @@ impl RenderOnce for SplitHandle {
                 if event.drag(cx).id != drag_id {
                     return;
                 }
-                let delta = f32::from(event.event.position.x - event.bounds.center().x);
+                let (pointer, centre) = (event.event.position, event.bounds.center());
+                let delta = if horizontal {
+                    f32::from(pointer.y - centre.y)
+                } else {
+                    f32::from(pointer.x - centre.x)
+                };
                 on_move(dragged_width(width, delta, side, min, max), window, cx);
             })
             .on_key_down(move |event: &KeyDownEvent, window, cx| {
@@ -223,8 +265,8 @@ impl RenderOnce for SplitHandle {
                 };
                 // Arrow keys move the divider; the pane follows.
                 let new = match stroke.key.as_str() {
-                    "left" => dragged_width(width, -step, side, min, max),
-                    "right" => dragged_width(width, step, side, min, max),
+                    key if key == back => dragged_width(width, -step, side, min, max),
+                    key if key == forward => dragged_width(width, step, side, min, max),
                     "home" => clamp_width(min, min, max),
                     "end" => clamp_width(max, min, max),
                     _ => return,
@@ -241,11 +283,21 @@ impl RenderOnce for SplitHandle {
             })
             .child(
                 div()
-                    .w(px(1.0))
-                    .h_full()
+                    .map(|line| {
+                        if horizontal {
+                            line.h(px(1.0)).w_full()
+                        } else {
+                            line.w(px(1.0)).h_full()
+                        }
+                    })
                     .bg(rgb(colors.border))
                     .group_hover("split-handle", move |style| {
-                        style.w(px(2.0)).bg(rgb(accent))
+                        let style = if horizontal {
+                            style.h(px(2.0))
+                        } else {
+                            style.w(px(2.0))
+                        };
+                        style.bg(rgb(accent))
                     }),
             )
     }
@@ -424,11 +476,13 @@ mod tests {
             click_count: 1,
             first_mouse: false,
         });
-        cx.simulate_event(MouseMoveEvent {
-            position: point(px(400.0), px(200.0)),
-            pressed_button: button,
-            modifiers: Modifiers::default(),
-        });
+        for position in [point(x, px(170.0)), point(px(400.0), px(200.0))] {
+            cx.simulate_event(MouseMoveEvent {
+                position,
+                pressed_button: button,
+                modifiers: Modifiers::default(),
+            });
+        }
         assert_eq!(height(cx), 200.0);
         // Far past the maximum: clamped to 300.
         cx.simulate_event(MouseMoveEvent {

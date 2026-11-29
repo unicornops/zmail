@@ -101,7 +101,7 @@ pub enum SenderWarnings {
     Fewer,
 }
 
-/// User-chosen pane widths in logical pixels. `None` means "use the layout
+/// User-chosen pane sizes in logical pixels. `None` means "use the layout
 /// default", so changing a default later still reaches users who never
 /// dragged that pane.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -113,6 +113,10 @@ pub struct PaneWidths {
     /// Width of the message list.
     #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub message_list: Option<f32>,
+    /// Height of the message list when the reading pane is below it
+    /// ([`ReadingPanePosition::Bottom`]).
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub message_list_height: Option<f32>,
 }
 
 /// What the sidebar's account trees have collapsed. Everything starts
@@ -306,7 +310,8 @@ pub struct UiPreferences {
     /// Reading-pane position.
     #[serde(deserialize_with = "lenient")]
     pub reading_pane: ReadingPanePosition,
-    /// User-resized pane widths.
+    /// User-resized pane widths, and the list's height with the reader
+    /// below it.
     #[serde(deserialize_with = "lenient")]
     pub pane_widths: PaneWidths,
     /// Whether the sidebar is collapsed.

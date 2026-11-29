@@ -68,9 +68,10 @@ use crate::sidebar::{
 };
 use crate::styles::high_contrast::ContrastSetting;
 use crate::styles::{
-    DETAIL_MIN_WIDTH, ICON_SIZE_SM, MESSAGE_LIST_MIN_WIDTH, MESSAGE_LIST_WIDTH, MenuPlacement,
-    PlatformStyle, READER_COMPACT_ACTIONS_BELOW, SIDEBAR_MIN_WIDTH, SIDEBAR_WIDTH, UiColors,
-    themed_colors,
+    DETAIL_MIN_HEIGHT, DETAIL_MIN_WIDTH, ICON_SIZE_SM, MESSAGE_LIST_HEIGHT,
+    MESSAGE_LIST_MIN_HEIGHT, MESSAGE_LIST_MIN_WIDTH, MESSAGE_LIST_WIDTH, MenuPlacement,
+    PlatformStyle, READER_COMPACT_ACTIONS_BELOW, SIDEBAR_MIN_WIDTH, SIDEBAR_WIDTH, TOOLBAR_HEIGHT,
+    UiColors, themed_colors,
 };
 use crate::toolbar::{sync_announcement, sync_indicator};
 use crate::widgets::{EllipsisExt, HoverExt, icon, status_banner};
@@ -248,10 +249,12 @@ impl WorkspaceView {
             text_size: zmail_core::preferences::DEFAULT_TEXT_SIZE,
             sidebar_width: SIDEBAR_WIDTH,
             list_width: MESSAGE_LIST_WIDTH,
+            list_height: MESSAGE_LIST_HEIGHT,
             pane_widths_generation: 0,
             sidebar_overlay_open: false,
             single_pane: SinglePane::List,
             viewport_width: f32::from(window.viewport_size().width),
+            viewport_height: f32::from(window.viewport_size().height),
             _subscriptions: subscriptions,
         };
 
@@ -281,11 +284,12 @@ impl WorkspaceView {
             .map(|job| job.id)
             .collect();
 
-        // The pane layout follows the window width.
+        // The pane layout follows the window size.
         cx.observe_window_bounds(
             window,
             |this: &mut WorkspaceView, window: &mut Window, cx: &mut Context<Self>| {
-                this.on_window_resized(f32::from(window.viewport_size().width), window, cx);
+                let size = window.viewport_size();
+                this.on_window_resized(f32::from(size.width), f32::from(size.height), window, cx);
             },
         )
         .detach();
@@ -1063,8 +1067,8 @@ impl WorkspaceView {
     // Layout
     // -----------------------------------------------------------------------
 
-    /// The pane layout for the current window width and the user's pane
-    /// widths.
+    /// The pane layout for the current window size and the user's pane
+    /// sizes.
     pub(crate) fn pane_layout(&self) -> PaneLayout {
         let layout = PaneLayout::compute(
             self.viewport_width,
@@ -1073,9 +1077,23 @@ impl WorkspaceView {
             self.sidebar_collapsed,
         );
         match self.reading_pane {
+            ReadingPanePosition::Right => layout,
+            ReadingPanePosition::Bottom => {
+                layout.below_the_list(self.panes_height(), self.list_height)
+            }
             ReadingPanePosition::Off => layout.without_reading_pane(),
-            ReadingPanePosition::Right | ReadingPanePosition::Bottom => layout,
         }
+    }
+
+    /// The height the panes get under the title bar and its toolbar. The
+    /// status banners and a larger text size can take a little more; the
+    /// list then gives up height to keep the reader its minimum (see
+    /// [`list_above_style`]).
+    fn panes_height(&self) -> f32 {
+        let title_bar = PlatformStyle::current()
+            .title_bar_height
+            .max(TOOLBAR_HEIGHT);
+        (self.viewport_height - title_bar).max(0.0)
     }
 
     /// Follows a change of reading pane: turning it off shows whichever of
@@ -1104,12 +1122,19 @@ impl WorkspaceView {
     /// sidebar is a pane again (or opens if the sidebar had focus when it
     /// stopped being one), and entering a stacked layout shows whichever
     /// pane had focus.
-    fn on_window_resized(&mut self, width: f32, window: &mut Window, cx: &mut Context<Self>) {
-        if width == self.viewport_width {
+    fn on_window_resized(
+        &mut self,
+        width: f32,
+        height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if (width, height) == (self.viewport_width, self.viewport_height) {
             return;
         }
         let before = self.pane_layout();
         self.viewport_width = width;
+        self.viewport_height = height;
         let after = self.pane_layout();
         let focused = self.focused_pane(window, cx);
         if after.sidebar.is_some() {
@@ -1186,6 +1211,14 @@ impl WorkspaceView {
     /// settles.
     fn resize_list(&mut self, width: f32, cx: &mut Context<Self>) {
         self.list_width = width;
+        self.schedule_pane_widths_save(cx);
+        cx.notify();
+    }
+
+    /// Records a dragged list height (with the reader below the list) and
+    /// saves it shortly after the drag settles.
+    fn resize_list_height(&mut self, height: f32, cx: &mut Context<Self>) {
+        self.list_height = height;
         self.schedule_pane_widths_save(cx);
         cx.notify();
     }
@@ -3461,6 +3494,27 @@ fn fill_style() -> StyleRefinement {
     StyleRefinement::default().size_full()
 }
 
+/// The message list above the reader, `height` pixels tall. Where the
+/// window has less room than the layout expected (a status banner, a
+/// larger text size), the list shrinks first, down to its minimum, and the
+/// reader keeps [`DETAIL_MIN_HEIGHT`].
+fn list_above_style(height: f32) -> StyleRefinement {
+    StyleRefinement::default()
+        .w_full()
+        .flex_basis(px(height))
+        .flex_shrink(1.0)
+        .min_h(px(MESSAGE_LIST_MIN_HEIGHT))
+}
+
+/// The reader (or compose, or an Outbox message) below the list: the rest
+/// of the height.
+fn detail_below_style() -> StyleRefinement {
+    StyleRefinement::default()
+        .flex_1()
+        .w_full()
+        .min_h(px(DETAIL_MIN_HEIGHT))
+}
+
 /// The list or detail pane of a stacked layout: all the room beside the
 /// sidebar, if it shows.
 fn stacked_style() -> StyleRefinement {
@@ -3515,6 +3569,31 @@ impl WorkspaceView {
                         .child(detail.cached(StyleRefinement::default().flex_1().w_full())),
                 ),
             }
+        } else if let Some(split) = layout.reader_below {
+            panes.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(
+                        self.message_list
+                            .clone()
+                            .cached(list_above_style(split.height)),
+                    )
+                    .child(
+                        SplitHandle::new("list-height-split", split.height)
+                            .horizontal()
+                            .label("Resize message list")
+                            .range(MESSAGE_LIST_MIN_HEIGHT, split.max)
+                            .default_width(MESSAGE_LIST_HEIGHT)
+                            .on_resize(cx.listener(|this, height: &f32, _, cx| {
+                                this.resize_list_height(*height, cx);
+                            })),
+                    )
+                    .child(detail.cached(detail_below_style())),
+            )
         } else {
             panes
                 .child(

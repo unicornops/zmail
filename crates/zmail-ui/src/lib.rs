@@ -689,7 +689,8 @@ struct WorkspaceView {
     sidebar_collapsed: bool,
     /// Message-list row density (persisted).
     density: zmail_core::preferences::Density,
-    /// Whether the reader sits beside the list or replaces it (persisted).
+    /// Whether the reader sits beside the list, below it, or replaces it
+    /// (persisted).
     reading_pane: zmail_core::preferences::ReadingPanePosition,
     /// Which sender-safety warnings the reader shows (persisted).
     sender_warnings: zmail_core::preferences::SenderWarnings,
@@ -710,6 +711,9 @@ struct WorkspaceView {
     sidebar_width: f32,
     /// The user's message-list width (persisted).
     list_width: f32,
+    /// The user's message-list height with the reader below it
+    /// (persisted); the layout clamps it to what the window fits.
+    list_height: f32,
     /// Bumped by every pane resize so only the last one's timer saves.
     pane_widths_generation: u64,
     /// Whether the sidebar is open as an overlay (when it is not a pane).
@@ -718,6 +722,9 @@ struct WorkspaceView {
     single_pane: layout::SinglePane,
     /// The window's content width, which the pane layout follows.
     viewport_width: f32,
+    /// The window's content height, which the list's height above the
+    /// reader follows.
+    viewport_height: f32,
     _subscriptions: Vec<Subscription>,
 }
 

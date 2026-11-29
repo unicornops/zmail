@@ -102,6 +102,16 @@ pub const MESSAGE_LIST_MAX_WIDTH: f32 = 640.0;
 /// Narrowest the reader / compose pane gets; the sidebar and list give up
 /// width before it does.
 pub const DETAIL_MIN_WIDTH: f32 = 300.0;
+/// Default height of the message list when the reading pane is below it
+/// (Settings → Appearance → Reading pane → Below the List). The user can
+/// drag it from [`MESSAGE_LIST_MIN_HEIGHT`] down to where the reader keeps
+/// [`DETAIL_MIN_HEIGHT`]; `layout::PaneLayout` applies the limits.
+pub const MESSAGE_LIST_HEIGHT: f32 = 360.0;
+/// Shortest the message list gets above the reader: its header and a
+/// row or two.
+pub const MESSAGE_LIST_MIN_HEIGHT: f32 = 160.0;
+/// Shortest the reader / compose pane gets below the list.
+pub const DETAIL_MIN_HEIGHT: f32 = 200.0;
 /// Narrowest the toolbar search field gets. It fills the space between
 /// the leading buttons and the sync indicator up to
 /// [`SEARCH_FIELD_MAX_WIDTH`]; its width never depends on what is typed.

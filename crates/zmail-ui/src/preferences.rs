@@ -12,7 +12,7 @@
 use gpui::{App, AppContext as _, Context, Window, WindowAppearance};
 use zmail_core::{
     ThemeAppearance,
-    preferences::{Density, MotionMode, PaneWidths, ReadingPanePosition, ThemeMode, UiPreferences},
+    preferences::{Density, MotionMode, PaneWidths, ThemeMode, UiPreferences},
 };
 
 use crate::a11y::Politeness;
@@ -83,7 +83,7 @@ impl WorkspaceView {
             Ok(preferences) => {
                 self.sidebar_collapsed = preferences.sidebar_collapsed;
                 self.density = preferences.density;
-                self.reading_pane = supported_reading_pane(preferences.reading_pane);
+                self.reading_pane = preferences.reading_pane;
                 self.sender_warnings = preferences.sender_warnings;
                 self.motion = preferences.motion;
                 self.text_size = preferences.text_size();
@@ -93,6 +93,9 @@ impl WorkspaceView {
                 }
                 if let Some(width) = preferences.pane_widths.message_list {
                     self.list_width = width;
+                }
+                if let Some(height) = preferences.pane_widths.message_list_height {
+                    self.list_height = height;
                 }
             }
             Err(error) => {
@@ -260,13 +263,15 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Saves the sidebar and list widths.
+    /// Saves the sidebar and list widths, and the list's height with the
+    /// reader below it.
     pub(crate) fn persist_pane_widths(&mut self) {
-        let (sidebar, list) = (self.sidebar_width, self.list_width);
+        let (sidebar, list, height) = (self.sidebar_width, self.list_width, self.list_height);
         if let Err(error) = self.store.update_ui_preferences(|preferences| {
             preferences.pane_widths = PaneWidths {
                 sidebar: Some(sidebar),
                 message_list: Some(list),
+                message_list_height: Some(height),
             };
         }) {
             self.store_error = Some(format!("Could not save the pane widths: {error:#}"));
@@ -294,16 +299,6 @@ impl WorkspaceView {
         {
             self.store_error = Some(format!("Could not save the theme: {error:#}"));
         }
-    }
-}
-
-/// The reading-pane positions the layout supports: beside the list, or
-/// none. A list-above-reader layout (`Bottom`) is not built yet, so it
-/// shows the reader beside the list.
-pub(crate) fn supported_reading_pane(position: ReadingPanePosition) -> ReadingPanePosition {
-    match position {
-        ReadingPanePosition::Off => ReadingPanePosition::Off,
-        ReadingPanePosition::Right | ReadingPanePosition::Bottom => ReadingPanePosition::Right,
     }
 }
 
