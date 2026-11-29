@@ -5,7 +5,7 @@
 
 ### Features
 
-* privacy mode in both frontends ([#501](https://github.com/unicornops/zmail/issues/501)) ([#580](https://github.com/unicornops/zmail/issues/580)) ([8c546ff](https://github.com/unicornops/zmail/commit/8c546ff34a431ed048eb02402bad3476ec152b88))
+* privacy mode in both frontends (#501) ([#580](https://github.com/unicornops/zmail/issues/580)) ([8c546ff](https://github.com/unicornops/zmail/commit/8c546ff34a431ed048eb02402bad3476ec152b88))
 
 ## [0.46.0](https://github.com/unicornops/zmail/compare/v0.45.0...v0.46.0) (2026-11-29)
 
