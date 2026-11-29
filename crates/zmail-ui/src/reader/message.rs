@@ -264,6 +264,7 @@ fn expanded_content(
             message,
             context.sender_warnings,
             context.remote_content_messages.contains(&message.id),
+            reader.web.tracker_count(message.id),
         )
     } else {
         Vec::new()

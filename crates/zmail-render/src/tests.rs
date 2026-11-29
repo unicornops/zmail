@@ -207,3 +207,40 @@ fn legacy_bodies_keep_their_links_over_https() {
     let html = prepared.html().expect("legacy bodies render");
     assert!(!html.contains("blocked://"), "{html}");
 }
+
+#[test]
+fn trackers_are_counted_without_loading_anything() {
+    let blocked = prepare(&newsletter(), &PrepareOptions::default());
+    assert_eq!(blocked.remote.tracker_count(), 1);
+    assert_eq!(tracker_count(&newsletter()), 1);
+    let tracker: Vec<&str> = blocked
+        .remote
+        .resources
+        .iter()
+        .filter(|resource| resource.tracker)
+        .map(|resource| resource.url.as_str())
+        .collect();
+    assert_eq!(tracker, ["http://tracker.example.net/p.gif"]);
+
+    // Allowed remote content counts the same (and the pixel, plain http,
+    // still never loads).
+    let allowed = prepare(
+        &newsletter(),
+        &PrepareOptions {
+            remote: RemoteContentDecision::AllowedForMessage,
+            ..PrepareOptions::default()
+        },
+    );
+    assert_eq!(allowed.remote.tracker_count(), 1);
+}
+
+#[test]
+fn messages_without_original_html_count_no_trackers() {
+    let mut legacy = newsletter();
+    legacy.html_is_legacy = true;
+    assert_eq!(tracker_count(&legacy), 0);
+    let mut text = newsletter();
+    text.html = None;
+    text.body_text = Some("Hello".to_owned());
+    assert_eq!(tracker_count(&text), 0);
+}

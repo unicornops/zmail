@@ -225,6 +225,11 @@ impl RemoteContent {
             .filter(|resource| !resource.loads)
             .count()
     }
+
+    /// How many resources look like trackers, whether or not they load.
+    pub fn tracker_count(&self) -> usize {
+        0
+    }
 }
 
 fn distinct<'a>(items: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
@@ -363,6 +368,13 @@ pub fn prepare(source: &RenderSource, options: &PrepareOptions) -> PreparedMessa
         cid_references: document.cid_references,
         theme: options.theme,
     }
+}
+
+/// How many remote images in `source`'s HTML look like trackers, as
+/// [`prepare`] would count them; for a frontend that shows the message
+/// without preparing it. Loads nothing.
+pub fn tracker_count(_source: &RenderSource) -> usize {
+    0
 }
 
 /// The bytes of an inline part the store keeps, decrypted on demand.

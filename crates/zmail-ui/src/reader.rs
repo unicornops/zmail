@@ -94,14 +94,19 @@ pub(crate) fn remote_content_state_for_test(
     })
 }
 
-/// What `message`'s remote-content notice says, for tests.
+/// What `message`'s remote-content notice says in `reader`, for tests.
 #[cfg(test)]
 pub(crate) fn remote_content_notice_for_test(
+    reader: &ReaderView,
     message: &zmail_core::ThreadMessage,
-    remote_allowed: bool,
 ) -> Option<String> {
+    let remote_allowed = reader.state.remote_content_messages.contains(&message.id);
     let state = banners::remote_content_state(message, remote_allowed)?;
-    Some(banners::remote_content_notice(message, state))
+    Some(banners::remote_content_notice(
+        message,
+        state,
+        reader.web.tracker_count(message.id),
+    ))
 }
 
 /// The key context the reader sets.

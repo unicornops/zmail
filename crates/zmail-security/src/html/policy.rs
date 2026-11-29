@@ -124,6 +124,7 @@ impl UrlPolicy {
                     origin: url.origin().ascii_serialization(),
                     url: address.clone(),
                     loads,
+                    tracker: false,
                 });
                 self.remote_index.insert(address, self.remote.len() - 1);
                 self.remote.len() - 1

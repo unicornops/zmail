@@ -468,7 +468,7 @@ fn check_html(html: &str, allow_remote: bool) -> Vec<String> {
 /// Sanitises `input` both ways and checks the results; returns the
 /// blocked-content document.
 fn assert_safe(label: &str, input: &str) -> SanitizedDocument {
-    let mut blocked = None;
+    let mut blocked: Option<SanitizedDocument> = None;
     for allow_remote in [false, true] {
         let document = sanitize_html(
             input,
@@ -501,6 +501,19 @@ fn assert_safe(label: &str, input: &str) -> SanitizedDocument {
                 ["http", "https", "mailto", "tel", "sms"].contains(&link.scheme()),
                 "{label}: {link:?}"
             );
+        }
+        // Which images look like trackers depends on the markup alone,
+        // never on whether remote content may load.
+        assert!(document.tracker_count() <= document.remote.len(), "{label}");
+        if let Some(blocked) = &blocked {
+            let trackers = |document: &SanitizedDocument| {
+                document
+                    .remote
+                    .iter()
+                    .map(|resource| (resource.url.clone(), resource.tracker))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(trackers(blocked), trackers(&document), "{label}: trackers");
         }
         if !allow_remote {
             blocked = Some(document);
@@ -548,6 +561,30 @@ fn hostile_fixtures_come_out_safe() {
             );
         }
     }
+}
+
+#[test]
+fn the_tracking_pixel_fixture_counts_its_trackers() {
+    let (_, html) = fixtures()
+        .into_iter()
+        .find(|(name, _)| name == "tracking-pixels.html")
+        .expect("the tracking-pixel fixture");
+    let document = assert_safe("tracking-pixels.html", &html);
+    let trackers: Vec<&str> = document
+        .remote
+        .iter()
+        .filter(|resource| resource.tracker)
+        .map(|resource| resource.url.as_str())
+        .collect();
+    // The two 1x1 pixels; never the backgrounds, the logo, the story
+    // image or the addresses that are dropped or never load.
+    assert_eq!(
+        trackers,
+        [
+            "http://track.example.net/open?u=123&c=9",
+            "https://track.example.net/OPEN2",
+        ]
+    );
 }
 
 #[test]

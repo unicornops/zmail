@@ -68,6 +68,10 @@ pub(super) struct ReaderWeb {
     /// The message whose page was pressed last: Copy and Select All go to
     /// its page.
     active: Option<i64>,
+    /// How many remote images of each expanded message with remote
+    /// content look like trackers (#139), with the body text they were
+    /// counted for.
+    trackers: HashMap<i64, (String, usize)>,
 }
 
 impl ReaderWeb {
@@ -86,6 +90,7 @@ impl ReaderWeb {
             simple: HashSet::new(),
             failed: HashMap::new(),
             active: None,
+            trackers: HashMap::new(),
         }
     }
 
@@ -97,6 +102,7 @@ impl ReaderWeb {
         self.heights.retain(|id, _| message_ids.contains(id));
         self.simple.retain(|id| message_ids.contains(id));
         self.failed.retain(|id, _| message_ids.contains(id));
+        self.trackers.retain(|id, _| message_ids.contains(id));
         if self.active.is_some_and(|id| !message_ids.contains(&id)) {
             self.active = None;
         }
@@ -165,6 +171,14 @@ impl ReaderWeb {
             (message.rendered_body.clone(), Rc::new(prepared)),
         );
         self.documents.remove(&message.id);
+    }
+
+    /// How many of `message_id`'s remote images look like trackers, once
+    /// the message has been expanded; 0 before.
+    pub(super) fn tracker_count(&self, message_id: i64) -> usize {
+        self.trackers
+            .get(&message_id)
+            .map_or(0, |(_, count)| *count)
     }
 
     /// Follows the app theme, for messages prepared from now on.

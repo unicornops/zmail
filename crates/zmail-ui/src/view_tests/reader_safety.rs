@@ -344,7 +344,7 @@ fn remote_notice(
         let allowed = state.remote_content_messages.contains(&message.id);
         (
             crate::reader::remote_content_state_for_test(message, allowed),
-            crate::reader::remote_content_notice_for_test(message, allowed).unwrap_or_default(),
+            crate::reader::remote_content_notice_for_test(reader, message).unwrap_or_default(),
         )
     })
 }
@@ -530,4 +530,115 @@ fn fewer_warnings_still_shows_a_caution_banner(cx: &mut TestAppContext) {
     );
     let (_, message_id) = only_thread(&harness);
     assert!(drawn(format!("sender-safety-{message_id}"), cx));
+}
+
+/// `thread` with an HTML body: a newsletter whose remote images include
+/// `pixels` tracking pixels.
+fn with_html(mut thread: ThreadSnapshot, pixels: usize) -> ThreadSnapshot {
+    let mut html = String::from(
+        "<p>This week's news</p><img src=\"https://news.example.test/logo.png\" width=\"200\" alt=\"News\">",
+    );
+    for pixel in 0..pixels {
+        html.push_str(&format!(
+            "<img src=\"https://news.example.test/open/{pixel}.gif\" width=\"1\" height=\"1\">"
+        ));
+    }
+    for message in &mut thread.messages {
+        message.body_text = None;
+        message.raw_html = Some(html.clone());
+        message.sanitized_html = Some(html.clone());
+    }
+    thread
+}
+
+#[gpui::test]
+fn the_notice_counts_images_that_look_like_trackers(cx: &mut TestAppContext) {
+    let (view, cx, _harness) = open_thread(
+        cx,
+        with_html(
+            confirmed(
+                thread("trackers", "News <news@example.test>", None, true),
+                "example.test",
+            ),
+            2,
+        ),
+    );
+    assert_eq!(
+        remote_notice(&view, cx),
+        (
+            Some("blocked"),
+            "Remote content is blocked in this message to protect your privacy, including 2 images that look like trackers.".to_owned()
+        )
+    );
+}
+
+#[gpui::test]
+fn one_tracker_reads_in_the_singular(cx: &mut TestAppContext) {
+    let (view, cx, harness) = open_thread(
+        cx,
+        with_html(thread("tracker", "News <news@example.test>", None, true), 1),
+    );
+    // An unconfirmed sender's notice keeps its second sentence.
+    assert_eq!(
+        remote_notice(&view, cx),
+        (
+            Some("blocked"),
+            "Remote content is blocked in this message to protect your privacy, including 1 image that looks like a tracker. The sender isn't confirmed, so it can be loaded for this message only.".to_owned()
+        )
+    );
+    // Loading remote content loads the tracker too, and the notice still
+    // says it is there.
+    let (_, message_id) = only_thread(&harness);
+    click_on(format!("remote-content-load-{message_id}"), cx);
+    assert_eq!(
+        remote_notice(&view, cx),
+        (
+            Some("message"),
+            "Remote content is allowed in this message until Zmail quits, including 1 image that looks like a tracker.".to_owned()
+        )
+    );
+}
+
+#[gpui::test]
+fn no_trackers_leave_the_notice_as_it_was(cx: &mut TestAppContext) {
+    let (view, cx, _harness) = open_thread(
+        cx,
+        with_html(
+            confirmed(
+                thread("no-trackers", "News <news@example.test>", None, true),
+                "example.test",
+            ),
+            0,
+        ),
+    );
+    assert_eq!(
+        remote_notice(&view, cx),
+        (
+            Some("blocked"),
+            "Remote content is blocked in this message to protect your privacy.".to_owned()
+        )
+    );
+}
+
+#[gpui::test]
+fn an_always_allowed_sender_hears_about_trackers_too(cx: &mut TestAppContext) {
+    let (view, cx, harness) = open_thread(
+        cx,
+        with_html(
+            confirmed(
+                thread("always", "News <news@example.test>", None, true),
+                "example.test",
+            ),
+            3,
+        ),
+    );
+    let (_, message_id) = only_thread(&harness);
+    click_on(format!("remote-content-always-{message_id}"), cx);
+    assert_eq!(
+        remote_notice(&view, cx),
+        (
+            Some("sender"),
+            "Remote content from news@example.test is always allowed, including 3 images that look like trackers.".to_owned()
+        )
+    );
 }

@@ -34,6 +34,7 @@ mod elements;
 mod policy;
 mod prepass;
 mod text;
+mod trackers;
 
 use std::{
     borrow::Cow,
@@ -281,6 +282,10 @@ pub struct RemoteResource {
     /// [`is_public_remote_url`]. Otherwise the HTML has
     /// `zmail-blocked:<index>` in its place.
     pub loads: bool,
+    /// Whether an image with this address looks like a tracker (#139;
+    /// see `trackers`): judged from the markup alone, whether or not it
+    /// loads.
+    pub tracker: bool,
 }
 
 /// A link's text in the derived text.
@@ -321,6 +326,14 @@ impl SanitizedDocument {
     /// loads).
     pub fn has_remote_content(&self) -> bool {
         !self.remote.is_empty()
+    }
+
+    /// How many of the remote resources look like trackers.
+    pub fn tracker_count(&self) -> usize {
+        self.remote
+            .iter()
+            .filter(|resource| resource.tracker)
+            .count()
     }
 }
 

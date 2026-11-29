@@ -53,16 +53,21 @@ use crate::components::{Banner, BannerTone, Button, ButtonSize};
 /// The banners of `message`: its sender-safety banner, unless its sender
 /// looks safe, the user dismissed it, or `level` leaves its tier out; then
 /// its remote-content notice, when it references remote content.
-/// `remote_allowed` is "Load remote content" for this message.
+/// `remote_allowed` is "Load remote content" for this message, and
+/// `trackers` how many of its remote images look like trackers.
 pub(crate) fn message_banners(
     message: &ThreadMessage,
     level: SenderWarnings,
     remote_allowed: bool,
+    trackers: usize,
 ) -> Vec<AnyElement> {
     sender_safety_banner(message, level)
         .map(IntoElement::into_any_element)
         .into_iter()
-        .chain(remote_content_banner(message, remote_allowed).map(IntoElement::into_any_element))
+        .chain(
+            remote_content_banner(message, remote_allowed, trackers)
+                .map(IntoElement::into_any_element),
+        )
         .collect()
 }
 
@@ -119,8 +124,13 @@ pub(crate) fn remote_content_state(
     })
 }
 
-/// The sentence on `message`'s remote-content notice in `state`.
-pub(crate) fn remote_content_notice(message: &ThreadMessage, state: RemoteContentState) -> String {
+/// The sentence on `message`'s remote-content notice in `state`, when
+/// `trackers` of its remote images look like trackers.
+pub(crate) fn remote_content_notice(
+    message: &ThreadMessage,
+    state: RemoteContentState,
+    _trackers: usize,
+) -> String {
     match state {
         RemoteContentState::Blocked if !sender_is_suspect(message) && !sender_confirmed(message) => {
             "Remote content is blocked in this message to protect your privacy. The sender isn't confirmed, so it can be loaded for this message only.".to_owned()
@@ -140,7 +150,11 @@ pub(crate) fn remote_content_notice(message: &ThreadMessage, state: RemoteConten
     }
 }
 
-fn remote_content_banner(message: &ThreadMessage, remote_allowed: bool) -> Option<Banner> {
+fn remote_content_banner(
+    message: &ThreadMessage,
+    remote_allowed: bool,
+    trackers: usize,
+) -> Option<Banner> {
     let state = remote_content_state(message, remote_allowed)?;
     let message_id = message.id;
     let id = message_id as u64;
@@ -160,7 +174,7 @@ fn remote_content_banner(message: &ThreadMessage, remote_allowed: bool) -> Optio
             )
     };
     let offers_always = !sender_is_suspect(message) && sender_confirmed(message);
-    let notice = remote_content_notice(message, state);
+    let notice = remote_content_notice(message, state, trackers);
     let banner = match state {
         RemoteContentState::Blocked => Banner::new(("remote-content", id), notice)
             .action(
