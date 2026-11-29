@@ -52,6 +52,10 @@
 {"methodCalls":[["Email/query",{"accountId":"a1","filter":{"conditions":[{"text":"exact phrase"},{"conditions":[{"text":"budget"}],"operator":"NOT"}],"operator":"AND"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
 # Email/query, the search ""
 {"methodCalls":[["Email/query",{"accountId":"a1","filter":{"conditions":[],"operator":"AND"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
+# Email/query, the search "budget" in the folder ["Inbox"]
+{"methodCalls":[["Email/query",{"accountId":"a1","filter":{"conditions":[{"conditions":[{"inMailbox":"mb-inbox"}],"operator":"OR"},{"text":"budget"}],"operator":"AND"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
+# Email/query, the search "budget -is:read" in the folder ["Inbox", "Bulk"]
+{"methodCalls":[["Email/query",{"accountId":"a1","filter":{"conditions":[{"conditions":[{"inMailbox":"mb-inbox"},{"inMailbox":"mb-junk"}],"operator":"OR"},{"text":"budget"},{"conditions":[{"hasKeyword":"$seen"}],"operator":"NOT"}],"operator":"AND"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
 # Email/set, setting $seen
 {"methodCalls":[["Email/set",{"accountId":"a1","update":{"e1":{"keywords/$seen":true}}},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
 # Email/set, clearing $seen

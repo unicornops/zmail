@@ -19,9 +19,11 @@
 //! full-account syncs.
 //!
 //! A search scoped to a folder ([`SyncService::search_server_in_and_wait`])
-//! asks IMAP about that folder's mailboxes only; an `in:` clause in the
-//! query names the mailboxes instead. JMAP's `Email/query` covers the
-//! account and the store keeps the folder's hits. A search across every
+//! asks the server about that folder's mailboxes only: IMAP searches each
+//! of them, and JMAP's `Email/query` asks for mail in any of them
+//! (`inMailbox`), so the newest hits elsewhere in the account cannot use
+//! up the folder's (#187). An `in:` clause in the query names the
+//! mailboxes instead. A search across every
 //! account runs this once per account; each account's failure is its own.
 //! Should a sync window or partial folder sync ever be added, unknown hits
 //! would need a targeted header fetch (`UID FETCH` / `Email/get` on the
@@ -41,8 +43,8 @@ use zmail_core::{
 
 use crate::SyncService;
 
-/// Most hits taken from the server: per mailbox for IMAP, per account for
-/// JMAP. The newest are kept.
+/// Most hits taken from the server: per mailbox for IMAP, per search (the
+/// folder's mailboxes, or the account) for JMAP. The newest are kept.
 pub const SERVER_SEARCH_MAX_HITS: usize = 200;
 
 /// Shortest interval between two syncs started by server searches for the
@@ -152,10 +154,12 @@ impl SyncService {
                 .await?
             }
             ProtocolKind::Jmap => {
+                let folder = jmap_folder(folder, &store.list_mailboxes(account_id)?);
                 zmail_jmap::search_emails(
                     &target,
                     &secret,
                     &parsed,
+                    folder.as_deref(),
                     &zmail_core::time::now(),
                     SERVER_SEARCH_MAX_HITS,
                 )
@@ -228,6 +232,26 @@ fn mailbox_in_folder(folder: Option<&MailboxSelection>, mailbox: &MailboxSummary
         Some(MailboxSelection::Virtual(VirtualMailbox::Unified(role))) => {
             mailbox.role == Some(*role)
         }
+    }
+}
+
+/// The mailboxes a JMAP search scoped to `folder` asks for, by the names
+/// the mirror stores them under, or `None` for the whole account: with no
+/// folder, and for Flagged, which spans every mailbox (the store keeps
+/// the flagged hits), as IMAP searches every mailbox for it.
+fn jmap_folder(
+    folder: Option<&MailboxSelection>,
+    mailboxes: &[MailboxSummary],
+) -> Option<Vec<String>> {
+    match folder {
+        None | Some(MailboxSelection::Virtual(VirtualMailbox::Flagged)) => None,
+        Some(_) => Some(
+            mailboxes
+                .iter()
+                .filter(|mailbox| mailbox_in_folder(folder, mailbox))
+                .map(|mailbox| mailbox.name.clone())
+                .collect(),
+        ),
     }
 }
 

@@ -52,7 +52,8 @@ local ones and marked "found on server". Text with letters outside ASCII
 reaches an IMAP server only when it offers `LITERAL+` or `LITERAL-`;
 otherwise that server search fails, says why, and the local results stay.
 The server search follows the
-scope: in folder scope IMAP searches only that folder's mailboxes, and a
+scope: in folder scope IMAP searches only that folder's mailboxes and JMAP
+asks only for mail in them, and a
 search across accounts asks each account's server separately, so one
 offline account does not stop the others' results. `zmail-app search --server ID QUERY`
 does the same from the command line.

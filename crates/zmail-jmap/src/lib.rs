@@ -1485,10 +1485,18 @@ fn sync_query(account_id: &str, position: i64) -> Query<Email> {
 /// segment or role, [`zmail_core::search::mailbox_matches`]), and
 /// `before`/`after` at the start of the day in `now`'s zone; negation
 /// wraps a condition in a `NOT` operator. The store re-checks the non-text clauses locally.
+///
+/// `folder` scopes the search to mailboxes, by the names the mirror
+/// stores them under (their paths, [`paths`]): the query asks for mail in
+/// any of them (`inMailbox`), so `max_hits` counts the folder's hits, not
+/// the account's newest (#187). With no folder the search covers the
+/// account. A folder the server has none of finds nothing, and the
+/// server is not asked.
 pub async fn search_emails(
     target: &SyncTarget,
     secret: &str,
     query: &zmail_core::search::SearchQuery,
+    folder: Option<&[String]>,
     now: &zmail_core::time::ZonedDateTime,
     max_hits: usize,
 ) -> Result<Vec<zmail_core::ServerHitRef>> {
@@ -1497,7 +1505,7 @@ pub async fn search_emails(
     }
     let client = connect_client(&target.endpoint, &target.username, secret, target.auth).await?;
     let (mailboxes, _) = fetch_mailboxes(&client).await?;
-    let Some(filter) = search_filter(query, &mailboxes, now) else {
+    let Some(filter) = search_filter(query, &mailboxes, folder, now) else {
         return Ok(Vec::new());
     };
     let response = client
@@ -1527,12 +1535,14 @@ fn search_query(
         .limit(max_hits as u64)
 }
 
-/// Builds the `Email/query` filter for a query (see [`search_emails`]).
-/// Returns `None` when the query cannot match anything (an `in:` naming no
-/// mailbox).
+/// Builds the `Email/query` filter for a query in `folder` (see
+/// [`search_emails`]). Returns `None` when the query cannot match
+/// anything (an `in:` naming no mailbox, or a folder the server has none
+/// of).
 fn search_filter(
     query: &zmail_core::search::SearchQuery,
     mailboxes: &[JmapMailbox],
+    folder: Option<&[String]>,
     now: &zmail_core::time::ZonedDateTime,
 ) -> Option<Filter<EmailFilterCondition>> {
     use zmail_core::search::{SearchMailbox, SearchTerm, day_start_unix, mailbox_matches};
@@ -1541,6 +1551,17 @@ fn search_filter(
     let today = zmail_core::time::Date::of(now);
     let zone = now.time_zone();
     let mut conditions: Vec<Filter<EmailFilterCondition>> = Vec::new();
+    if let Some(folder) = folder {
+        let ids = mailboxes
+            .iter()
+            .filter(|mailbox| folder.contains(&mailbox.name))
+            .map(|mailbox| condition().in_mailbox(mailbox.id.clone()).into())
+            .collect::<Vec<_>>();
+        if ids.is_empty() {
+            return None;
+        }
+        conditions.push(Filter::or(ids));
+    }
     for clause in &query.clauses {
         let filter: Filter<EmailFilterCondition> = match &clause.term {
             SearchTerm::Text(text)
@@ -2363,6 +2384,7 @@ mod tests {
             super::search_filter(
                 &zmail_core::search::SearchQuery::parse(query),
                 &mailboxes,
+                None,
                 &now,
             )
             .map(|filter| serde_json::to_value(filter).expect("filters serialise"))
@@ -2420,6 +2442,7 @@ mod tests {
             super::search_filter(
                 &zmail_core::search::SearchQuery::parse(query),
                 &mailboxes,
+                None,
                 &now,
             )
             .map(|filter| serde_json::to_value(filter).expect("filters serialise"))
