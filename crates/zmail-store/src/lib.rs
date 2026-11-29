@@ -39,6 +39,8 @@ mod connection;
 mod encryption;
 mod identities;
 mod key_trust;
+#[cfg(test)]
+mod list_page_tests;
 mod lock;
 mod merge;
 pub mod merge_profile;
