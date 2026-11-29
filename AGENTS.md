@@ -170,7 +170,7 @@ Fuzzing (nightly, `cargo install cargo-fuzz`; see `fuzz/README.md` for the SIMD 
 cd fuzz && cargo +nightly fuzz run -O -a zmail_parse corpus/zmail_parse -- -runs=0
 ```
 
-`fuzz/` is a cargo-fuzz crate outside the workspace with its own `Cargo.lock`: `zmail_parse` drives `zmail_imap::hydrated_body_from_rfc822` and mail-parser on hostile mail, `encodify_decoders` the decoders below it, `authentication_results` the `Authentication-Results` reader, and `html_trackers` the HTML sanitiser's tracker count. The `Fuzz` workflow (`.github/workflows/fuzz.yml`) builds them, replays `fuzz/corpus` and fuzzes for five minutes when `fuzz/`, zmail-imap, zmail-core, zmail-security or the mail-parser, encodify or simdutf8 versions change, and weekly.
+`fuzz/` is a cargo-fuzz crate outside the workspace with its own `Cargo.lock`: `zmail_parse` drives `zmail_imap::hydrated_body_from_rfc822` and mail-parser on hostile mail, `encodify_decoders` the decoders below it, `authentication_results` the `Authentication-Results` reader, `html_trackers` the HTML sanitiser's tracker count, and `list_unsubscribe` the `List-Unsubscribe` reader and what is offered to unsubscribe. The `Fuzz` workflow (`.github/workflows/fuzz.yml`) builds them, replays `fuzz/corpus` and fuzzes for five minutes when `fuzz/`, zmail-imap, zmail-core, zmail-security or the mail-parser, encodify or simdutf8 versions change, and weekly.
 
 Linux CI packages:
 

@@ -312,9 +312,14 @@ mod tests {
         assert_eq!(row("Delete").1.as_deref(), Some("ctrl-backspace"));
         assert!(!row("Reply").2, "the root handles Reply");
         assert!(row("Send").2, "nothing outside compose handles Send");
+        // Unsubscribe… has no key (`ACTIONS_WITHOUT_KEYS`): it is rare and
+        // always asks first.
+        assert_eq!(row("Unsubscribe…").1, None);
         assert!(
-            rows.iter().all(|row| row.1.is_some()),
-            "every Message command shows a shortcut: {rows:?}"
+            rows.iter()
+                .filter(|row| row.0 != "Unsubscribe…")
+                .all(|row| row.1.is_some()),
+            "every other Message command shows a shortcut: {rows:?}"
         );
     }
 
