@@ -250,8 +250,10 @@ pub mod dark {
     pub const ACCENT: u32 = 0x5BA3F5;
     /// Background for a selected list row.
     pub const SELECTED_BACKGROUND: u32 = 0x203559;
-    /// Background for a hovered interactive element.
-    pub const HOVER_BACKGROUND: u32 = 0x1C2E4B;
+    /// Background for a hovered interactive element: between the surface
+    /// and the button fill, so a neutral badge (the thread-count pill)
+    /// keeps its fill on a hovered row (#187).
+    pub const HOVER_BACKGROUND: u32 = 0x192841;
     /// Background for non-selected toolbar / action buttons.
     pub const BUTTON_BACKGROUND: u32 = 0x1C2E4B;
     /// Background tint for warning / error status bars.
