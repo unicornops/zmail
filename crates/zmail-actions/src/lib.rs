@@ -39,12 +39,19 @@ use anyhow::{Context as _, Result, bail};
 use zmail_core::{
     DraftAttachment, DraftUpdate, MessageFlagState, NewDraft, ThreadState, text::count_noun,
 };
-use zmail_store::LocalStore;
+use zmail_store::{LocalStore, ThreadBatch};
 
 pub mod reply;
 
 /// How many undo entries are kept; older ones are dropped.
 pub const UNDO_LIMIT: usize = 50;
+
+/// How many conversations a change writes per store transaction. A
+/// select-all change to thousands of conversations is a few
+/// transactions, not one per conversation (#187), and each one is short
+/// enough that a sync waiting for the store's write lock is not held up
+/// for long.
+const THREADS_PER_WRITE: usize = 200;
 
 /// How long a conversation stays open before it is marked read, so
 /// skimming past a message does not mark it read. The GUI's reader and the
@@ -277,15 +284,20 @@ impl MailActions {
         events: &mut impl FnMut(MailEvent),
     ) -> Result<()> {
         let mut change = Change::default();
-        let result = thread_ids.iter().try_for_each(|&thread_id| {
-            let Some(before) = self.thread(thread_id)? else {
-                return Ok(());
-            };
-            self.store.archive_thread(thread_id)?;
-            let to_mailbox_id = self.current_mailbox_id(thread_id)?;
-            change.moved(&before, to_mailbox_id, events);
-            Ok(())
-        });
+        let result = self.each_thread(
+            thread_ids,
+            &mut change,
+            events,
+            |batch, &thread_id, change| {
+                let Some(before) = batch.thread_state(thread_id)? else {
+                    return Ok(());
+                };
+                batch.archive_thread(thread_id)?;
+                let to_mailbox_id = current_mailbox_id(batch, thread_id)?;
+                change.moved(&before, to_mailbox_id);
+                Ok(())
+            },
+        );
         let count = change.inverses.len();
         self.record(
             change,
@@ -316,21 +328,29 @@ impl MailActions {
             .into_iter()
             .find(|mailbox| mailbox.id == to_mailbox_id)
             .map(|mailbox| mailbox.account_id);
-        let result = thread_ids.iter().try_for_each(|&thread_id| {
-            let Some(before) = self.thread(thread_id)? else {
-                return Ok(());
-            };
-            if before.mailbox_id == to_mailbox_id || Some(before.account_id) != destination_account
-            {
-                return Ok(());
-            }
-            self.store.move_thread(thread_id, to_mailbox_id)?;
-            if destination.is_none() {
-                destination = self.thread(thread_id)?.map(|after| after.mailbox_name);
-            }
-            change.moved(&before, to_mailbox_id, events);
-            Ok(())
-        });
+        let result = self.each_thread(
+            thread_ids,
+            &mut change,
+            events,
+            |batch, &thread_id, change| {
+                let Some(before) = batch.thread_state(thread_id)? else {
+                    return Ok(());
+                };
+                if before.mailbox_id == to_mailbox_id
+                    || Some(before.account_id) != destination_account
+                {
+                    return Ok(());
+                }
+                batch.move_thread(thread_id, to_mailbox_id)?;
+                if destination.is_none() {
+                    destination = batch
+                        .thread_state(thread_id)?
+                        .map(|after| after.mailbox_name);
+                }
+                change.moved(&before, to_mailbox_id);
+                Ok(())
+            },
+        );
         let count = change.inverses.len();
         let destination = destination.unwrap_or_else(|| "another folder".to_owned());
         self.record(
@@ -355,25 +375,30 @@ impl MailActions {
         events: &mut impl FnMut(MailEvent),
     ) -> Result<()> {
         let mut change = Change::default();
-        let result = thread_ids.iter().try_for_each(|&thread_id| {
-            let Some(before) = self.thread(thread_id)? else {
-                return Ok(());
-            };
-            self.store.delete_thread(thread_id)?;
-            match self.thread(thread_id)? {
-                Some(after) if after.mailbox_id != before.mailbox_id => {
-                    change.moved(&before, after.mailbox_id, events);
+        let result = self.each_thread(
+            thread_ids,
+            &mut change,
+            events,
+            |batch, &thread_id, change| {
+                let Some(before) = batch.thread_state(thread_id)? else {
+                    return Ok(());
+                };
+                batch.delete_thread(thread_id)?;
+                match batch.thread_state(thread_id)? {
+                    Some(after) if after.mailbox_id != before.mailbox_id => {
+                        change.moved(&before, after.mailbox_id);
+                    }
+                    _ => {
+                        change.destroyed += 1;
+                        change.events.push(MailEvent::ThreadDestroyed {
+                            thread_id,
+                            mailbox_id: before.mailbox_id,
+                        });
+                    }
                 }
-                _ => {
-                    change.destroyed += 1;
-                    events(MailEvent::ThreadDestroyed {
-                        thread_id,
-                        mailbox_id: before.mailbox_id,
-                    });
-                }
-            }
-            Ok(())
-        });
+                Ok(())
+            },
+        );
         let count = change.inverses.len() + change.destroyed;
         let label = match (count, change.destroyed) {
             (1, 0) => "Conversation moved to Trash".to_owned(),
@@ -421,15 +446,22 @@ impl MailActions {
         events: &mut impl FnMut(MailEvent),
     ) -> Result<()> {
         let mut change = Change::default();
-        let result = thread_ids.iter().try_for_each(|&thread_id| {
-            let Some(before) = self.thread(thread_id)? else {
-                return Ok(());
-            };
-            self.store.set_thread_flagged(thread_id, flagged)?;
-            change.flags_changed(before);
-            events(MailEvent::ThreadFlagChanged { thread_id, flagged });
-            Ok(())
-        });
+        let result = self.each_thread(
+            thread_ids,
+            &mut change,
+            events,
+            |batch, &thread_id, change| {
+                let Some(before) = batch.thread_state(thread_id)? else {
+                    return Ok(());
+                };
+                batch.set_thread_flagged(thread_id, flagged)?;
+                change.flags_changed(before);
+                change
+                    .events
+                    .push(MailEvent::ThreadFlagChanged { thread_id, flagged });
+                Ok(())
+            },
+        );
         let count = change.inverses.len();
         let label = match (count, flagged) {
             (1, true) => "Conversation flagged".to_owned(),
@@ -449,15 +481,22 @@ impl MailActions {
         events: &mut impl FnMut(MailEvent),
     ) -> Result<()> {
         let mut change = Change::default();
-        let result = thread_ids.iter().try_for_each(|&thread_id| {
-            let Some(before) = self.thread(thread_id)? else {
-                return Ok(());
-            };
-            self.store.set_thread_read(thread_id, read)?;
-            change.flags_changed(before);
-            events(MailEvent::ThreadReadChanged { thread_id, read });
-            Ok(())
-        });
+        let result = self.each_thread(
+            thread_ids,
+            &mut change,
+            events,
+            |batch, &thread_id, change| {
+                let Some(before) = batch.thread_state(thread_id)? else {
+                    return Ok(());
+                };
+                batch.set_thread_read(thread_id, read)?;
+                change.flags_changed(before);
+                change
+                    .events
+                    .push(MailEvent::ThreadReadChanged { thread_id, read });
+                Ok(())
+            },
+        );
         let count = change.inverses.len();
         let state = if read { "read" } else { "unread" };
         let label = if count == 1 {
@@ -519,57 +558,63 @@ impl MailActions {
         // Undo what can still be undone; a thread that has gone since
         // (deleted on another device and synced) is skipped.
         let mut missing = 0;
-        for inverse in &entry.inverses {
-            let Some(current) = self.thread(inverse.thread_id())? else {
-                missing += 1;
-                continue;
-            };
-            match inverse {
-                &InverseOp::MoveThread {
-                    thread_id,
-                    to_mailbox_id,
-                } => {
-                    if current.mailbox_id == to_mailbox_id {
-                        continue;
-                    }
-                    self.store.move_thread(thread_id, to_mailbox_id)?;
-                    events(MailEvent::ThreadMoved {
+        let mut undone = Change::default();
+        self.each_thread(
+            &entry.inverses,
+            &mut undone,
+            events,
+            |batch, inverse, undone| {
+                let Some(current) = batch.thread_state(inverse.thread_id())? else {
+                    missing += 1;
+                    return Ok(());
+                };
+                match inverse {
+                    &InverseOp::MoveThread {
                         thread_id,
-                        from_mailbox_id: current.mailbox_id,
                         to_mailbox_id,
-                    });
-                }
-                InverseOp::RestoreFlags {
-                    thread_id,
-                    messages,
-                } => {
-                    self.store
-                        .restore_message_flag_states(*thread_id, messages)?;
-                    let restored = self
-                        .thread(*thread_id)?
-                        .context("the conversation disappeared while undoing")?;
-                    if restored.is_flagged() != current.is_flagged() {
-                        events(MailEvent::ThreadFlagChanged {
-                            thread_id: *thread_id,
-                            flagged: restored.is_flagged(),
+                    } => {
+                        if current.mailbox_id == to_mailbox_id {
+                            return Ok(());
+                        }
+                        batch.move_thread(thread_id, to_mailbox_id)?;
+                        undone.events.push(MailEvent::ThreadMoved {
+                            thread_id,
+                            from_mailbox_id: current.mailbox_id,
+                            to_mailbox_id,
                         });
                     }
-                    let read_states = |thread: &ThreadState| {
-                        thread
-                            .messages
-                            .iter()
-                            .map(|message| message.is_read)
-                            .collect::<Vec<_>>()
-                    };
-                    if read_states(&restored) != read_states(&current) {
-                        events(MailEvent::ThreadReadChanged {
-                            thread_id: *thread_id,
-                            read: restored.is_read(),
-                        });
+                    InverseOp::RestoreFlags {
+                        thread_id,
+                        messages,
+                    } => {
+                        batch.restore_message_flag_states(*thread_id, messages)?;
+                        let restored = batch
+                            .thread_state(*thread_id)?
+                            .context("the conversation disappeared while undoing")?;
+                        if restored.is_flagged() != current.is_flagged() {
+                            undone.events.push(MailEvent::ThreadFlagChanged {
+                                thread_id: *thread_id,
+                                flagged: restored.is_flagged(),
+                            });
+                        }
+                        let read_states = |thread: &ThreadState| {
+                            thread
+                                .messages
+                                .iter()
+                                .map(|message| message.is_read)
+                                .collect::<Vec<_>>()
+                        };
+                        if read_states(&restored) != read_states(&current) {
+                            undone.events.push(MailEvent::ThreadReadChanged {
+                                thread_id: *thread_id,
+                                read: restored.is_read(),
+                            });
+                        }
                     }
                 }
-            }
-        }
+                Ok(())
+            },
+        )?;
         if missing == entry.inverses.len() {
             bail!(
                 "{} can't be undone: the mail is no longer here.",
@@ -727,15 +772,31 @@ impl MailActions {
     // Helpers
     // -----------------------------------------------------------------------
 
-    fn thread(&self, thread_id: i64) -> Result<Option<ThreadState>> {
-        self.store.thread_state(thread_id)
-    }
-
-    fn current_mailbox_id(&self, thread_id: i64) -> Result<i64> {
-        Ok(self
-            .thread(thread_id)?
-            .context("the conversation disappeared while moving it")?
-            .mailbox_id)
+    /// Runs `change` on each of `items` (conversations, or the inverses
+    /// of an undo), [`THREADS_PER_WRITE`] to a store transaction, and adds
+    /// what it did to `done`, passing its events on, once that
+    /// transaction is saved. Stops at the first item that fails: the
+    /// items before it stand, as they would have one at a time.
+    fn each_thread<'a, I>(
+        &self,
+        items: &'a [I],
+        done: &mut Change,
+        events: &mut impl FnMut(MailEvent),
+        mut change: impl FnMut(&ThreadBatch<'_>, &'a I, &mut Change) -> Result<()>,
+    ) -> Result<()> {
+        for chunk in items.chunks(THREADS_PER_WRITE) {
+            let mut part = Change::default();
+            let result = self.store.thread_batch(|batch| {
+                chunk
+                    .iter()
+                    .try_for_each(|item| change(batch, item, &mut part))
+            })?;
+            done.inverses.append(&mut part.inverses);
+            done.destroyed += part.destroyed;
+            part.events.into_iter().for_each(&mut *events);
+            result?;
+        }
+        Ok(())
     }
 
     /// Records `change` under `label` if it touched any thread.
@@ -767,20 +828,17 @@ struct Change {
     inverses: Vec<InverseOp>,
     /// Threads deleted for good, which have no inverse.
     destroyed: usize,
+    /// The events of the part of the change not yet saved, in order.
+    events: Vec<MailEvent>,
 }
 
 impl Change {
-    fn moved(
-        &mut self,
-        before: &ThreadState,
-        to_mailbox_id: i64,
-        events: &mut impl FnMut(MailEvent),
-    ) {
+    fn moved(&mut self, before: &ThreadState, to_mailbox_id: i64) {
         self.inverses.push(InverseOp::MoveThread {
             thread_id: before.id,
             to_mailbox_id: before.mailbox_id,
         });
-        events(MailEvent::ThreadMoved {
+        self.events.push(MailEvent::ThreadMoved {
             thread_id: before.id,
             from_mailbox_id: before.mailbox_id,
             to_mailbox_id,
@@ -793,6 +851,14 @@ impl Change {
             messages: before.messages,
         });
     }
+}
+
+/// Where the batch has left a conversation that was just moved.
+fn current_mailbox_id(batch: &ThreadBatch<'_>, thread_id: i64) -> Result<i64> {
+    Ok(batch
+        .thread_state(thread_id)?
+        .context("the conversation disappeared while moving it")?
+        .mailbox_id)
 }
 
 /// "3 conversations".

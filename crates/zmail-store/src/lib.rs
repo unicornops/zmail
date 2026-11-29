@@ -19,14 +19,14 @@ use zmail_core::{
     BodyLink, CachePolicySummary, DeliveryTarget, DraftAttachment, DraftDetail, DraftParent,
     DraftState, DraftSummary, DraftThreading, DraftUpdate, HydratedBody, IdentitySummary,
     IndexCandidate, IndexProgress, MailboxRole, MailboxSelection, MailboxSnapshot, MailboxSummary,
-    MessageAttachment, MessageFlagState, MessageHeaders, MessagePreview, MessageRenderMode,
-    MessageSnapshot, MessageSummary, NewAccount, NewDraft, OAuth2TargetConfig, OutboxJobState,
-    OutboxJobSummary, OutgoingAttachment, OutgoingConfig, OutgoingMessage, PendingOp,
-    PendingOpKind, PendingOutboxJob, ProtocolKind, ReceivedAttachment, ReplyAction, SearchHit,
-    SearchScope, ServerHitRef, StoreStats, SubmissionKind, SubmissionSecurity, SyncPhase,
-    SyncStatusSummary, SyncTarget, ThreadCounts, ThreadFilter, ThreadMarks, ThreadMessage,
-    ThreadSnapshot, ThreadState, ThreadSummary, ThreadView, VirtualMailbox,
-    participants::address_entries, preferences::UiPreferences,
+    MessageAttachment, MessageHeaders, MessagePreview, MessageRenderMode, MessageSnapshot,
+    MessageSummary, NewAccount, NewDraft, OAuth2TargetConfig, OutboxJobState, OutboxJobSummary,
+    OutgoingAttachment, OutgoingConfig, OutgoingMessage, PendingOp, PendingOpKind,
+    PendingOutboxJob, ProtocolKind, ReceivedAttachment, ReplyAction, SearchHit, SearchScope,
+    ServerHitRef, StoreStats, SubmissionKind, SubmissionSecurity, SyncPhase, SyncStatusSummary,
+    SyncTarget, ThreadCounts, ThreadFilter, ThreadMarks, ThreadMessage, ThreadSnapshot,
+    ThreadSummary, ThreadView, VirtualMailbox, participants::address_entries,
+    preferences::UiPreferences,
 };
 use zmail_security::html::text_of_stored_html;
 pub use zmail_security::vault::{
@@ -51,6 +51,7 @@ mod remote_content;
 mod rotation;
 mod search;
 mod servers;
+mod thread_changes;
 #[cfg(test)]
 mod thread_changes_tests;
 #[cfg(test)]
@@ -68,6 +69,7 @@ use merge_profile::{Lap, MergePhase};
 pub use refusal::Refusal;
 pub use remote_content::RemoteContentSender;
 pub use servers::{AccountServers, ServerSettings, ServersUpdated, UNSETTLED_SEND, same_mailbox};
+pub use thread_changes::ThreadBatch;
 
 /// A received attachment's encrypted blob (ADR 0005), from
 /// [`LocalStore::attachment_blob`]. Its contents are only ever written out
@@ -606,8 +608,8 @@ const OUTBOX_HEARTBEAT_SCHEMA: &str = r#"
 ALTER TABLE outbox_jobs ADD COLUMN heartbeat_at TEXT;
 "#;
 
-/// Whether an attempt of an outbox job failed in a way that may still have
-/// sent the message (see [`LocalStore::mark_outbox_send_unconfirmed`]).
+/// The write-back queue by message: every change folds into what is
+/// already queued for the message ([`enqueue_message_op`]),end_unconfirmed`]).
 const OUTBOX_SEND_UNCONFIRMED_SCHEMA: &str = r#"
 ALTER TABLE outbox_jobs ADD COLUMN send_unconfirmed INTEGER NOT NULL DEFAULT 0;
 "#;
@@ -2253,59 +2255,6 @@ impl LocalStore {
         .context("failed to load the message preview")
     }
 
-    /// Loads where a thread is and its messages' read and flag state,
-    /// without the bodies [`Self::thread_view`] hydrates.
-    pub fn thread_state(&self, thread_id: i64) -> Result<Option<ThreadState>> {
-        let conn = self.connection()?;
-        let Some((account_id, mailbox_id, mailbox_name)) = conn
-            .query_row(
-                r#"
-                SELECT mailboxes.account_id, threads.mailbox_id, mailboxes.name
-                FROM threads
-                JOIN mailboxes ON mailboxes.id = threads.mailbox_id
-                WHERE threads.id = ?1
-                "#,
-                params![thread_id],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                },
-            )
-            .optional()
-            .context("failed to load the thread's mailbox")?
-        else {
-            return Ok(None);
-        };
-        let mut statement = conn.prepare(
-            r#"
-            SELECT id, is_read, is_flagged
-            FROM messages
-            WHERE thread_id = ?1
-            ORDER BY received_at ASC, id ASC
-            "#,
-        )?;
-        let rows = statement.query_map(params![thread_id], |row| {
-            Ok(MessageFlagState {
-                message_id: row.get(0)?,
-                is_read: row.get(1)?,
-                is_flagged: row.get(2)?,
-            })
-        })?;
-        let messages = rows
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .context("failed to load the thread's message states")?;
-        Ok(Some(ThreadState {
-            id: thread_id,
-            account_id,
-            mailbox_id,
-            mailbox_name,
-            messages,
-        }))
-    }
-
     /// The account, mailbox, flag and unread state of each of
     /// `thread_ids` that still exists and, given `listed_in`, is still in
     /// that thread list, in no particular order. A multi-row selection
@@ -2358,102 +2307,6 @@ impl LocalStore {
             }
         }
         Ok(marks)
-    }
-
-    /// Puts each listed message of the thread back to the given read and
-    /// flag state (from [`Self::thread_state`] before a change), queuing
-    /// write-back only for messages whose state differs. Messages no longer
-    /// in the thread are skipped.
-    pub fn restore_message_flag_states(
-        &self,
-        thread_id: i64,
-        states: &[MessageFlagState],
-    ) -> Result<()> {
-        let mut conn = self.connection()?;
-        let transaction = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .context("failed to begin the message state transaction")?;
-        let Some(location) = thread_location(&transaction, thread_id)? else {
-            return Ok(());
-        };
-        let source_name = mailbox_name(&transaction, location.mailbox_id)?;
-
-        for state in states {
-            let current: Option<(bool, bool, Option<String>)> = transaction
-                .query_row(
-                    "SELECT is_read, is_flagged, remote_id FROM messages WHERE id = ?1 AND thread_id = ?2",
-                    params![state.message_id, thread_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()
-                .context("failed to load a message's state")?;
-            let Some((is_read, is_flagged, remote_id)) = current else {
-                continue;
-            };
-            if (is_read, is_flagged) == (state.is_read, state.is_flagged) {
-                continue;
-            }
-            transaction.execute(
-                "UPDATE messages SET is_read = ?2, is_flagged = ?3 WHERE id = ?1",
-                params![state.message_id, state.is_read, state.is_flagged],
-            )?;
-            let Some(remote_id) = remote_id.filter(|remote_id| !remote_id.is_empty()) else {
-                continue;
-            };
-            if is_read != state.is_read {
-                enqueue_message_op(
-                    &transaction,
-                    location.account_id,
-                    &remote_id,
-                    &source_name,
-                    if state.is_read {
-                        PendingOpKind::MarkRead
-                    } else {
-                        PendingOpKind::MarkUnread
-                    },
-                    None,
-                )?;
-            }
-            if is_flagged != state.is_flagged {
-                enqueue_message_op(
-                    &transaction,
-                    location.account_id,
-                    &remote_id,
-                    &source_name,
-                    if state.is_flagged {
-                        PendingOpKind::SetFlagged
-                    } else {
-                        PendingOpKind::ClearFlagged
-                    },
-                    None,
-                )?;
-            }
-        }
-
-        let (unread_count, is_flagged): (i64, bool) = transaction
-            .query_row(
-                r#"
-                SELECT COALESCE(SUM(is_read = 0), 0), COALESCE(MAX(is_flagged), 0)
-                FROM messages
-                WHERE thread_id = ?1
-                "#,
-                params![thread_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .context("failed to count the thread's message states")?;
-        transaction.execute(
-            "UPDATE threads SET unread_count = ?2, is_flagged = ?3 WHERE id = ?1",
-            params![thread_id, unread_count, is_flagged],
-        )?;
-        update_mailbox_unread_threads(
-            &transaction,
-            location.mailbox_id,
-            location.unread_count > 0,
-            unread_count > 0,
-        )?;
-        transaction
-            .commit()
-            .context("failed to commit the message state transaction")
     }
 
     /// Loads the full hydrated thread view for the Phase 3 reader.
@@ -3712,221 +3565,6 @@ impl LocalStore {
         )
         .optional()
         .context("failed to load mailbox by role")
-    }
-
-    /// Marks every message in the thread as flagged or unflagged locally and
-    /// queues the matching server write-back operations.
-    pub fn set_thread_flagged(&self, thread_id: i64, flagged: bool) -> Result<()> {
-        let mut conn = self.connection()?;
-        let transaction = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .context("failed to begin the flag-state transaction")?;
-        let Some(location) = thread_location(&transaction, thread_id)? else {
-            return Ok(());
-        };
-
-        transaction
-            .execute(
-                "UPDATE messages SET is_flagged = ?2 WHERE thread_id = ?1",
-                params![thread_id, flagged],
-            )
-            .with_context(|| format!("failed to update message flags for thread {thread_id}"))?;
-        transaction
-            .execute(
-                "UPDATE threads SET is_flagged = ?2 WHERE id = ?1",
-                params![thread_id, flagged],
-            )
-            .with_context(|| {
-                format!("failed to update thread flag state for thread {thread_id}")
-            })?;
-        let source_name = mailbox_name(&transaction, location.mailbox_id)?;
-        enqueue_thread_ops(
-            &transaction,
-            location.account_id,
-            thread_id,
-            &source_name,
-            if flagged {
-                PendingOpKind::SetFlagged
-            } else {
-                PendingOpKind::ClearFlagged
-            },
-            None,
-        )?;
-        transaction
-            .commit()
-            .context("failed to commit the flag-state transaction")
-    }
-
-    /// Marks every message in the thread as read or unread locally and
-    /// queues the matching server write-back operations.
-    pub fn set_thread_read(&self, thread_id: i64, read: bool) -> Result<()> {
-        let mut conn = self.connection()?;
-        let transaction = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .context("failed to begin the read-state transaction")?;
-        let Some(location) = thread_location(&transaction, thread_id)? else {
-            return Ok(());
-        };
-
-        let next_unread_count = if read { 0 } else { location.message_count };
-        transaction.execute(
-            "UPDATE messages SET is_read = ?2 WHERE thread_id = ?1",
-            params![thread_id, read],
-        )?;
-        transaction.execute(
-            "UPDATE threads SET unread_count = ?2 WHERE id = ?1",
-            params![thread_id, next_unread_count as i64],
-        )?;
-        update_mailbox_unread_threads(
-            &transaction,
-            location.mailbox_id,
-            location.unread_count > 0,
-            next_unread_count > 0,
-        )?;
-        let source_name = mailbox_name(&transaction, location.mailbox_id)?;
-        enqueue_thread_ops(
-            &transaction,
-            location.account_id,
-            thread_id,
-            &source_name,
-            if read {
-                PendingOpKind::MarkRead
-            } else {
-                PendingOpKind::MarkUnread
-            },
-            None,
-        )?;
-        transaction
-            .commit()
-            .context("failed to commit the read-state transaction")
-    }
-
-    /// Moves a thread between local mailboxes on the same account and
-    /// queues the matching server write-back operations.
-    pub fn move_thread(&self, thread_id: i64, destination_mailbox_id: i64) -> Result<()> {
-        let mut conn = self.connection()?;
-        let transaction = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .context("failed to begin the move transaction")?;
-        let Some(location) = thread_location(&transaction, thread_id)? else {
-            return Ok(());
-        };
-
-        if location.mailbox_id == destination_mailbox_id {
-            return Ok(());
-        }
-
-        let Some(destination) = mailbox_identity(&transaction, destination_mailbox_id)? else {
-            bail!("destination mailbox {destination_mailbox_id} does not exist");
-        };
-        if destination.account_id != location.account_id {
-            bail!("threads can only move within the same account");
-        }
-
-        let source_name = mailbox_name(&transaction, location.mailbox_id)?;
-        let destination_name = mailbox_name(&transaction, destination_mailbox_id)?;
-        move_thread_in_transaction(
-            &transaction,
-            thread_id,
-            &location,
-            destination_mailbox_id,
-            destination.role.as_deref(),
-        )?;
-        enqueue_thread_ops(
-            &transaction,
-            location.account_id,
-            thread_id,
-            &source_name,
-            PendingOpKind::Move,
-            Some(&destination_name),
-        )?;
-        // Search documents do not carry the mailbox, so a move leaves the
-        // index untouched.
-        transaction
-            .commit()
-            .context("failed to commit the move transaction")
-    }
-
-    /// Moves a thread into the archive mailbox when one exists.
-    pub fn archive_thread(&self, thread_id: i64) -> Result<()> {
-        let Some(location) = self.thread_location(thread_id)? else {
-            return Ok(());
-        };
-        let Some(archive_mailbox_id) = self.mailbox_id_by_role(location.account_id, "archive")?
-        else {
-            bail!(
-                "no archive mailbox exists for account {}",
-                location.account_id
-            );
-        };
-        self.move_thread(thread_id, archive_mailbox_id)
-    }
-
-    /// Deletes a thread locally, preferring the trash mailbox when one exists,
-    /// and queues the matching server write-back operations.
-    pub fn delete_thread(&self, thread_id: i64) -> Result<()> {
-        let mut conn = self.connection()?;
-        let transaction = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .context("failed to begin the delete transaction")?;
-        let Some(location) = thread_location(&transaction, thread_id)? else {
-            return Ok(());
-        };
-
-        let trash_mailbox = mailbox_id_by_role(&transaction, location.account_id, "trash")?;
-        let source_mailbox = mailbox_identity(&transaction, location.mailbox_id)?
-            .context("source mailbox should exist for the thread being deleted")?;
-        let source_name = mailbox_name(&transaction, location.mailbox_id)?;
-
-        if let Some(trash_mailbox_id) = trash_mailbox
-            && trash_mailbox_id != location.mailbox_id
-        {
-            let trash_name = mailbox_name(&transaction, trash_mailbox_id)?;
-            move_thread_in_transaction(
-                &transaction,
-                thread_id,
-                &location,
-                trash_mailbox_id,
-                Some("trash"),
-            )?;
-            enqueue_thread_ops(
-                &transaction,
-                location.account_id,
-                thread_id,
-                &source_name,
-                PendingOpKind::Move,
-                Some(&trash_name),
-            )?;
-            return transaction
-                .commit()
-                .context("failed to commit the trash move transaction");
-        }
-
-        // Without a trash mailbox the local rows are removed; the server
-        // operation mirrors that intent once write-back completes.
-        enqueue_thread_ops(
-            &transaction,
-            location.account_id,
-            thread_id,
-            &source_name,
-            PendingOpKind::Destroy,
-            None,
-        )?;
-        transaction.execute("DELETE FROM threads WHERE id = ?1", params![thread_id])?;
-        transaction.execute(
-            r#"
-            UPDATE mailboxes
-            SET
-                total_threads = MAX(total_threads - 1, 0),
-                unread_threads = MAX(unread_threads - ?2, 0)
-            WHERE id = ?1
-            "#,
-            params![source_mailbox.id, i64::from(location.unread_count > 0)],
-        )?;
-        flush_search_index(&transaction)?;
-        transaction
-            .commit()
-            .context("failed to commit the delete transaction")
     }
 
     /// Returns the server name of the account's mailbox for a role.
@@ -5642,11 +5280,6 @@ impl LocalStore {
     /// reuse (see the `connection` module).
     fn connection(&self) -> Result<StoreConnection> {
         StoreConnection::get(&self.token, &self.path, &self.key)
-    }
-
-    fn thread_location(&self, thread_id: i64) -> Result<Option<ThreadLocation>> {
-        let conn = self.connection()?;
-        thread_location(&conn, thread_id)
     }
 
     fn attachment_storage_dir(&self) -> PathBuf {
