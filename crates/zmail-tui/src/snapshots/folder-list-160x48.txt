@@ -44,5 +44,5 @@ Local
 
 
 
-? Help              > [ViewFldr]        N NextFldr          Spc NextPage        M Main Menu         C Compose           Q Quit
-< Main Menu         P PrevFldr          - PrevPage          W WhereIs           I Index             : Commands
+? Help              > [ViewFldr]        N NextFldr          Spc NextPage        M Main Menu         C Compose           : Commands
+< Main Menu         P PrevFldr          - PrevPage          W WhereIs           I Index             H Privacy           Q Quit

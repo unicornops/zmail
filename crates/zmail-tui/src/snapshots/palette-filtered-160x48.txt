@@ -4,7 +4,7 @@
 
     E      Archive    Archive the conversation
     W      WhereIs    Search: WhereIs
-
+    H      Privacy    Privacy mode: hide every message but the one under the cursor
 
 
 

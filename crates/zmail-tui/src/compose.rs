@@ -51,6 +51,10 @@ const COMPLETIONS: usize = 8;
 /// Addresses the `^T` address book lists.
 const ADDRESS_BOOK_SIZE: usize = 200;
 
+/// What Tab and `^T` in an address field say in privacy mode.
+pub(crate) const PRIVATE_ADDRESSES: &str =
+    "Privacy mode is on: no address suggestions. H turns it off outside Compose";
+
 /// The attach key the command bar shows: `^J`, which a Unix terminal in
 /// raw mode tells apart from Enter, and `^A` on Windows, whose console may
 /// not. Both keys always attach.
@@ -1367,8 +1371,13 @@ impl App {
 
     /// Tab in an address field: completes the address being typed from the
     /// address history (the GUI's suggestions, best first), then cycles
-    /// through the matches.
+    /// through the matches. Privacy mode (ADR 0010) offers none: they
+    /// would show the people you write to.
     pub(crate) fn complete_address(&mut self, forward: bool) {
+        if self.privacy.on {
+            self.status = Some(PRIVATE_ADDRESSES.to_owned());
+            return;
+        }
         let Some(compose) = self.compose.as_mut() else {
             return;
         };
@@ -1442,8 +1451,12 @@ impl App {
     }
 
     /// `^T` in an address field: the address history, most used first, to
-    /// pick from.
+    /// pick from; not in privacy mode.
     fn open_address_book(&mut self, field: Field) {
+        if self.privacy.on {
+            self.status = Some(PRIVATE_ADDRESSES.to_owned());
+            return;
+        }
         let entries: Vec<BrowserEntry> = self
             .store
             .address_suggestions("", ADDRESS_BOOK_SIZE)

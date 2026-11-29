@@ -20,5 +20,5 @@
 
 
 
-? Help       > [Details]  N NextMsg    D TakeBack   M Main Menu  Q Quit
-< Back       P PrevMsg    R Retry      C Compose    : Commands
+? Help       > [Details]  N NextMsg    D TakeBack   M Main Menu  : Commands
+< Back       P PrevMsg    R Retry      C Compose    H Privacy    Q Quit

@@ -16,6 +16,9 @@
                again.
     /          list conversations or single messages
     V          the preview pane, beside the index in terminals 120 columns or wider
+    H          privacy mode, for a public place or a shared screen: only the message under the cursor shows its sender and subject; the others show bars, with
+               their marks and date. The title bar says PRIVACY while it is on, Compose suggests no addresses, and new mail does not name its subject. Shared
+               with the Zmail window; Setup can start every session in it.
     :          the command palette: every command of the screen with its key; type a few letters of what you want (arch, folder, trash), Up and Down move, Enter
                runs it, Esc closes. Not in Compose or the account forms, where : is text.
     Q          quit (Zmail asks first)
@@ -40,9 +43,6 @@
   to another domain than the sender's, with the addresses it is based on. Settings in the Zmail window can leave out the mildest (a related domain).
     X          Looks safe: hide the warning in view, for that message only (the Zmail window hides it too)
     V          the Attachment Index: the conversation's attachments, with their names, types and sizes
-    S or Enter there saves the attachment under the cursor. The path starts in the folder you last saved to (else Downloads, else your home folder) with the
-  attachment's name made safe for a file; Tab completes it, and a folder saves into that folder. Zmail asks before replacing a file.
-    A there saves every attachment into a folder, numbering a name that is taken (report (1).pdf).
 
 < Back              Spc NextPage        : Commands
 - PrevPage          M Main Menu         Q Quit

@@ -20,7 +20,7 @@ use zmail_autodiscover::Network;
 use zmail_core::{
     AccountSummary, MailboxRole, MailboxSelection, SearchScope, SyncPhase, ThreadSummary,
     VirtualMailbox,
-    preferences::{CopyClipboard, TerminalPreferences},
+    preferences::{CopyClipboard, PrivacyPreferences, TerminalPreferences},
     text::count_noun,
     time::HourCycle,
 };
@@ -248,6 +248,9 @@ pub enum Cmd {
     LooksSafe,
     /// The command palette: every command of this screen, searchable.
     Palette,
+    /// Privacy mode on or off (ADR 0010): only the message under the
+    /// cursor shows its sender and subject.
+    Privacy,
     /// The key itself, for a screen whose form takes keys (Add, Change):
     /// its code, and whether with Control.
     Press(KeyCode, bool),
@@ -305,6 +308,7 @@ impl Cmd {
             Self::SaveAllAttachments => "Save every attachment into a folder",
             Self::LooksSafe => "Looks safe: hide the sender warning",
             Self::Palette => "Every command of this screen, searchable",
+            Self::Privacy => "Privacy mode: hide every message but the one under the cursor",
             Self::Pico(_) | Self::Press(..) => "",
         }
     }
@@ -456,12 +460,14 @@ pub enum SetupRow {
     Clipboard,
     /// The copy command.
     CopyCommand,
+    /// Starting in privacy mode (`H` turns it on and off).
+    PrivacyAtStart,
     /// The external editor (opt-in).
     ExternalEditor,
 }
 
 /// Setup's rows, in order.
-pub const SETUP_ROWS: [SetupRow; 8] = [
+pub const SETUP_ROWS: [SetupRow; 9] = [
     SetupRow::Mouse,
     SetupRow::Bell,
     SetupRow::Preview,
@@ -469,6 +475,7 @@ pub const SETUP_ROWS: [SetupRow; 8] = [
     SetupRow::Ascii,
     SetupRow::Clipboard,
     SetupRow::CopyCommand,
+    SetupRow::PrivacyAtStart,
     SetupRow::ExternalEditor,
 ];
 
@@ -659,6 +666,10 @@ pub struct App {
     pub(crate) save_folder: Option<std::path::PathBuf>,
     /// The user's keymap file.
     pub(crate) keymap: crate::keymap::UserKeymap,
+    /// Privacy mode (ADR 0010), shared with the desktop app through the
+    /// store: every message but the one under the cursor hides its
+    /// sender and subject.
+    pub(crate) privacy: PrivacyPreferences,
     /// What Proton's sign-in runs against, when not the sync service
     /// (tests install a fake: they have no Proton server).
     #[cfg(feature = "proton")]
@@ -710,11 +721,17 @@ pub struct AppOptions {
 impl App {
     /// Opens on the Main Menu with the store's accounts and folders read.
     pub fn new(options: AppOptions) -> Self {
-        let prefs = options
-            .store
-            .ui_preferences()
-            .map(|preferences| preferences.terminal)
-            .unwrap_or_default();
+        let saved = options.store.ui_preferences().unwrap_or_default();
+        let prefs = saved.terminal;
+        // Privacy mode starts on when it was on, or Setup says to start in
+        // it; that is saved, so turning it off later is the user's.
+        let mut privacy = saved.privacy;
+        if privacy.starts_on() && !privacy.on {
+            privacy.on = true;
+            let _ = options
+                .store
+                .update_ui_preferences(|preferences| preferences.privacy.on = true);
+        }
         let actions = MailActions::new(options.store.clone());
         let mut app = Self {
             store: options.store,
@@ -776,6 +793,7 @@ impl App {
             attachments: None,
             save_folder: None,
             keymap: crate::keymap::UserKeymap::default(),
+            privacy,
             #[cfg(feature = "proton")]
             proton_backend: None,
         };
@@ -1183,7 +1201,9 @@ impl App {
             count_noun(count, "new message", "new messages"),
             sanitize_line(&batch.account)
         );
-        if let Some(newest) = batch.arrivals.first() {
+        // Privacy mode leaves the subject out, as the desktop app's
+        // notifications do.
+        if let Some(newest) = batch.arrivals.first().filter(|_| !self.privacy.on) {
             status.push_str(": ");
             status.push_str(&sanitize_line(&newest.subject));
         }
@@ -1372,6 +1392,7 @@ impl App {
                 'l' => Cmd::FolderList,
                 'i' => Cmd::Index,
                 'q' => Cmd::Quit,
+                'h' => Cmd::Privacy,
                 'o' => Cmd::OtherCmds,
                 'y' => Cmd::Copy,
                 's' if self.screen == Screen::MainMenu => Cmd::Setup,
@@ -1580,6 +1601,7 @@ impl App {
                 entry("S", "Setup", Setup),
                 entry("C", "Compose", Compose),
                 entry("T", "Outbox", Outbox),
+                entry("H", "Privacy", Privacy),
                 entry(":", "Commands", Palette),
                 entry("Q", "Quit", Quit),
             ],
@@ -1595,6 +1617,7 @@ impl App {
                 entry("M", "Main Menu", MainMenu),
                 entry("I", "Index", Index),
                 entry("C", "Compose", Compose),
+                entry("H", "Privacy", Privacy),
                 entry(":", "Commands", Palette),
                 entry("Q", "Quit", Quit),
             ],
@@ -1635,6 +1658,7 @@ impl App {
                 entry("C", "Compose", Compose),
                 entry("M", "Main Menu", MainMenu),
                 entry("Y", "Copy", Copy),
+                entry("H", "Privacy", Privacy),
                 entry(":", "Commands", Palette),
                 entry("Q", "Quit", Quit),
             ],
@@ -1663,6 +1687,7 @@ impl App {
                     entry("C", "Compose", Compose),
                     entry("M", "Main Menu", MainMenu),
                     entry("L", "FldrList", FolderList),
+                    entry("H", "Privacy", Privacy),
                     entry(":", "Commands", Palette),
                     entry("Q", "Quit", Quit),
                 ];
@@ -1701,6 +1726,7 @@ impl App {
                 entry("N", "NextMsg", Next),
                 entry("D", "Delete", DeleteDraft),
                 entry("M", "Main Menu", MainMenu),
+                entry("H", "Privacy", Privacy),
                 entry(":", "Commands", Palette),
                 entry("Q", "Quit", Quit),
             ],
@@ -1714,6 +1740,7 @@ impl App {
                 entry("A", "SaveAll", SaveAllAttachments),
                 entry("C", "Compose", Compose),
                 entry("M", "Main Menu", MainMenu),
+                entry("H", "Privacy", Privacy),
                 entry(":", "Commands", Palette),
                 entry("Q", "Quit", Quit),
             ],
@@ -1727,6 +1754,7 @@ impl App {
                 entry("D", "TakeBack", CancelSend),
                 entry("C", "Compose", Compose),
                 entry("M", "Main Menu", MainMenu),
+                entry("H", "Privacy", Privacy),
                 entry(":", "Commands", Palette),
                 entry("Q", "Quit", Quit),
             ],
@@ -1781,6 +1809,7 @@ impl App {
             Cmd::Threads if self.screen == Screen::Index => self.toggle_threads(),
             Cmd::Preview if self.screen == Screen::Index => self.toggle_preview(),
             Cmd::Threads | Cmd::Preview => {}
+            Cmd::Privacy => self.toggle_privacy(),
             Cmd::MainMenu => self.goto(Screen::MainMenu),
             Cmd::FolderList => self.goto(Screen::FolderList),
             Cmd::Index => {
@@ -2161,6 +2190,28 @@ impl App {
         });
     }
 
+    /// Turns privacy mode on or off and saves it for both frontends.
+    fn toggle_privacy(&mut self) {
+        self.privacy.on = !self.privacy.on;
+        self.save_privacy();
+        self.status = Some(if self.privacy.on {
+            "Privacy mode on: only the message under the cursor shows its sender and subject"
+                .to_owned()
+        } else {
+            "Privacy mode off".to_owned()
+        });
+    }
+
+    fn save_privacy(&mut self) {
+        let privacy = self.privacy;
+        if let Err(error) = self
+            .store
+            .update_ui_preferences(move |preferences| preferences.privacy = privacy)
+        {
+            self.report(error);
+        }
+    }
+
     fn save_preferences(&mut self) {
         let terminal = self.prefs.clone();
         if let Err(error) = self
@@ -2210,6 +2261,10 @@ impl App {
                     input: self.prefs.copy_command.clone().unwrap_or_default(),
                 });
                 return;
+            }
+            SetupRow::PrivacyAtStart => {
+                self.privacy.start_on = !self.privacy.start_on;
+                return self.save_privacy();
             }
         }
         self.save_preferences();

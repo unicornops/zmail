@@ -3,6 +3,11 @@
 //!
 //! Every string drawn from mail was filtered when it was read (`data.rs`,
 //! `message.rs`); the rest is Zmail's own text.
+//!
+//! In privacy mode (ADR 0010) the Message Index, the Outbox and the
+//! postponed messages draw [`hidden`] bars instead of the sender, the
+//! recipients and the subject of every row but the cursor's, so neither
+//! the screen nor a copy of it holds them; the title bar says PRIVACY.
 
 use std::ops::Range;
 
@@ -12,7 +17,11 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
 };
-use zmail_core::{preferences::CopyClipboard, time::format_list_date};
+use zmail_core::{
+    preferences::CopyClipboard,
+    privacy::{PlaceholderPart, placeholder_length},
+    time::format_list_date,
+};
 use zmail_security::{sender_safety::SafetyTier, terminal::sanitize_line};
 
 mod accounts;
@@ -122,6 +131,26 @@ impl Theme {
     fn ellipsis(self) -> &'static str {
         if self.unicode { "…" } else { "..." }
     }
+
+    /// What privacy mode's placeholders are drawn with.
+    fn placeholder(self) -> char {
+        if self.unicode { '▒' } else { '#' }
+    }
+}
+
+/// Privacy mode's stand-in for a row's `part`, at most `width` columns: a
+/// bar whose length comes from the row's `id`, never from its text.
+pub(crate) fn hidden(theme: Theme, id: i64, part: PlaceholderPart, width: usize) -> String {
+    let lengths: &[usize] = match part {
+        PlaceholderPart::Sender => &[6, 9, 12],
+        PlaceholderPart::Subject => &[12, 18, 24, 30],
+        PlaceholderPart::Preview => &[20, 28, 36],
+    };
+    std::iter::repeat_n(
+        theme.placeholder(),
+        placeholder_length(id, part, lengths).min(width),
+    )
+    .collect()
 }
 
 /// Draws the whole screen and records what was drawn where.
@@ -455,7 +484,13 @@ fn draw_title(app: &App, frame: &mut Frame, theme: Theme, area: Rect) {
     let width = usize::from(area.width);
     let buffer = frame.buffer_mut();
     buffer.set_style(area, theme.reversed());
-    let left = format!("  ZMAIL {}", app.version);
+    // Privacy mode says so on every screen, so it is not left on (or
+    // off) by mistake.
+    let left = if app.privacy.on {
+        format!("  ZMAIL {}  PRIVACY", app.version)
+    } else {
+        format!("  ZMAIL {}", app.version)
+    };
     let name = match app.screen {
         Screen::MainMenu => "MAIN MENU",
         Screen::FolderList => "FOLDER LIST",
@@ -835,15 +870,26 @@ fn index_lines(app: &App, theme: Theme, width: u16) -> Vec<PaneLine> {
                 if entry.attachments { '@' } else { ' ' },
             );
             let date = format_list_date(&entry.date, &now, app.hour_cycle);
-            let subject = if entry.count > 1 && entry.message_id.is_none() {
-                format!("({}) {}", entry.count, entry.subject)
+            // Privacy mode: only the row under the cursor shows who and
+            // what; the others keep their marks and date.
+            let (sender, subject) = if app.privacy.on && index != app.index.cursor {
+                let seed = entry.message_id.unwrap_or(entry.thread_id);
+                (
+                    hidden(theme, seed, PlaceholderPart::Sender, sender_width),
+                    hidden(theme, seed, PlaceholderPart::Subject, subject_width),
+                )
+            } else if entry.count > 1 && entry.message_id.is_none() {
+                (
+                    entry.sender.clone(),
+                    format!("({}) {}", entry.count, entry.subject),
+                )
             } else {
-                entry.subject.clone()
+                (entry.sender.clone(), entry.subject.clone())
             };
             let rest = format!(
                 " {}  {} {}",
                 fit_right(&date, DATE_WIDTH, theme.ellipsis()),
-                fit(&entry.sender, sender_width, theme.ellipsis()),
+                fit(&sender, sender_width, theme.ellipsis()),
                 fit(&subject, subject_width, theme.ellipsis())
             );
             let mut base = if entry.unread {
@@ -1241,6 +1287,10 @@ fn setup_lines(app: &App, theme: Theme, width: u16) -> Vec<PaneLine> {
                 "{} Edit the message text in $VISUAL or $EDITOR (^_ in Compose)",
                 check(prefs.external_editor)
             ),
+            SetupRow::PrivacyAtStart => format!(
+                "{} Start in privacy mode (H turns it on and off)",
+                check(app.privacy.start_on)
+            ),
         };
         let style = if index == app.setup_cursor {
             theme.reversed()
@@ -1319,6 +1369,11 @@ asks the server for mail not downloaded yet. Esc or < shows the whole folder \
 again.
   /          list conversations or single messages
   V          the preview pane, beside the index in terminals 120 columns or wider
+  H          privacy mode, for a public place or a shared screen: only the \
+message under the cursor shows its sender and subject; the others show bars, \
+with their marks and date. The title bar says PRIVACY while it is on, Compose \
+suggests no addresses, and new mail does not name its subject. Shared with \
+the Zmail window; Setup can start every session in it.
   :          the command palette: every command of the screen with its key; \
 type a few letters of what you want (arch, folder, trash), Up and Down move, \
 Enter runs it, Esc closes. Not in Compose or the account forms, where : is \

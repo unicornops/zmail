@@ -23,6 +23,9 @@
                again.
     /          list conversations or single messages
     V          the preview pane, beside the index in terminals 120 columns or wider
+    H          privacy mode, for a public place or a shared screen: only the message under the cursor shows its sender and subject; the others show bars, with
+               their marks and date. The title bar says PRIVACY while it is on, Compose suggests no addresses, and new mail does not name its subject. Shared
+               with the Zmail window; Setup can start every session in it.
     :          the command palette: every command of the screen with its key; type a few letters of what you want (arch, folder, trash), Up and Down move, Enter
                runs it, Esc closes. Not in Compose or the account forms, where : is text.
     Q          quit (Zmail asks first)
@@ -40,9 +43,6 @@
     A          apply the next command (D, E, S, * or K) to every selected message; ; there unselects them all
     A message stays unread in Message Text until it has been open for a moment.
 
-  Reading
-    Message Text shows the text of each message. Links are numbered, like [3]; Tab and Shift-Tab move between them, and Enter (or a click) shows the real
-  address before anything opens it. Remote images and HTML formatting are not shown in the terminal.
 
 < Back              Spc NextPage        ^P Commands
 - PrevPage          M Main Menu         Q Quit

@@ -5,7 +5,9 @@
 //! messages and the Outbox.
 //!
 //! Draft text was filtered when the draft was opened or typed in
-//! (`compose.rs`), file and address names when they were listed.
+//! (`compose.rs`), file and address names when they were listed. In
+//! privacy mode (ADR 0010) the rows the cursor is not on show bars for
+//! their recipients and subject.
 
 use ratatui::{
     Frame,
@@ -13,9 +15,9 @@ use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
-use zmail_core::time::format_list_date;
+use zmail_core::{privacy::PlaceholderPart, time::format_list_date};
 
-use super::{Theme, clear, draw_pane};
+use super::{Theme, clear, draw_pane, hidden};
 use crate::{
     app::App,
     compose::{Field, PickerKind, attachment_label, identity_label},
@@ -291,7 +293,14 @@ pub(super) fn postponed_lines(app: &App, theme: Theme, width: u16) -> Vec<PaneLi
     let now = app.now();
     let to_width = (width / 4).clamp(8, 28);
     for (index, draft) in app.postponed.iter().enumerate() {
-        let (to, subject) = App::postponed_label(draft);
+        let (to, subject) = if app.privacy.on && index != app.postponed_cursor {
+            (
+                hidden(theme, draft.id, PlaceholderPart::Sender, to_width),
+                hidden(theme, draft.id, PlaceholderPart::Subject, width),
+            )
+        } else {
+            App::postponed_label(draft)
+        };
         let date = format_list_date(&draft.updated_at, &now, app.hour_cycle);
         let row = format!(
             "  {} {}  {} {}",
@@ -356,9 +365,11 @@ pub(super) fn outbox_lines(app: &App, theme: Theme, width: u16) -> Vec<PaneLine>
             status_style = status_style.patch(theme.reversed());
             detail_style = detail_style.patch(theme.reversed());
         }
-        // A refusal or a key change says what to do instead.
+        let hide = app.privacy.on && !selected;
+        // A refusal or a key change says what to do instead; the server's
+        // words can name a recipient, so privacy mode leaves them out.
         let status_line = match error {
-            Some(error) if row.can_retry => format!("  {status}: {error}"),
+            Some(error) if row.can_retry && !hide => format!("  {status}: {error}"),
             _ => format!("  {status}"),
         };
         lines.push(PaneLine {
@@ -368,11 +379,22 @@ pub(super) fn outbox_lines(app: &App, theme: Theme, width: u16) -> Vec<PaneLine>
                 status_style,
             ))
         });
-        let to = if to.is_empty() { "(no recipients)" } else { to };
-        let subject = if subject.is_empty() {
-            "(no subject)"
+        let id = row.job.id;
+        let (to, subject) = if hide {
+            (
+                hidden(theme, id, PlaceholderPart::Sender, width),
+                hidden(theme, id, PlaceholderPart::Subject, width),
+            )
         } else {
-            subject
+            (
+                if to.is_empty() { "(no recipients)" } else { to }.to_owned(),
+                if subject.is_empty() {
+                    "(no subject)"
+                } else {
+                    subject
+                }
+                .to_owned(),
+            )
         };
         lines.push(PaneLine {
             target: Some(index),

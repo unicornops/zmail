@@ -25,8 +25,8 @@
     C      Compose    Write a new message
     M      Main Menu  Go to the Main Menu
     Y      Copy       Copy the selection
+    H      Privacy    Privacy mode: hide every message but the one under the cursor
     Q      Quit       Leave Zmail
-
 
 
 

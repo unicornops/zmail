@@ -20,5 +20,5 @@
 
 
 
-? Help       > [Save]     N NextAttch  A SaveAll    M Main Menu  Q Quit
-< MsgText    P PrevAttch  S Save       C Compose    : Commands
+? Help       > [Save]     N NextAttch  A SaveAll    M Main Menu  : Commands
+< MsgText    P PrevAttch  S Save       C Compose    H Privacy    Q Quit

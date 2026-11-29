@@ -9,6 +9,7 @@
   [ ] ASCII only, no box drawing
       OSC 52 copies to the system clipboard
       Copy command: none
+  [ ] Start in privacy mode (H turns it on and off)
   [ ] Edit the message text in $VISUAL or $EDITOR (^_ in Compose)
 
   Copies go to OSC 52, to the system clipboard (your terminal must allow it).
@@ -18,7 +19,6 @@
         while the editor is open. The file is in a new folder only you can open,
         and Zmail overwrites and removes it when the editor exits. Leave this
         off to keep drafts only in the encrypted store.
-
 
 ? Help       > [Change]   N Next       : Commands
 < Main Menu  P Prev       A Accounts   Q Quit

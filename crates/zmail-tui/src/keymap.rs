@@ -106,6 +106,7 @@ pub const ACTIONS: &[(&str, Cmd)] = &[
     ("SaveAllAttachments", Cmd::SaveAllAttachments),
     ("LooksSafe", Cmd::LooksSafe),
     ("Palette", Cmd::Palette),
+    ("Privacy", Cmd::Privacy),
 ];
 
 /// The name of `cmd` in a keymap file.

@@ -20,5 +20,5 @@
 
 
 
-? Help       > [Select]   L FldrList   S Setup      T Outbox     Q Quit
-P PrevCmd    N NextCmd    I Index      C Compose    : Commands
+? Help       > [Select]   L FldrList   S Setup      T Outbox     : Commands
+P PrevCmd    N NextCmd    I Index      C Compose    H Privacy    Q Quit
