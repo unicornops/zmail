@@ -5,7 +5,7 @@
 
 ### Bug Fixes
 
-* close the small gaps of the Phase 3 follow-ups ([#187](https://github.com/unicornops/zmail/issues/187)) ([#592](https://github.com/unicornops/zmail/issues/592)) ([cb2a03d](https://github.com/unicornops/zmail/commit/cb2a03d4997dab690e4f7ccabd0d4a2982021ec1))
+* close the small gaps of the Phase 3 follow-ups (#187) ([#592](https://github.com/unicornops/zmail/issues/592)) ([cb2a03d](https://github.com/unicornops/zmail/commit/cb2a03d4997dab690e4f7ccabd0d4a2982021ec1))
 
 ## [0.49.1](https://github.com/unicornops/zmail/compare/v0.49.0...v0.49.1) (2026-11-29)
 
