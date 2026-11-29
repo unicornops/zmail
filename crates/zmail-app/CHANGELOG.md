@@ -5,7 +5,7 @@
 
 ### Features
 
-* **ui:** reading pane below the message list ([#582](https://github.com/unicornops/zmail/issues/582)) ([9d0140b](https://github.com/unicornops/zmail/commit/9d0140b662db5cec2e43029217d2628e89314ea0))
+* **ui:** reading pane below the message list ([#582](https://github.com/unicornops/zmail/issues/582)) ([9d0140b](https://github.com/unicornops/zmail/commit/9d0140b662db5cec2e43029217d2628e89314ea0)), closes [#223](https://github.com/unicornops/zmail/issues/223)
 
 ## [0.47.1](https://github.com/unicornops/zmail/compare/v0.47.0...v0.47.1) (2026-11-29)
 
