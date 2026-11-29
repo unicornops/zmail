@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.51.0](https://github.com/unicornops/zmail/compare/v0.50.0...v0.51.0) (2026-11-29)
+
+
+### Features
+
+* **sync:** reconnect the mail watchers on resume and network-up events ([#601](https://github.com/unicornops/zmail/issues/601)) ([35cc51d](https://github.com/unicornops/zmail/commit/35cc51d4a60a0dbbbaf7219a737075f3e2afe609))
+
 ## [0.50.0](https://github.com/unicornops/zmail/compare/v0.49.4...v0.50.0) (2026-11-29)
 
 
