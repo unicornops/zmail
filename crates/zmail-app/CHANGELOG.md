@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.49.3](https://github.com/unicornops/zmail/compare/v0.49.2...v0.49.3) (2026-11-29)
+
+
+### Bug Fixes
+
+* close five of the Phase 4/5 small gaps ([#205](https://github.com/unicornops/zmail/issues/205)) ([#596](https://github.com/unicornops/zmail/issues/596)) ([3e8294e](https://github.com/unicornops/zmail/commit/3e8294e9199293285c9d8e1e327d74c22ede846a))
+
 ## [0.49.2](https://github.com/unicornops/zmail/compare/v0.49.1...v0.49.2) (2026-11-29)
 
 
