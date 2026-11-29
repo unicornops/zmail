@@ -258,6 +258,8 @@ const MIGRATIONS: &[(&str, &str)] = &[
         address_history::ADDRESS_HISTORY_INCREMENTAL_SCHEMA,
     ),
     ("0035_recipient_key_pins", key_trust::KEY_PINS_SCHEMA),
+    // 0036 is left to the search prefix index (#250, #584).
+    ("0037_pending_ops_by_message", PENDING_OPS_BY_MESSAGE_SCHEMA),
 ];
 
 /// Failed background body fetches after which a message is skipped by the
@@ -609,7 +611,16 @@ ALTER TABLE outbox_jobs ADD COLUMN heartbeat_at TEXT;
 "#;
 
 /// The write-back queue by message: every change folds into what is
-/// already queued for the message ([`enqueue_message_op`]),end_unconfirmed`]).
+/// already queued for the message ([`enqueue_message_op`]), and without
+/// this each fold read every queued change of the account, so a change
+/// to thousands of conversations took time growing with the square of
+/// their number (#187).
+const PENDING_OPS_BY_MESSAGE_SCHEMA: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_pending_ops_message ON pending_ops(account_id, remote_id, state);
+"#;
+
+/// Whether an attempt of an outbox job failed in a way that may still have
+/// sent the message (see [`LocalStore::mark_outbox_send_unconfirmed`]).
 const OUTBOX_SEND_UNCONFIRMED_SCHEMA: &str = r#"
 ALTER TABLE outbox_jobs ADD COLUMN send_unconfirmed INTEGER NOT NULL DEFAULT 0;
 "#;

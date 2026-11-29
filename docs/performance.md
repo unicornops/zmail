@@ -595,3 +595,57 @@ visible rows and 50 either side) with their latest message and mailbox
 from database pages not yet in the cache, so decrypted on the way, and
 about 7 ms rendering a list whose rows are all new (a wheel-scroll frame,
 which mostly redraws rows already laid out, takes 5 ms in all).
+
+## Changing thousands of conversations at once (2026-11-29, #187)
+
+Select All followed by Archive, Delete, Move, Flag or Mark Read ran one
+store transaction per conversation, and every message's write-back was
+folded into the queue (`enqueue_message_op`) by a lookup that read every
+change already queued for the account, so the time grew with the square
+of the selection: 43 seconds to delete 5,000 conversations.
+
+Two changes:
+
+- `MailActions` writes a change 200 conversations to a transaction
+  (`LocalStore::thread_batch`), so the sync runtime, which needs the same
+  write lock, waits at most for one batch. Each conversation's change is
+  still atomic on its own (a savepoint), the undo entry and the events
+  are the same, and a change that fails part way keeps the conversations
+  before it, as one at a time did.
+- Migration `0037_pending_ops_by_message` indexes the write-back queue by
+  account, remote id and state, so the fold reads the message's own
+  queued changes. `write_back_scale_tests.rs` checks that unflagging one
+  conversation takes about the same SQLite steps with 1,000 changes queued
+  as with 20 (it took 20 times as many before).
+
+`large_selection_timings` in `crates/zmail-actions/src/tests.rs` times
+each change on an ephemeral (encrypted, on disk) store whose Inbox holds
+the conversations, two messages each, one after another as listed:
+
+```bash
+cargo test --release -p zmail-actions --locked large_selection_timings -- --ignored --nocapture
+```
+
+AMD Ryzen 5 3600, release, Rust 1.98.1, `main` at 632ed8f against this
+change, and each half of it alone:
+
+| Conversations, change | Before | Batches only | Index only | Both |
+|---|---|---|---|---|
+| 1,000, archive | 0.97 s | 0.47 s | 0.73 s | 0.19 s |
+| 1,000, undo archive | 0.86 s | 0.44 s | 0.63 s | 0.15 s |
+| 1,000, flag | 0.89 s | 0.61 s | 0.45 s | 0.13 s |
+| 1,000, undo flag | 1.54 s | 1.15 s | 0.63 s | 0.18 s |
+| 1,000, mark read | 1.87 s | 1.58 s | 0.49 s | 0.14 s |
+| 1,000, delete | 2.15 s | 1.69 s | 0.75 s | 0.19 s |
+| 1,000, undo delete | 0.87 s | 0.49 s | 0.63 s | 0.13 s |
+| 5,000, archive | 10.7 s | 8.5 s | 3.8 s | 1.1 s |
+| 5,000, undo archive | 10.2 s | 8.2 s | 3.3 s | 0.86 s |
+| 5,000, flag | 14.1 s | 13.0 s | 2.5 s | 1.0 s |
+| 5,000, undo flag | 26.8 s | 24.9 s | 3.4 s | 1.2 s |
+| 5,000, mark read | 38.5 s | 37.5 s | 2.6 s | 1.1 s |
+| 5,000, delete | 42.9 s | 41.6 s | 3.9 s | 1.2 s |
+| 5,000, undo delete | 11.8 s | 9.8 s | 3.3 s | 1.0 s |
+
+The rest is linear, about 0.2 ms a conversation. A change to thousands
+of conversations still runs on the UI thread, as every `MailActions`
+change does, so the window waits about a second for 5,000.
