@@ -51,6 +51,8 @@ use zmail_store::{LocalStore, SyncLock};
 mod indexer;
 #[cfg(test)]
 mod indexer_tests;
+#[cfg(test)]
+mod send_later_tests;
 pub mod power;
 mod server_search;
 pub mod unsubscribe;

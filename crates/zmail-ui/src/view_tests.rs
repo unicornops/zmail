@@ -57,6 +57,7 @@ mod reader_safety;
 mod reading_pane;
 mod search;
 mod send_checks;
+mod send_later;
 mod settings;
 mod silent_failures;
 mod snooze;

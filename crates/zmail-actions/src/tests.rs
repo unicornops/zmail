@@ -727,6 +727,76 @@ fn draft_changes_write_the_store_and_emit() {
 }
 
 #[test]
+fn a_scheduled_send_moves_and_comes_back_as_a_draft() {
+    let fixture = fixture(true);
+    let mut actions = MailActions::new(fixture.store.clone());
+    let identity_id = fixture
+        .store
+        .list_identities(fixture.account_id)
+        .expect("identities load")[0]
+        .id;
+    let draft_id = actions
+        .create_draft(
+            &NewDraft {
+                account_id: fixture.account_id,
+                identity_id,
+                to: vec!["kai@example.com".to_owned()],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject: "Monday".to_owned(),
+                body: "Later".to_owned(),
+                threading: Default::default(),
+            },
+            &mut ignore,
+        )
+        .expect("draft is created");
+    let in_seconds = |seconds: i64| {
+        zmail_core::time::Stamp::from_seconds(zmail_core::time::Stamp::now().seconds() + seconds)
+            .expect("a time")
+    };
+    let job_id = fixture
+        .store
+        .schedule_draft(draft_id, in_seconds(3_600))
+        .expect("scheduled");
+
+    let mut events = Vec::new();
+    let later = in_seconds(7_200);
+    assert!(
+        actions
+            .reschedule_send(job_id, later, &mut log(&mut events))
+            .expect("moves")
+    );
+    assert_eq!(
+        fixture.store.list_unsent_outbox_jobs(None).expect("jobs")[0].scheduled_for(),
+        Some(later)
+    );
+    assert!(
+        actions
+            .reschedule_send(job_id, in_seconds(-1), &mut log(&mut events))
+            .is_err(),
+        "not into the past"
+    );
+    assert!(
+        actions
+            .cancel_send(job_id, draft_id, &mut log(&mut events))
+            .expect("cancels")
+    );
+    assert!(
+        !actions
+            .reschedule_send(job_id, later, &mut log(&mut events))
+            .expect("runs"),
+        "nothing to move once it is a draft again"
+    );
+    assert_eq!(
+        events,
+        [
+            MailEvent::SendRescheduled { job_id },
+            MailEvent::SendCancelled { draft_id },
+        ]
+    );
+}
+
+#[test]
 fn a_started_draft_comes_from_the_chosen_identity_with_the_forwarded_files() {
     let fixture = fixture(false);
     let mut actions = MailActions::new(fixture.store.clone());

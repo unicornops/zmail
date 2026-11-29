@@ -52,6 +52,8 @@ mod quarantine;
 mod refusal;
 mod remote_content;
 mod rotation;
+#[cfg(test)]
+mod scheduled_sends_tests;
 mod search;
 mod servers;
 pub mod snoozes;

@@ -36,6 +36,7 @@ mod palette;
 mod privacy;
 mod screenshot;
 mod screenshots;
+mod send_later;
 #[cfg(feature = "proton")]
 mod sign_in_again;
 mod templates;
