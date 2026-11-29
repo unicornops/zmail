@@ -33,6 +33,10 @@
 //!
 //! [`ComposeState`] holds the open draft's inputs and store-owned fields;
 //! [`recipients`] has the To, Cc and Bcc chip fields.
+//!
+//! The inline reply folds the message its draft quotes out of the editor
+//! ([`FoldedQuote`]), behind a Show Quoted Text button as the reader folds
+//! quotes. The quote is still saved and sent below what the user writes.
 //! The inputs are built once per draft and never rebuilt from the store
 //! while that draft stays open, so saving and the shell's store refreshes
 //! never move the cursor.
@@ -54,11 +58,12 @@ use crate::actions::{
     AddAttachment, DiscardDraft, RemoveAttachment, SaveDraft, SelectIdentity, Send, ShowBcc, ShowCc,
 };
 use crate::components::{
-    Button, ButtonSize, HitTargetExt, Modal, ModalState, Select, SelectEvent, TextInput,
-    TextInputEvent,
+    Button, ButtonSize, HitTargetExt, IconButton, Modal, ModalState, Select, SelectEvent,
+    TextInput, TextInputEvent,
 };
 use crate::mail_actions::MailActions;
 use crate::pane::{dispatch_from, pane_focus_indicator};
+use crate::reader::quoted::reply_quote_start;
 use crate::refusals::{plain_error, send_refusal};
 use crate::styles::{
     ICON_BUTTON_SIZE, ICON_SIZE_SM, PlatformStyle, RADIUS_LG, SPACE_3, SendButtonPlacement,
@@ -116,6 +121,9 @@ pub(crate) struct ComposeState {
     pub(crate) show_bcc: bool,
     pub(crate) subject: Entity<TextInput>,
     pub(crate) body: Entity<TextInput>,
+    /// In the inline reply, the quoted message folded out of `body` until
+    /// Show Quoted Text puts it back.
+    pub(crate) folded_quote: Option<FoldedQuote>,
     pub(crate) attachments: Vec<DraftAttachment>,
     pub(crate) state: DraftState,
     pub(crate) last_error_message: Option<String>,
@@ -135,6 +143,11 @@ impl ComposeState {
             |label: &'static str, values: &[String], window: &mut Window, cx: &mut App| {
                 cx.new(|cx| RecipientField::new(store.clone(), label, values, window, cx))
             };
+        let (body, folded_quote) = if presentation == Presentation::Inline {
+            FoldedQuote::fold(draft.body)
+        } else {
+            (draft.body, None)
+        };
         Self {
             draft_id: draft.id,
             account_id: draft.account_id,
@@ -167,8 +180,9 @@ impl ComposeState {
                     )
                     .label("Message")
                     .placeholder("Write your message…")
-                    .with_text(draft.body)
+                    .with_text(body)
             }),
+            folded_quote,
             attachments: draft.attachments,
             state: draft.state,
             last_error_message: draft.last_error_message,
@@ -186,6 +200,16 @@ impl ComposeState {
         self.last_error_message = draft.last_error_message;
     }
 
+    /// The body as it is saved and sent: the editor's text, with the
+    /// folded quote below it.
+    pub(crate) fn body_text(&self, cx: &App) -> String {
+        let text = self.body.read(cx).text();
+        match &self.folded_quote {
+            Some(quote) => quote.below(text),
+            None => text.to_owned(),
+        }
+    }
+
     /// The text inputs whose text is part of the saved draft.
     pub(crate) fn draft_inputs(&self) -> [&Entity<TextInput>; 2] {
         [&self.subject, &self.body]
@@ -194,6 +218,44 @@ impl ComposeState {
     /// The recipient fields.
     pub(crate) fn recipient_fields(&self) -> [&Entity<RecipientField>; 3] {
         [&self.to, &self.cc, &self.bcc]
+    }
+}
+
+/// The message a reply quotes, folded out of the inline reply's editor:
+/// the "On …, … wrote:" line and the `>` lines below it, and the space
+/// that was between them and the text above.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FoldedQuote {
+    separator: String,
+    quote: String,
+}
+
+impl FoldedQuote {
+    /// Splits `body` into the text to edit and the quote it ends with, if
+    /// it ends with one ([`reply_quote_start`]).
+    pub(crate) fn fold(body: String) -> (String, Option<Self>) {
+        let Some(start) = reply_quote_start(&body) else {
+            return (body, None);
+        };
+        let text_end = body[..start].trim_end().len();
+        let folded = Self {
+            separator: body[text_end..start].to_owned(),
+            quote: body[start..].to_owned(),
+        };
+        let mut text = body;
+        text.truncate(text_end);
+        (text, Some(folded))
+    }
+
+    /// `text` with the quote below it: the body as it was when nothing has
+    /// been written, and the quote a blank line below whatever has.
+    pub(crate) fn below(&self, text: &str) -> String {
+        let separator = if text.is_empty() || self.separator.contains('\n') {
+            self.separator.as_str()
+        } else {
+            "\n\n"
+        };
+        format!("{text}{separator}{}", self.quote)
     }
 }
 
@@ -402,6 +464,7 @@ impl ComposeView {
     fn is_empty(&self, cx: &App) -> bool {
         self.compose.as_ref().is_some_and(|compose| {
             compose.attachments.is_empty()
+                && compose.folded_quote.is_none()
                 && compose
                     .recipient_fields()
                     .iter()
@@ -595,6 +658,27 @@ impl ComposeView {
         }
     }
 
+    /// Show Quoted Text: puts the folded quote back below the body's text,
+    /// where it can be edited, keeping the cursor where it was. The body's
+    /// undo history starts again from there, so undo cannot take the quote
+    /// out of the editor while it is still meant to be sent.
+    fn show_quoted_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(compose) = self.compose.as_mut() else {
+            return;
+        };
+        let Some(quote) = compose.folded_quote.take() else {
+            return;
+        };
+        compose.body.update(cx, |body, cx| {
+            let selection = body.selected_range();
+            let text = quote.below(body.text());
+            body.set_text(text, cx);
+            body.select_range(selection, cx);
+        });
+        focus_input(&compose.body, window, cx);
+        cx.notify();
+    }
+
     /// Where focus goes when the user moves into the pane: the To field, or
     /// the pane itself when no draft is open.
     pub(crate) fn focus_pane(&self, window: &mut Window, cx: &mut App) {
@@ -655,7 +739,7 @@ impl ComposeView {
             cc: recipients(&compose.cc),
             bcc: recipients(&compose.bcc),
             subject: text(&compose.subject),
-            body: text(&compose.body),
+            body: compose.body_text(cx),
         };
         let draft_id = compose.draft_id;
         self.mail_actions
@@ -847,7 +931,7 @@ impl ComposeView {
         let no_subject = self.presentation != Presentation::Inline
             && compose.subject.read(cx).text().trim().is_empty();
         let no_attachment = compose.attachments.is_empty()
-            && send_checks::mentions_attachment(compose.body.read(cx).text());
+            && send_checks::mentions_attachment(&compose.body_text(cx));
         [
             (no_subject, SendCheck::NoSubject),
             (no_attachment, SendCheck::NoAttachment),
@@ -1290,14 +1374,36 @@ impl ComposeView {
                     colors,
                 ))
             })
-            .child(render_fields(
-                compose,
-                self.from_menu.as_ref().map(|(menu, _)| menu),
-                self.presentation != Presentation::Inline,
-                &self.focus_handle,
-                colors,
-                TextScale::get(cx),
-            ))
+            .child(
+                render_fields(
+                    compose,
+                    self.from_menu.as_ref().map(|(menu, _)| menu),
+                    self.presentation != Presentation::Inline,
+                    &self.focus_handle,
+                    colors,
+                    TextScale::get(cx),
+                )
+                .when(compose.folded_quote.is_some(), |this| {
+                    // In a row, so the toggle is only as wide as its button.
+                    this.child(
+                        div().flex().child(
+                            div().debug_selector(|| "compose-show-quote".into()).child(
+                                IconButton::new(
+                                    "compose-show-quote",
+                                    "ellipsis",
+                                    "Show quoted text",
+                                )
+                                .size(ButtonSize::Small)
+                                .on_click(cx.listener(
+                                    |compose, _, window, cx| {
+                                        compose.show_quoted_text(window, cx);
+                                    },
+                                )),
+                            ),
+                        ),
+                    )
+                }),
+            )
             .when(!compose.attachments.is_empty(), |this| {
                 this.child(render_attachments(
                     &compose.attachments,
@@ -1602,4 +1708,50 @@ fn render_attachment_card(
                         .child(icon("x", ICON_SIZE_SM, colors.muted)),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FoldedQuote;
+
+    const QUOTE: &str = "On Mon, 3 Mar 2026, Kai <kai@example.test> wrote:\n> Numbers attached";
+
+    #[test]
+    fn a_new_reply_folds_to_an_empty_editor_and_comes_back_unchanged() {
+        let body = format!("\n\n{QUOTE}");
+        let (text, folded) = FoldedQuote::fold(body.clone());
+        assert_eq!(text, "");
+        let folded = folded.expect("the quote folds");
+        assert_eq!(folded.below(""), body);
+        assert_eq!(folded.below("Thanks"), format!("Thanks\n\n{QUOTE}"));
+    }
+
+    #[test]
+    fn a_reopened_reply_keeps_its_text_and_spacing() {
+        let body = format!("Thanks,\nPriya\n\n\n{QUOTE}");
+        let (text, folded) = FoldedQuote::fold(body.clone());
+        assert_eq!(text, "Thanks,\nPriya");
+        assert_eq!(folded.expect("the quote folds").below(&text), body);
+    }
+
+    #[test]
+    fn text_written_above_a_quote_with_no_room_stays_apart_from_it() {
+        let (text, folded) = FoldedQuote::fold(QUOTE.to_owned());
+        assert_eq!(text, "");
+        let folded = folded.expect("the quote folds");
+        assert_eq!(folded.below(""), QUOTE);
+        assert_eq!(folded.below("Thanks"), format!("Thanks\n\n{QUOTE}"));
+    }
+
+    #[test]
+    fn a_body_without_a_reply_quote_does_not_fold() {
+        for body in [
+            "Hello",
+            "",
+            "> my own quote",
+            "Fwd:\n\n---------- Forwarded message ----------\nFrom: Kai",
+        ] {
+            assert_eq!(FoldedQuote::fold(body.to_owned()), (body.to_owned(), None));
+        }
+    }
 }

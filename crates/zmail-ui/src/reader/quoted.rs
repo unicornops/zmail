@@ -14,6 +14,9 @@
 //! Interleaved quotes (replies written between quoted lines) and forwarded
 //! messages stay visible: they are the content. A body that would be all
 //! fold folds nothing.
+//!
+//! The inline reply folds the message it quotes the same way
+//! ([`reply_quote_start`]), with nothing above it while the reply is empty.
 
 /// The most lines a signature may have and still fold; anything longer is
 /// more likely text after a `--` line than a signature.
@@ -50,6 +53,18 @@ pub(super) fn split_folded_tail(body: &str) -> (&str, Option<&str>) {
         Some(start) => (body[..start].trim_end(), Some(body[start..].trim_end())),
         None => (body, None),
     }
+}
+
+/// The byte offset of the quote a reply ends with: the "On …, … wrote:"
+/// line above a trailing block of `>` lines, as
+/// `zmail_actions::quoted_reply_body` writes it. Unlike
+/// [`folded_tail_start`] it finds the quote with nothing above it, which
+/// is a new reply's space to write in. A quote without the attribution
+/// line, which may be the user's own, is `None`.
+pub(crate) fn reply_quote_start(body: &str) -> Option<usize> {
+    let lines = split_lines(body);
+    let block = quote_block_start(&lines)?;
+    attribution_start(&lines, block).map(|start| lines[start].offset)
 }
 
 /// One line of the body and where it starts.
@@ -101,6 +116,13 @@ fn original_message_separator(lines: &[Line<'_>]) -> Option<usize> {
 /// The start of the block of `>` lines that ends the text (blank lines
 /// after it allowed), including its attribution line.
 fn trailing_quote_start(lines: &[Line<'_>]) -> Option<usize> {
+    let start = quote_block_start(lines)?;
+    Some(attribution_start(lines, start).unwrap_or(start))
+}
+
+/// The first line of the block of `>` lines that ends the text, without
+/// its attribution line.
+fn quote_block_start(lines: &[Line<'_>]) -> Option<usize> {
     let last = lines.iter().rposition(|line| !is_blank(line))?;
     if !is_quoted(&lines[last]) {
         return None;
@@ -113,7 +135,7 @@ fn trailing_quote_start(lines: &[Line<'_>]) -> Option<usize> {
     while is_blank(&lines[start]) {
         start += 1;
     }
-    Some(attribution_start(lines, start).unwrap_or(start))
+    Some(start)
 }
 
 /// The "On …, … wrote:" line above the quote starting at `quote`, which a
@@ -150,7 +172,34 @@ fn signature_start(lines: &[Line<'_>]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::split_folded_tail;
+    use super::{reply_quote_start, split_folded_tail};
+
+    #[test]
+    fn a_reply_quote_is_found_with_or_without_text_above_it() {
+        let quote = "On Mon, 3 Mar 2026 at 10:00, Priya <p@example.com> wrote:\n> Shall we meet?";
+        // A new reply: room to write, then the quote.
+        let new = format!("\n\n{quote}");
+        assert_eq!(reply_quote_start(&new), Some(2));
+        let written = format!("Yes, Thursday.\n\n{quote}");
+        assert_eq!(
+            reply_quote_start(&written).map(|start| &written[start..]),
+            Some(quote)
+        );
+        // A wrapped attribution starts at its first line.
+        let wrapped = "\n\nOn Mon, 3 Mar 2026, Priya Raman\n<p@example.com> wrote:\n> Hi";
+        assert_eq!(reply_quote_start(wrapped), Some(2));
+    }
+
+    #[test]
+    fn a_reply_quote_needs_its_attribution_and_the_end_of_the_text() {
+        // The user's own quoting, without an attribution line, stays.
+        assert_eq!(reply_quote_start("> my own quote"), None);
+        assert_eq!(reply_quote_start("Hi\n\n> as you said"), None);
+        // Text after the quote keeps it in view.
+        let interleaved = "\n\nOn Mon, Priya wrote:\n> Shall we meet?\nYes.\n> When?";
+        assert_eq!(reply_quote_start(interleaved), None);
+        assert_eq!(reply_quote_start(""), None);
+    }
 
     #[test]
     fn plain_text_folds_nothing() {

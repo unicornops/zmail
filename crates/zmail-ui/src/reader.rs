@@ -40,7 +40,7 @@ mod header;
 mod links;
 mod message;
 mod popover;
-mod quoted;
+pub(crate) mod quoted;
 mod selectable;
 mod source;
 mod web;

@@ -433,8 +433,6 @@ impl TextInput {
 
     /// The selected byte range of [`Self::text`] (empty when there is only
     /// a cursor).
-    // Component API that no view uses yet.
-    #[allow(dead_code)]
     pub(crate) fn selected_range(&self) -> Range<usize> {
         self.selected_range.clone()
     }
