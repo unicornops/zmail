@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.45.0](https://github.com/unicornops/zmail/compare/v0.44.1...v0.45.0) (2026-11-29)
+
+
+### Features
+
+* **cli:** a --json output mode for scripts ([#576](https://github.com/unicornops/zmail/issues/576)) ([11bb4fe](https://github.com/unicornops/zmail/commit/11bb4fe7eddf088341931390db9321f55c6b2e56))
+
 ## [0.44.1](https://github.com/unicornops/zmail/compare/v0.44.0...v0.44.1) (2026-11-28)
 
 
