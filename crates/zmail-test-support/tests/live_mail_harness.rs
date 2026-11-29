@@ -1795,3 +1795,123 @@ fn inbox_id(store: &LocalStore, account_id: i64) -> Result<i64> {
         .map(|mailbox| mailbox.id)
         .context("synced account should contain an INBOX mailbox")
 }
+
+/// Snooze on Dovecot (#138, ADR 0011): Zmail makes the Snoozed folder,
+/// the snooze moves the message there on the server, and waking it moves
+/// it back to INBOX without `\Seen`. The message is on the server in one
+/// folder or the other throughout.
+#[test]
+#[ignore = "requires docker compose and the Phase 2b live mail harness"]
+fn snoozes_into_a_folder_it_makes_and_wakes_back_to_the_inbox_unread() -> Result<()> {
+    let _harness_lock = live_harness_lock();
+    let harness = DockerMailHarness::start()?;
+    let store = Arc::new(LocalStore::open_ephemeral()?);
+    let subject = format!(
+        "Snooze probe {}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis()
+    );
+
+    let mut other_client = RawImap::connect(
+        3243,
+        MAIL_HARNESS_DOVECOT_LOGIN,
+        MAIL_HARNESS_DOVECOT_PASSWORD,
+    )?;
+    other_client.append(&format!(
+        "From: peer@example.test\r\nSubject: {subject}\r\nTo: mailuser@example.test\r\n\
+         Message-ID: <{}@example.test>\r\n\r\nWake me later.\r\n",
+        subject.replace(' ', "-")
+    ))?;
+    other_client.command("SELECT INBOX")?;
+    let uid = other_client.uid_for_subject(&subject)?;
+    other_client.command(&format!("UID STORE {uid} +FLAGS (\\Seen)"))?;
+    other_client.command("LOGOUT")?;
+
+    let account_id = store.insert_account(&dovecot_account())?;
+    let secrets: Arc<dyn SecretStore> = InMemorySecretStore::shared();
+    secrets.set_account_secret(account_id, MAIL_HARNESS_DOVECOT_PASSWORD)?;
+    let runtime = BackgroundRuntime::start(2)?;
+    let sync_service = SyncService::new(runtime.handle().clone(), store.clone(), secrets);
+    sync_service.sync_account_and_wait(account_id)?;
+
+    let waiter = Builder::new_current_thread().enable_all().build()?;
+    let snoozed_id = waiter.block_on(sync_service.ensure_snoozed_mailbox_and_wait(account_id))?;
+    assert_eq!(
+        waiter.block_on(sync_service.ensure_snoozed_mailbox_and_wait(account_id))?,
+        snoozed_id,
+        "a second snooze finds the folder"
+    );
+    let thread_id = store
+        .list_threads(inbox_id(&store, account_id)?, 0..100)?
+        .into_iter()
+        .find(|thread| thread.subject == subject)
+        .map(|thread| thread.id)
+        .context("the probe should sync")?;
+
+    store.thread_batch(|batch| batch.snooze_thread(thread_id, "2099-01-01T08:00:00Z"))??;
+    sync_service.sync_account_and_wait(account_id)?;
+
+    let snoozed_name = store
+        .list_mailboxes(account_id)?
+        .into_iter()
+        .find(|mailbox| mailbox.id == snoozed_id)
+        .map(|mailbox| mailbox.name)
+        .context("the Snoozed folder stays after a sync")?;
+    let mut other_client = RawImap::connect(
+        3243,
+        MAIL_HARNESS_DOVECOT_LOGIN,
+        MAIL_HARNESS_DOVECOT_PASSWORD,
+    )?;
+    let listed = other_client.command("LIST \"\" \"*\"")?;
+    assert!(
+        listed.contains(&snoozed_name),
+        "the folder is on the server: {listed}"
+    );
+    other_client.command("SELECT INBOX")?;
+    assert!(
+        other_client.uid_for_subject(&subject).is_err(),
+        "the message left the inbox"
+    );
+    other_client.command(&format!("SELECT \"{snoozed_name}\""))?;
+    other_client.uid_for_subject(&subject)?;
+    other_client.command("LOGOUT")?;
+    assert_eq!(
+        store
+            .snooze_wake_times(&[thread_id])?
+            .get(&thread_id)
+            .map(String::as_str),
+        Some("2099-01-01T08:00:00Z"),
+        "the snooze survives the sync that moved it"
+    );
+
+    // Its time comes.
+    let woken = store.wake_due_snoozes("2099-01-01T08:00:00Z", Some(account_id))?;
+    assert_eq!(woken.len(), 1);
+    sync_service.sync_account_and_wait(account_id)?;
+
+    let mut other_client = RawImap::connect(
+        3243,
+        MAIL_HARNESS_DOVECOT_LOGIN,
+        MAIL_HARNESS_DOVECOT_PASSWORD,
+    )?;
+    other_client.command(&format!("SELECT \"{snoozed_name}\""))?;
+    assert!(
+        other_client.uid_for_subject(&subject).is_err(),
+        "the message left the Snoozed folder"
+    );
+    other_client.command("SELECT INBOX")?;
+    let uid = other_client.uid_for_subject(&subject)?;
+    let flags = other_client.command(&format!("UID FETCH {uid} (FLAGS)"))?;
+    assert!(!flags.contains("\\Seen"), "it came back unread: {flags}");
+    other_client.command("LOGOUT")?;
+    let back = store
+        .list_threads(inbox_id(&store, account_id)?, 0..100)?
+        .into_iter()
+        .find(|thread| thread.subject == subject)
+        .context("the message is back in the inbox after the sync")?;
+    assert_eq!(back.unread_count, 1);
+
+    harness.down()?;
+    Ok(())
+}

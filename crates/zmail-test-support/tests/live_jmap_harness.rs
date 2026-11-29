@@ -3524,3 +3524,92 @@ impl James {
         })
     }
 }
+
+/// Snooze on James (#138, ADR 0011): Zmail makes a top-level "Snoozed"
+/// mailbox (James sets no `snoozed` role, so Zmail finds it by name), the
+/// snooze moves the email there, and waking it moves it back to the
+/// Inbox without `$seen`.
+#[test]
+#[ignore = "requires docker compose and the Phase 2b live mail harness"]
+fn snoozes_into_a_mailbox_it_makes_and_wakes_back_to_the_inbox_unread() -> Result<()> {
+    let _harness_lock = live_harness_lock();
+    let _harness = DockerMailHarness::start()?;
+    let store = Arc::new(LocalStore::open_ephemeral()?);
+    let account_id = store.insert_account(&jmap_account())?;
+    let secrets: Arc<dyn SecretStore> = InMemorySecretStore::shared();
+    secrets.set_account_secret(account_id, MAIL_HARNESS_JMAP_PASSWORD)?;
+    let runtime = BackgroundRuntime::start(2)?;
+    let sync_service = SyncService::new(runtime.handle().clone(), store.clone(), secrets);
+    let subject = format!(
+        "JMAP snooze probe {}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis()
+    );
+    submit_harness_message(&subject, "Wake me later.")?;
+    let thread_id = sync_until_subject(&sync_service, &store, account_id, &subject)?;
+    store.set_thread_read(thread_id, true)?;
+    sync_service.sync_account_and_wait(account_id)?;
+
+    let waiter = Builder::new_current_thread().enable_all().build()?;
+    let snoozed_id = waiter.block_on(sync_service.ensure_snoozed_mailbox_and_wait(account_id))?;
+    let james = James::for_account(&store, account_id)?;
+    let mailboxes = james.call("Mailbox/get", serde_json::json!({}))?;
+    let snoozed_server_id = mailboxes[1]["list"]
+        .as_array()
+        .and_then(|list| {
+            list.iter()
+                .find(|mailbox| mailbox["name"] == "Snoozed")
+                .and_then(|mailbox| mailbox["id"].as_str())
+        })
+        .map(str::to_owned)
+        .with_context(|| format!("James has the Snoozed mailbox: {mailboxes}"))?;
+
+    store.thread_batch(|batch| batch.snooze_thread(thread_id, "2099-01-01T08:00:00Z"))??;
+    sync_service.sync_account_and_wait(account_id)?;
+    assert_eq!(
+        store.snoozed_mailbox_id(account_id)?,
+        Some(snoozed_id),
+        "the sync keeps the folder as the Snoozed folder"
+    );
+    let email = james.wait_for_email("the email in the Snoozed mailbox", |email| {
+        email["subject"] == subject.as_str()
+            && email["mailboxIds"]
+                .as_object()
+                .is_some_and(|ids| ids.len() == 1 && ids.contains_key(&snoozed_server_id))
+    })?;
+    assert_eq!(
+        store
+            .snooze_wake_times(&[thread_id])?
+            .get(&thread_id)
+            .map(String::as_str),
+        Some("2099-01-01T08:00:00Z"),
+        "the snooze survives the sync that moved it"
+    );
+
+    // Its time comes.
+    assert_eq!(
+        store
+            .wake_due_snoozes("2099-01-01T08:00:00Z", Some(account_id))?
+            .len(),
+        1
+    );
+    sync_service.sync_account_and_wait(account_id)?;
+    let woken = james.wait_for_email("the email back in the Inbox", |candidate| {
+        candidate["id"] == email["id"]
+            && candidate["mailboxIds"]
+                .as_object()
+                .is_some_and(|ids| !ids.contains_key(&snoozed_server_id))
+    })?;
+    assert!(
+        woken["keywords"].get("$seen").is_none(),
+        "it came back unread: {woken}"
+    );
+    let back = store
+        .list_threads(inbox_id(&store, account_id)?, 0..100)?
+        .into_iter()
+        .find(|thread| thread.subject == subject)
+        .context("the email is back in the Inbox after the sync")?;
+    assert_eq!(back.unread_count, 1);
+    Ok(())
+}

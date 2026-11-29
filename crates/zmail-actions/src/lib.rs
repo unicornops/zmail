@@ -37,7 +37,8 @@ use std::{
 
 use anyhow::{Context as _, Result, bail};
 use zmail_core::{
-    DraftAttachment, DraftUpdate, MessageFlagState, NewDraft, ThreadState, text::count_noun,
+    DraftAttachment, DraftUpdate, MessageFlagState, NewDraft, ProtocolKind, ThreadState,
+    text::count_noun,
 };
 use zmail_store::{LocalStore, ThreadBatch};
 
@@ -87,6 +88,30 @@ impl StartedDraft {
     }
 }
 
+/// Why conversations cannot be snoozed now
+/// ([`MailActions::snooze_unavailable`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnoozeUnavailable {
+    /// One is in a Proton account, which Zmail cannot snooze in yet.
+    Proton,
+    /// The account has no Snoozed folder; the sync service can make one
+    /// on the server.
+    NoSnoozedFolder {
+        /// The account.
+        account_id: i64,
+    },
+}
+
+impl SnoozeUnavailable {
+    /// What to tell the user when snoozing is not possible at all.
+    pub fn message(self) -> Option<&'static str> {
+        match self {
+            Self::Proton => Some("Snooze isn't available for Proton Mail accounts yet."),
+            Self::NoSnoozedFolder { .. } => None,
+        }
+    }
+}
+
 /// Identifies one recorded change, so the undo offer for it (the GUI's
 /// toast) can undo exactly that change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -127,6 +152,15 @@ pub enum MailEvent {
         thread_id: i64,
         /// Whether it is read now.
         read: bool,
+    },
+    /// A thread was snoozed, or its snooze changed or was removed. A
+    /// [`MailEvent::ThreadMoved`] comes first when it changed folders.
+    ThreadSnoozed {
+        /// The thread.
+        thread_id: i64,
+        /// When it comes back (a UTC timestamp), or `None` when it is no
+        /// longer snoozed.
+        wake_at: Option<String>,
     },
     /// A new draft was created.
     DraftCreated {
@@ -198,12 +232,24 @@ pub enum InverseOp {
         /// Each message's state before the change.
         messages: Vec<MessageFlagState>,
     },
+    /// Put the thread back in the mailbox it was in and its snooze as it
+    /// was: snoozed until `wake_at`, or not at all.
+    RestoreSnooze {
+        /// The thread.
+        thread_id: i64,
+        /// The mailbox it was in.
+        to_mailbox_id: i64,
+        /// When it was to come back, if it was snoozed.
+        wake_at: Option<String>,
+    },
 }
 
 impl InverseOp {
     fn thread_id(&self) -> i64 {
         match self {
-            Self::MoveThread { thread_id, .. } | Self::RestoreFlags { thread_id, .. } => *thread_id,
+            Self::MoveThread { thread_id, .. }
+            | Self::RestoreFlags { thread_id, .. }
+            | Self::RestoreSnooze { thread_id, .. } => *thread_id,
         }
     }
 }
@@ -237,6 +283,11 @@ impl UndoEntry {
                 InverseOp::MoveThread {
                     thread_id,
                     to_mailbox_id,
+                }
+                | InverseOp::RestoreSnooze {
+                    thread_id,
+                    to_mailbox_id,
+                    ..
                 } if *to_mailbox_id == mailbox_id => Some(*thread_id),
                 _ => None,
             })
@@ -509,6 +560,42 @@ impl MailActions {
         result
     }
 
+    /// Snoozes the threads until `wake_at` (a UTC timestamp, as
+    /// [`zmail_core::time::Stamp::format_utc`] writes it): each moves to
+    /// its account's Snoozed folder and comes back to the Inbox, unread,
+    /// at that time (the sync service wakes it, ADR 0011). A thread
+    /// already snoozed has its time changed. Fails at the first thread of
+    /// an account with no Snoozed folder; [`Self::snooze_unavailable`]
+    /// says beforehand.
+    pub fn snooze_threads(
+        &mut self,
+        thread_ids: &[i64],
+        wake_at: &str,
+        events: &mut impl FnMut(MailEvent),
+    ) -> Result<()> {
+        todo!("#138")
+    }
+
+    /// Unsnoozes the threads: each is back in the Inbox at once, as it
+    /// is, and will not come back again. A thread snoozed on another
+    /// device (in the Snoozed folder with no time recorded here) is moved
+    /// back the same way.
+    pub fn unsnooze_threads(
+        &mut self,
+        thread_ids: &[i64],
+        events: &mut impl FnMut(MailEvent),
+    ) -> Result<()> {
+        todo!("#138")
+    }
+
+    /// Why the threads cannot be snoozed, or `None` when they can: an
+    /// account of theirs is a Proton account (not yet supported), or has
+    /// no Snoozed folder yet (the frontend asks the sync service to make
+    /// one first). Nothing is changed.
+    pub fn snooze_unavailable(&self, thread_ids: &[i64]) -> Result<Option<SnoozeUnavailable>> {
+        todo!("#138")
+    }
+
     /// Marks a thread read because it stayed open for
     /// [`MARK_READ_DELAY`]. Opening a message is not something to undo, so
     /// no entry is recorded.
@@ -611,6 +698,24 @@ impl MailActions {
                                 read: restored.is_read(),
                             });
                         }
+                    }
+                    InverseOp::RestoreSnooze {
+                        thread_id,
+                        to_mailbox_id,
+                        wake_at,
+                    } => {
+                        batch.restore_snooze(*thread_id, *to_mailbox_id, wake_at.as_deref())?;
+                        if current.mailbox_id != *to_mailbox_id {
+                            undone.events.push(MailEvent::ThreadMoved {
+                                thread_id: *thread_id,
+                                from_mailbox_id: current.mailbox_id,
+                                to_mailbox_id: *to_mailbox_id,
+                            });
+                        }
+                        undone.events.push(MailEvent::ThreadSnoozed {
+                            thread_id: *thread_id,
+                            wake_at: wake_at.clone(),
+                        });
                     }
                 }
                 Ok(())
@@ -843,6 +948,34 @@ impl Change {
             thread_id: before.id,
             from_mailbox_id: before.mailbox_id,
             to_mailbox_id,
+        });
+    }
+
+    /// A snooze change: the thread moved from where `before` had it to
+    /// `to_mailbox_id` (perhaps the same), and its snooze from `was` to
+    /// `now`.
+    fn snooze_changed(
+        &mut self,
+        before: &ThreadState,
+        to_mailbox_id: i64,
+        was: Option<String>,
+        now: Option<String>,
+    ) {
+        self.inverses.push(InverseOp::RestoreSnooze {
+            thread_id: before.id,
+            to_mailbox_id: before.mailbox_id,
+            wake_at: was,
+        });
+        if to_mailbox_id != before.mailbox_id {
+            self.events.push(MailEvent::ThreadMoved {
+                thread_id: before.id,
+                from_mailbox_id: before.mailbox_id,
+                to_mailbox_id,
+            });
+        }
+        self.events.push(MailEvent::ThreadSnoozed {
+            thread_id: before.id,
+            wake_at: now,
         });
     }
 

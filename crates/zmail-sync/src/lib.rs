@@ -8,6 +8,7 @@ mod identities;
 mod imap_watch;
 mod interrupted;
 mod proton;
+mod snooze;
 #[cfg(feature = "proton")]
 pub use proton::proton_production_config;
 mod wake;
@@ -228,6 +229,8 @@ struct SyncServiceInner {
     /// Raised after a sleep or network change so watchers reconnect now.
     wake: WakeSignal,
     wake_watchdog_started: AtomicBool,
+    /// Whether the snooze timer (`snooze.rs`) is running.
+    snooze_timer_started: AtomicBool,
     /// Proton sessions, one per account, once `configure_proton` ran.
     #[cfg(feature = "proton")]
     proton: Mutex<Option<Arc<zmail_proton::ProtonSessions>>>,
@@ -398,6 +401,7 @@ impl SyncService {
                 search_syncs: Mutex::new(std::collections::HashMap::new()),
                 wake: WakeSignal::new(),
                 wake_watchdog_started: AtomicBool::new(false),
+                snooze_timer_started: AtomicBool::new(false),
                 #[cfg(feature = "proton")]
                 proton: Mutex::new(None),
                 #[cfg(feature = "proton")]
@@ -1327,6 +1331,9 @@ impl SyncService {
             return;
         }
 
+        // Snoozed conversations wake where the outbox is sent: in the
+        // process that syncs.
+        self.start_snooze_timer();
         let service = self.clone();
         self.inner.handle.spawn(async move {
             loop {
@@ -1424,6 +1431,10 @@ impl SyncService {
             #[cfg(feature = "proton")]
             Credentials::Proton(_) => Vec::new(),
         };
+
+        // Snoozed conversations that are due come back first, so their
+        // return is written back with the rest (`snooze.rs`).
+        self.wake_due_snoozes(Some(account_id))?;
 
         // Locally applied mailbox operations are written back before the
         // snapshot is fetched, so the fetched state includes them. Failed

@@ -7,6 +7,7 @@ mod changes;
 mod identities;
 mod paths;
 mod push;
+mod snoozed;
 mod wording;
 
 use std::collections::{BTreeMap, HashMap};
@@ -36,6 +37,7 @@ pub use identities::{create_server_identity, destroy_server_identity, update_ser
 pub use push::{
     PUSH_PING_INTERVAL, PushEnd, PushEvent, PushPreference, PushTransport, watch_mail_changes,
 };
+pub use snoozed::ensure_snoozed_mailbox;
 
 /// How JMAP is implemented: ADR 0008, which superseded the Phase 0
 /// decision for a third-party client (ADR 0001).
@@ -1416,6 +1418,7 @@ async fn fetch_mailboxes(client: &Connection) -> Result<(Vec<JmapMailbox>, Strin
             })
         })
         .collect::<Vec<_>>();
+    snoozed::find_by_name(&mut mailboxes);
     mailboxes.sort_by_key(|mailbox| (mailbox.sort_order, mailbox.name.clone()));
     Ok((mailboxes, state))
 }

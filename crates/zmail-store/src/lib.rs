@@ -54,6 +54,7 @@ mod remote_content;
 mod rotation;
 mod search;
 mod servers;
+pub mod snoozes;
 mod templates;
 mod thread_changes;
 #[cfg(test)]
@@ -73,6 +74,7 @@ use merge_profile::{Lap, MergePhase};
 pub use refusal::Refusal;
 pub use remote_content::RemoteContentSender;
 pub use servers::{AccountServers, ServerSettings, ServersUpdated, UNSETTLED_SEND, same_mailbox};
+pub use snoozes::{SNOOZED_ROLE, WokenSnooze};
 pub use templates::{MessageTemplate, TemplateFields};
 pub use thread_changes::ThreadBatch;
 
@@ -280,6 +282,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0041_account_auto_replies",
         auto_replies::AUTO_REPLIES_SCHEMA,
     ),
+    ("0042_snoozes", snoozes::SNOOZES_SCHEMA),
 ];
 
 /// Failed background body fetches after which a message is skipped by the

@@ -3306,6 +3306,7 @@ impl WorkspaceView {
             | MailEvent::ThreadDestroyed { .. }
             | MailEvent::ThreadFlagChanged { .. }
             | MailEvent::ThreadReadChanged { .. }
+            | MailEvent::ThreadSnoozed { .. }
             | MailEvent::DraftCreated { .. }
             | MailEvent::DraftAttachmentsChanged { .. }
             | MailEvent::DraftDeleted { .. }

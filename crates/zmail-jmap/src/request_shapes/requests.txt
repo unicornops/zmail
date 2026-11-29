@@ -90,3 +90,5 @@
 {"methodCalls":[["Email/set",{"accountId":"a1","update":{"e1":{"mailboxIds":{"m-junk":true}}}},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
 # Email/set, a move from a mailbox the server does not have
 {"methodCalls":[["Email/set",{"accountId":"a1","update":{"e1":{"mailboxIds":{"m-archive":true}}}},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
+# Mailbox/set create, the Snoozed folder
+{"methodCalls":[["Mailbox/set",{"accountId":"a1","create":{"k0":{"name":"Snoozed"}}},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}

@@ -40,7 +40,7 @@ pub use jiff::{ZonedDateTime, tz::TimeZone};
 
 use calendar::{
     DAY, Fields, MAX_SECONDS, MIN_SECONDS, civil_from_days, days_from_civil, days_in_month,
-    year_text,
+    weekday_from_days, year_text,
 };
 
 /// Whether times use a 12-hour (`3:05 PM`) or 24-hour (`15:05`) clock.
@@ -192,6 +192,12 @@ impl Stamp {
         )
     }
 
+    /// The date and time of day clocks in `zone` show at this instant,
+    /// to the minute.
+    pub fn local_minute(self, zone: &TimeZone) -> LocalMinute {
+        todo!("#138")
+    }
+
     fn is_leap_second(self) -> bool {
         self.nanos >= 1_000_000_000
     }
@@ -330,6 +336,24 @@ impl Date {
         }
     }
 
+    /// The day `days` days after this one, when the calendar reaches
+    /// that far.
+    pub fn checked_add_days(self, days: u64) -> Option<Self> {
+        todo!("#138")
+    }
+
+    /// The day of the week, counted from Monday (0) to Sunday (6).
+    pub fn weekday_from_monday(self) -> u8 {
+        todo!("#138")
+    }
+
+    /// The instant at which clocks in `zone` show `hour`:`minute` on this
+    /// day; `None` when they skip that time (a daylight-saving jump) or
+    /// it is not a time of day.
+    pub fn at(self, hour: u8, minute: u8, zone: &TimeZone) -> Option<Stamp> {
+        todo!("#138")
+    }
+
     /// Days from 1 January 1970 to this day.
     fn day_number(self) -> i64 {
         days_from_civil(i64::from(self.year), self.month, self.day)
@@ -436,6 +460,33 @@ pub fn format_full_date(timestamp: &str, zone: &TimeZone, hour_cycle: HourCycle)
         format_day_month(&local, true),
         format_time(&local, hour_cycle)
     )
+}
+
+/// A local date and time of day, to the minute ([`Stamp::local_minute`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalMinute {
+    /// The date.
+    pub date: Date,
+    /// The hour, 0 to 23.
+    pub hour: u8,
+    /// The minute, 0 to 59.
+    pub minute: u8,
+}
+
+/// Formats a time ahead of `now` (when a snoozed conversation comes
+/// back, say) in `now`'s time zone, naming the day as people do:
+///
+/// | When | Label |
+/// |---|---|
+/// | Today | `Today, 18:00` |
+/// | Tomorrow | `Tomorrow, 08:00` |
+/// | Within the week | `Sat, 09:00` |
+/// | Later this year | `Mon 14 Dec, 08:00` |
+/// | A later year | `Mon 4 Jan 2027, 08:00` |
+///
+/// A time already past is written in full, as the last two are.
+pub fn format_wake_time(stamp: Stamp, now: &ZonedDateTime, hour_cycle: HourCycle) -> String {
+    todo!("#138")
 }
 
 /// The first instant of the day after `now`, in `now`'s time zone; the

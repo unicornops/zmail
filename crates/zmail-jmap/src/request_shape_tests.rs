@@ -332,6 +332,12 @@ fn every_request_is_the_json_it_was() {
         );
     }
 
+    // The Snoozed folder (#138).
+    pin(
+        "Mailbox/set create, the Snoozed folder",
+        &wire(crate::snoozed::create_set(ACCOUNT).0),
+    );
+
     assert_pinned(&text);
 }
 

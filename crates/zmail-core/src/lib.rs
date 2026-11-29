@@ -11,6 +11,7 @@ pub mod preferences;
 pub mod privacy;
 pub mod reauth;
 pub mod search;
+pub mod snooze;
 pub mod text;
 pub mod threading;
 pub mod time;
@@ -1195,6 +1196,9 @@ pub fn mailbox_leaf_name<'a>(
 pub enum MailboxRole {
     /// Incoming mail.
     Inbox,
+    /// Conversations snoozed until a later time (IMAP `\Snoozed`, JMAP
+    /// `snoozed`, RFC 9979; or a folder named "Snoozed"), #138.
+    Snoozed,
     /// Unsent drafts.
     Drafts,
     /// Copies of sent mail.
@@ -1210,8 +1214,9 @@ pub enum MailboxRole {
 
 impl MailboxRole {
     /// Every role, in sidebar order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Inbox,
+        Self::Snoozed,
         Self::Drafts,
         Self::Sent,
         Self::Archive,
@@ -1223,6 +1228,7 @@ impl MailboxRole {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Inbox => "inbox",
+            Self::Snoozed => "snoozed",
             Self::Drafts => "drafts",
             Self::Sent => "sent",
             Self::Archive => "archive",
@@ -1235,6 +1241,7 @@ impl MailboxRole {
     pub fn label(self) -> &'static str {
         match self {
             Self::Inbox => "Inbox",
+            Self::Snoozed => "Snoozed",
             Self::Drafts => "Drafts",
             Self::Sent => "Sent",
             Self::Archive => "Archive",

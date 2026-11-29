@@ -1098,6 +1098,9 @@ fn a_large_selection_changes_and_undoes_as_one_thread_at_a_time_would() {
                 } => single
                     .restore_message_flag_states(*thread_id, messages)
                     .expect("restore"),
+                InverseOp::RestoreSnooze { .. } => {
+                    unreachable!("this test makes no snooze changes")
+                }
             }
         }
         assert_eq!(
@@ -1176,4 +1179,264 @@ fn large_selection_timings() {
             println!("{count} conversations, {name}: {:.1?}", started.elapsed());
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Snooze (#138)
+// ---------------------------------------------------------------------------
+
+const TOMORROW: &str = "2026-12-03T08:00:00Z";
+const NEXT_WEEK: &str = "2026-12-07T08:00:00Z";
+
+impl Fixture {
+    /// Adds a Snoozed folder, as the sync service does when it made one
+    /// on the server, and returns it.
+    fn with_snoozed_folder(&self) -> i64 {
+        self.store
+            .merge_account_snapshot(
+                self.account_id,
+                &AccountSyncSnapshot {
+                    checkpoint: "test".to_owned(),
+                    detail: "test".to_owned(),
+                    identities: None,
+                    mailboxes: vec![MailboxSnapshot {
+                        name: "Snoozed".to_owned(),
+                        role: Some("snoozed".to_owned()),
+                        ..Default::default()
+                    }],
+                },
+            )
+            .expect("the folder is added");
+        self.store
+            .snoozed_mailbox_id(self.account_id)
+            .expect("lookup")
+            .expect("snoozed exists")
+    }
+
+    fn wake_time(&self, thread_id: i64) -> Option<String> {
+        self.store
+            .snooze_wake_times(&[thread_id])
+            .expect("times load")
+            .remove(&thread_id)
+    }
+}
+
+#[test]
+fn snooze_moves_the_threads_records_the_time_emits_and_undoes() {
+    let fixture = fixture(true);
+    let snoozed_id = fixture.with_snoozed_folder();
+    let mut actions = MailActions::new(fixture.store.clone());
+    let mut events = Vec::new();
+
+    assert_eq!(
+        actions
+            .snooze_unavailable(&[fixture.thread_id])
+            .expect("checks"),
+        None
+    );
+    actions
+        .snooze_threads(&[fixture.thread_id], TOMORROW, &mut log(&mut events))
+        .expect("snooze works");
+
+    assert_eq!(fixture.mailbox_of(fixture.thread_id), Some(snoozed_id));
+    assert_eq!(
+        fixture.wake_time(fixture.thread_id).as_deref(),
+        Some(TOMORROW)
+    );
+    assert_eq!(fixture.queued(), [PendingOpKind::Move]);
+    let id = actions.last_undo().expect("recorded").id;
+    assert_eq!(
+        events,
+        [
+            MailEvent::ThreadMoved {
+                thread_id: fixture.thread_id,
+                from_mailbox_id: fixture.inbox_id,
+                to_mailbox_id: snoozed_id,
+            },
+            MailEvent::ThreadSnoozed {
+                thread_id: fixture.thread_id,
+                wake_at: Some(TOMORROW.to_owned()),
+            },
+            MailEvent::UndoRecorded {
+                id,
+                label: "Conversation snoozed".to_owned(),
+                can_undo: true,
+            },
+        ]
+    );
+    assert_eq!(
+        actions
+            .last_undo()
+            .expect("recorded")
+            .restores_into(fixture.inbox_id)
+            .collect::<Vec<_>>(),
+        [fixture.thread_id]
+    );
+
+    events.clear();
+    assert_eq!(
+        actions
+            .undo(&mut log(&mut events))
+            .expect("undo works")
+            .map(|entry| entry.label)
+            .as_deref(),
+        Some("Conversation snoozed")
+    );
+    assert_eq!(
+        fixture.mailbox_of(fixture.thread_id),
+        Some(fixture.inbox_id)
+    );
+    assert_eq!(fixture.wake_time(fixture.thread_id), None);
+    assert_eq!(fixture.queued(), [], "undone before it synced");
+    assert_eq!(
+        events,
+        [
+            MailEvent::ThreadMoved {
+                thread_id: fixture.thread_id,
+                from_mailbox_id: snoozed_id,
+                to_mailbox_id: fixture.inbox_id,
+            },
+            MailEvent::ThreadSnoozed {
+                thread_id: fixture.thread_id,
+                wake_at: None,
+            },
+            MailEvent::Undone {
+                id,
+                label: "Conversation snoozed".to_owned(),
+            },
+        ]
+    );
+}
+
+#[test]
+fn snoozing_again_changes_the_time_and_undo_puts_the_old_one_back() {
+    let fixture = fixture(true);
+    let snoozed_id = fixture.with_snoozed_folder();
+    let mut actions = MailActions::new(fixture.store.clone());
+    let both = [fixture.thread_id, fixture.other_id];
+    actions
+        .snooze_threads(&both, TOMORROW, &mut ignore)
+        .expect("snooze works");
+    assert_eq!(
+        actions.last_undo().map(|entry| entry.label.as_str()),
+        Some("2 conversations snoozed")
+    );
+
+    let mut events = Vec::new();
+    actions
+        .snooze_threads(&[fixture.thread_id], NEXT_WEEK, &mut log(&mut events))
+        .expect("snooze again works");
+    assert_eq!(fixture.mailbox_of(fixture.thread_id), Some(snoozed_id));
+    assert_eq!(
+        fixture.wake_time(fixture.thread_id).as_deref(),
+        Some(NEXT_WEEK)
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, MailEvent::ThreadMoved { .. })),
+        "it stays where it is"
+    );
+
+    undo(&mut actions);
+    assert_eq!(fixture.mailbox_of(fixture.thread_id), Some(snoozed_id));
+    assert_eq!(
+        fixture.wake_time(fixture.thread_id).as_deref(),
+        Some(TOMORROW)
+    );
+}
+
+#[test]
+fn unsnooze_puts_them_back_in_the_inbox_and_undo_snoozes_them_again() {
+    let fixture = fixture(true);
+    let snoozed_id = fixture.with_snoozed_folder();
+    let mut actions = MailActions::new(fixture.store.clone());
+    actions
+        .snooze_threads(&[fixture.thread_id], TOMORROW, &mut ignore)
+        .expect("snooze works");
+
+    let mut events = Vec::new();
+    actions
+        .unsnooze_threads(&[fixture.thread_id], &mut log(&mut events))
+        .expect("unsnooze works");
+
+    assert_eq!(
+        fixture.mailbox_of(fixture.thread_id),
+        Some(fixture.inbox_id)
+    );
+    assert_eq!(fixture.wake_time(fixture.thread_id), None);
+    assert_eq!(
+        fixture.flags_of(fixture.thread_id),
+        [(false, false)],
+        "unsnoozing leaves the read state alone"
+    );
+    assert_eq!(
+        recorded(&events),
+        [("Conversation unsnoozed".to_owned(), true)]
+    );
+
+    assert_eq!(
+        undo(&mut actions).as_deref(),
+        Some("Conversation unsnoozed")
+    );
+    assert_eq!(fixture.mailbox_of(fixture.thread_id), Some(snoozed_id));
+    assert_eq!(
+        fixture.wake_time(fixture.thread_id).as_deref(),
+        Some(TOMORROW)
+    );
+
+    // A conversation that is not snoozed is no change at all.
+    events.clear();
+    actions
+        .unsnooze_threads(&[fixture.other_id], &mut log(&mut events))
+        .expect("unsnooze works");
+    assert!(events.is_empty());
+}
+
+#[test]
+fn snooze_needs_a_snoozed_folder_and_is_not_offered_for_proton() {
+    let fixture = fixture(true);
+    let mut actions = MailActions::new(fixture.store.clone());
+
+    assert_eq!(
+        actions
+            .snooze_unavailable(&[fixture.thread_id])
+            .expect("checks"),
+        Some(super::SnoozeUnavailable::NoSnoozedFolder {
+            account_id: fixture.account_id
+        })
+    );
+    let mut events = Vec::new();
+    let error = actions
+        .snooze_threads(&[fixture.thread_id], TOMORROW, &mut log(&mut events))
+        .expect_err("no folder");
+    assert_eq!(error.to_string(), "This account has no Snoozed folder.");
+    assert!(events.is_empty());
+    assert!(actions.last_undo().is_none());
+
+    let proton = fixture
+        .store
+        .create_demo_account(ProtocolKind::Proton)
+        .expect("account is created");
+    let proton_inbox = fixture
+        .store
+        .mailbox_id_by_role(proton, "inbox")
+        .expect("lookup");
+    let proton_threads = proton_inbox
+        .map(|inbox| fixture.store.list_threads(inbox, 0..1).expect("threads"))
+        .unwrap_or_default();
+    if let Some(thread) = proton_threads.first() {
+        let unavailable = actions
+            .snooze_unavailable(&[fixture.thread_id, thread.id])
+            .expect("checks")
+            .expect("unavailable");
+        assert_eq!(
+            unavailable.message(),
+            Some("Snooze isn't available for Proton Mail accounts yet.")
+        );
+    }
+    assert_eq!(
+        super::SnoozeUnavailable::Proton.message(),
+        Some("Snooze isn't available for Proton Mail accounts yet.")
+    );
 }

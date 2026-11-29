@@ -27,7 +27,7 @@ use crate::{
 /// is atomic on its own: a call that fails leaves nothing behind, and the
 /// calls before it stand. Reads see the batch's own changes.
 pub struct ThreadBatch<'conn> {
-    transaction: Transaction<'conn>,
+    pub(crate) transaction: Transaction<'conn>,
     /// Set when a failed call could not be rolled back, so the batch is
     /// not committed at all.
     broken: Cell<bool>,
@@ -153,7 +153,7 @@ impl ThreadBatch<'_> {
     }
 
     /// Runs one change inside a savepoint: it stands whole or not at all.
-    fn atomic(&self, change: impl FnOnce(&Transaction<'_>) -> Result<()>) -> Result<()> {
+    pub(crate) fn atomic(&self, change: impl FnOnce(&Transaction<'_>) -> Result<()>) -> Result<()> {
         if self.broken.get() {
             bail!("an earlier conversation change could not be rolled back");
         }
@@ -179,7 +179,7 @@ impl ThreadBatch<'_> {
     }
 }
 
-fn thread_state(conn: &Connection, thread_id: i64) -> Result<Option<ThreadState>> {
+pub(crate) fn thread_state(conn: &Connection, thread_id: i64) -> Result<Option<ThreadState>> {
     let Some((account_id, mailbox_id, mailbox_name)) = conn
         .query_row(
             r#"
@@ -229,7 +229,7 @@ fn thread_state(conn: &Connection, thread_id: i64) -> Result<Option<ThreadState>
     }))
 }
 
-fn restore_message_flag_states(
+pub(crate) fn restore_message_flag_states(
     transaction: &Transaction<'_>,
     thread_id: i64,
     states: &[MessageFlagState],
@@ -382,7 +382,7 @@ fn set_thread_read(transaction: &Transaction<'_>, thread_id: i64, read: bool) ->
     )
 }
 
-fn move_thread(
+pub(crate) fn move_thread(
     transaction: &Transaction<'_>,
     thread_id: i64,
     destination_mailbox_id: i64,

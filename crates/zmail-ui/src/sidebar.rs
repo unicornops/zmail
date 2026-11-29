@@ -1186,6 +1186,7 @@ fn mailbox_row_id(mailbox_id: i64) -> SharedString {
 pub(crate) fn mailbox_icon_name(role: Option<MailboxRole>) -> &'static str {
     match role {
         Some(MailboxRole::Inbox) => "inbox",
+        Some(MailboxRole::Snoozed) => "clock",
         Some(MailboxRole::Drafts) => "file-text",
         Some(MailboxRole::Sent) => "send",
         Some(MailboxRole::Archive) => "archive",
