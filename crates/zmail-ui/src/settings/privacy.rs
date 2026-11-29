@@ -1,5 +1,10 @@
-//! Settings → Privacy: what Zmail does to protect you, the senders whose
-//! remote content you always load, and how many sender warnings to show.
+//! Settings → Privacy: privacy mode, what Zmail does to protect you, the
+//! senders whose remote content you always load, and how many sender
+//! warnings to show.
+//!
+//! Privacy mode (ADR 0010, `UiPreferences::privacy`) has two rows: whether
+//! it is on now (the same switch as Secondary+Shift+P and the toolbar's),
+//! and whether Zmail starts in it whatever it was at the last quit.
 //!
 //! Remote content is blocked until the user allows it on a message
 //! (ADR 0006): "Load remote content" for that message until Zmail quits,
@@ -38,6 +43,11 @@ const SENDER_WARNINGS: [(SenderWarnings, &str); 2] = [
     (SenderWarnings::Fewer, "Fewer Warnings"),
 ];
 
+/// Privacy mode's rows, in picker order: the value each sets and its
+/// label.
+const PRIVACY_MODE: [(bool, &str); 2] = [(false, "Off"), (true, "On")];
+const PRIVACY_AT_START: [(bool, &str); 2] = [(false, "As You Left It"), (true, "Always On")];
+
 /// The remote-content row's badge.
 pub(crate) const REMOTE_CONTENT_BADGE: &str = "Blocked until you allow it";
 /// The heading over the always-allowed senders.
@@ -61,9 +71,11 @@ pub(crate) struct AllowedSender {
 
 /// The Privacy section.
 pub(crate) struct PrivacySettings {
+    privacy_mode: Entity<Select>,
+    privacy_at_start: Entity<Select>,
     sender_warnings: Entity<Select>,
     allowed_senders: Vec<AllowedSender>,
-    _subscription: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl PrivacySettings {
@@ -86,10 +98,56 @@ impl PrivacySettings {
                 ))),
             }
         });
+        let privacy_select =
+            |label: &'static str, choice: [(bool, &'static str); 2], cx: &mut Context<Self>| {
+                cx.new(|cx| {
+                    Select::new(choice.map(|(_, label)| label), None, cx)
+                        .label(label)
+                        .width(px(200.0))
+                })
+            };
+        let privacy_mode = privacy_select("Privacy mode", PRIVACY_MODE, cx);
+        let privacy_at_start = privacy_select("When Zmail starts", PRIVACY_AT_START, cx);
+        let privacy_subscription =
+            |select: &Entity<Select>,
+             choice: [(bool, &'static str); 2],
+             set: fn(&mut zmail_core::preferences::PrivacyPreferences, bool),
+             cx: &mut Context<Self>| {
+                cx.subscribe(select, move |_, _, event: &SelectEvent, cx| {
+                    let SelectEvent::Changed(index) = *event;
+                    let on = choice[index].0;
+                    match SettingsHost::get(cx)
+                        .store
+                        .update_ui_preferences(|preferences| set(&mut preferences.privacy, on))
+                    {
+                        Ok(_) => apply_to_workspace(cx),
+                        Err(error) => cx.emit(SettingsEvent::Error(format!(
+                            "Could not save privacy mode: {error:#}"
+                        ))),
+                    }
+                })
+            };
+        let subscriptions = vec![
+            subscription,
+            privacy_subscription(
+                &privacy_mode,
+                PRIVACY_MODE,
+                |privacy, on| privacy.on = on,
+                cx,
+            ),
+            privacy_subscription(
+                &privacy_at_start,
+                PRIVACY_AT_START,
+                |privacy, on| privacy.start_on = on,
+                cx,
+            ),
+        ];
         let mut this = Self {
+            privacy_mode,
+            privacy_at_start,
             sender_warnings,
             allowed_senders: Vec::new(),
-            _subscription: subscription,
+            _subscriptions: subscriptions,
         };
         this.reload(cx);
         this
@@ -97,11 +155,23 @@ impl PrivacySettings {
 
     /// Show the saved level and the always-allowed senders.
     pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
-        let level = SettingsHost::get(cx)
+        let preferences = SettingsHost::get(cx)
             .store
             .ui_preferences()
-            .unwrap_or_default()
-            .sender_warnings;
+            .unwrap_or_default();
+        for (select, choice, on) in [
+            (&self.privacy_mode, PRIVACY_MODE, preferences.privacy.on),
+            (
+                &self.privacy_at_start,
+                PRIVACY_AT_START,
+                preferences.privacy.start_on,
+            ),
+        ] {
+            select.update(cx, |select, cx| {
+                select.set_selected(choice.iter().position(|(value, _)| *value == on), cx)
+            });
+        }
+        let level = preferences.sender_warnings;
         self.sender_warnings.update(cx, |select, cx| {
             select.set_selected(
                 SENDER_WARNINGS
@@ -172,6 +242,13 @@ impl PrivacySettings {
             ))),
         }
         self.refresh(cx);
+    }
+
+    /// Privacy mode's pickers (now, and when Zmail starts), for tests to
+    /// drive.
+    #[cfg(test)]
+    pub(crate) fn privacy_selects(&self) -> [Entity<Select>; 2] {
+        [self.privacy_mode.clone(), self.privacy_at_start.clone()]
     }
 
     /// The sender-warnings picker, for tests to drive.
@@ -319,6 +396,25 @@ impl Render for PrivacySettings {
                         .into(),
                 ),
                 Badge::label("Always").tone(BadgeTone::Neutral),
+                &colors,
+            ))
+            .child(group_heading("On a shared screen", &colors))
+            .child(setting_row(
+                "Privacy mode",
+                Some(
+                    "For reading mail in a public place or while sharing your screen: only the selected conversation shows its sender, subject and preview. Every other one shows grey bars, with its unread and flag markers and its date. Notifications say only 'New mail', and new messages suggest no addresses. Ctrl+Shift+P (Cmd+Shift+P on a Mac) or the toolbar's Privacy Mode button turns it on and off."
+                        .into(),
+                ),
+                self.privacy_mode.clone(),
+                &colors,
+            ))
+            .child(setting_row(
+                "When Zmail starts",
+                Some(
+                    "As You Left It starts in privacy mode when it was on when Zmail quit. Always On starts in it every time."
+                        .into(),
+                ),
+                self.privacy_at_start.clone(),
                 &colors,
             ))
     }

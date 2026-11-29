@@ -84,6 +84,9 @@ actions!(
         ToggleDensity,
         /// Show or hide the sidebar.
         ToggleSidebar,
+        /// Turn privacy mode on or off: while it is on, only the selected
+        /// conversation shows its sender, subject and preview.
+        TogglePrivacyMode,
         /// In the single-pane layout, go back from the detail pane to the
         /// list.
         GoBack,

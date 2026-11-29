@@ -17,6 +17,10 @@
 //! ```
 //!
 //! On hover the list passes quick actions, which take the date's place.
+//!
+//! In privacy mode (ADR 0010) every row but the selected one is
+//! [`MessageRow::hidden`]: its text is dropped before anything is drawn,
+//! so only placeholder bars, the state markers and the date are laid out.
 
 use std::ops::Range;
 
@@ -29,6 +33,7 @@ use zmail_core::{
     ThreadSummary, is_interrupted_send,
     key_change::{EncryptionKeyMissing, PinnedKeyChanged},
     participants::{parse_address_list, participant_names, sender_identity},
+    privacy::{HIDDEN_ROW_LABEL, PlaceholderPart, placeholder_length},
     reauth::ReauthReason,
     text::count_noun,
     time::{HourCycle, format_full_date, format_list_date, parse_timestamp},
@@ -40,9 +45,9 @@ use crate::components::tooltip::TooltipExt;
 use crate::components::{Avatar, Badge, BadgeTone};
 use crate::search::{RowMatches, SearchHighlighter};
 use crate::styles::{
-    DensityTokens, ICON_SIZE_SM, ROW_PREVIEW_LINE_HEIGHT, ROW_SENDER_LINE_HEIGHT,
+    DensityTokens, ICON_SIZE_SM, RADIUS_SM, ROW_PREVIEW_LINE_HEIGHT, ROW_SENDER_LINE_HEIGHT,
     ROW_TITLE_LINE_HEIGHT, TYPE_BODY, TYPE_BODY_STRONG, TYPE_CAPTION, TypeStyleExt,
-    UNREAD_INDICATOR_SIZE, UiColors, rems_from_px,
+    UNREAD_INDICATOR_SIZE, UiColors, blend_over, rems_from_px,
 };
 use crate::widgets::{EllipsisExt, HoverExt, account_dot, icon};
 
@@ -91,6 +96,9 @@ pub(super) struct MessageRow {
     pub(super) account: Option<RowAccount>,
     /// A search result's matches in the subject and snippet.
     pub(super) matches: RowMatches,
+    /// Privacy mode hides the row's details: the text fields above are
+    /// empty, and placeholder bars stand in for them.
+    pub(super) hidden: bool,
 }
 
 /// The colour of a row's snippet line.
@@ -145,6 +153,7 @@ impl MessageRow {
             label: None,
             account: None,
             matches: RowMatches::default(),
+            hidden: false,
         }
     }
 
@@ -188,6 +197,7 @@ impl MessageRow {
                 hit.mailbox_name.clone()
             }),
             account: None,
+            hidden: false,
         }
     }
 
@@ -237,6 +247,7 @@ impl MessageRow {
             label: None,
             account: None,
             matches: RowMatches::default(),
+            hidden: false,
         }
     }
 
@@ -286,7 +297,54 @@ impl MessageRow {
             label: None,
             account: None,
             matches: RowMatches::default(),
+            hidden: false,
         }
+    }
+
+    /// The row with its details hidden when `hide` is true (privacy mode).
+    pub(super) fn hidden_when(self, hide: bool) -> Self {
+        if hide { self.hidden() } else { self }
+    }
+
+    /// The row as privacy mode draws it when it is not the selected one
+    /// (ADR 0010): the sender, avatar, subject, preview, thread count,
+    /// label, account name and search matches are dropped, so nothing of
+    /// them is laid out, read out or copied. The unread, flag, attachment
+    /// and failed-status markers stay, with the date and the account's
+    /// colour. The date's tooltip is the date (an Outbox row's tooltip is
+    /// the server's error, which can name a recipient).
+    pub(super) fn hidden(self) -> Self {
+        let date_tooltip = self.date.clone();
+        Self {
+            sender: String::new(),
+            avatar_name: String::new(),
+            avatar_address: None,
+            subject: String::new(),
+            snippet: String::new(),
+            date_tooltip,
+            message_count: 0,
+            label: None,
+            account: self.account.map(|account| RowAccount {
+                name: String::new(),
+                ..account
+            }),
+            matches: RowMatches::default(),
+            hidden: true,
+            ..self
+        }
+    }
+
+    /// A number standing for the row in placeholder lengths: from its
+    /// element id (which names a thread, draft or job id), never its text.
+    fn placeholder_seed(&self) -> i64 {
+        // FNV-1a over the id.
+        let hash = self
+            .id
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+            });
+        hash as i64
     }
 
     /// What a screen reader announces for the row, in the order the eye
@@ -294,6 +352,9 @@ impl MessageRow {
     /// Friday, 10:42, has attachments". A draft or outgoing message reads
     /// its recipients and its status instead of a sender.
     pub(super) fn accessible_label(&self) -> String {
+        if self.hidden {
+            return self.hidden_accessible_label();
+        }
         let mut parts = Vec::new();
         if self.unread {
             parts.push("Unread".to_owned());
@@ -323,6 +384,27 @@ impl MessageRow {
         }
         if let Some(account) = &self.account {
             parts.push(account.name.clone());
+        }
+        parts.join(", ")
+    }
+
+    /// A hidden row's announcement: that it is hidden, then only what it
+    /// still shows ("Hidden message, unread, flagged, 10:42, has
+    /// attachments").
+    fn hidden_accessible_label(&self) -> String {
+        let mut parts = vec![HIDDEN_ROW_LABEL.to_owned()];
+        if self.unread {
+            parts.push("unread".to_owned());
+        }
+        if self.is_flagged {
+            parts.push("flagged".to_owned());
+        }
+        if self.snippet_tone == SnippetTone::Danger {
+            parts.push("needs attention".to_owned());
+        }
+        parts.push(self.date.clone());
+        if self.has_attachments {
+            parts.push("has attachments".to_owned());
         }
         parts.join(", ")
     }
@@ -554,11 +636,16 @@ fn comfortable_row(
     density: DensityTokens,
     colors: &UiColors,
 ) -> gpui::Div {
-    let avatar = Avatar::new(row.avatar_name.clone())
-        .when_some(row.avatar_address.clone(), |avatar, address| {
-            avatar.address(address)
-        })
-        .size(density.avatar_size);
+    let avatar = if row.hidden {
+        placeholder_avatar(density, colors).into_any_element()
+    } else {
+        Avatar::new(row.avatar_name.clone())
+            .when_some(row.avatar_address.clone(), |avatar, address| {
+                avatar.address(address)
+            })
+            .size(density.avatar_size)
+            .into_any_element()
+    };
     let line = |height: f32| {
         div()
             .flex()
@@ -592,7 +679,11 @@ fn comfortable_row(
                 div()
                     .flex_none()
                     .debug_selector({
-                        let part = row.part("avatar");
+                        let part = row.part(if row.hidden {
+                            "hidden-avatar"
+                        } else {
+                            "avatar"
+                        });
                         move || part
                     })
                     .child(avatar),
@@ -613,7 +704,14 @@ fn comfortable_row(
                 )
                 .child(
                     line(density.text(ROW_TITLE_LINE_HEIGHT))
-                        .child(
+                        .child(if row.hidden {
+                            placeholder(
+                                &row,
+                                PlaceholderPart::Subject,
+                                ROW_TITLE_LINE_HEIGHT,
+                                colors,
+                            )
+                        } else {
                             div()
                                 .flex_1()
                                 .min_w_0()
@@ -625,8 +723,8 @@ fn comfortable_row(
                                     &row.matches.subject,
                                     None,
                                     colors,
-                                )),
-                        )
+                                ))
+                        })
                         .children(status_icons(&row, colors)),
                 )
                 .child(
@@ -637,7 +735,14 @@ fn comfortable_row(
                         .w_full()
                         .h(rems_from_px(ROW_PREVIEW_LINE_HEIGHT))
                         .children(status_alert(&row, colors))
-                        .child(
+                        .child(if row.hidden {
+                            placeholder(
+                                &row,
+                                PlaceholderPart::Preview,
+                                ROW_PREVIEW_LINE_HEIGHT,
+                                colors,
+                            )
+                        } else {
                             div()
                                 .flex_1()
                                 .min_w_0()
@@ -650,8 +755,8 @@ fn comfortable_row(
                                     &row.matches.snippet,
                                     None,
                                     colors,
-                                )),
-                        ),
+                                ))
+                        }),
                 ),
         )
 }
@@ -682,15 +787,22 @@ fn compact_row(
                 .child(sender(&row, colors).flex_1())
                 .children(thread_count(&row)),
         )
-        .child(
+        .child(if row.hidden {
+            placeholder(
+                &row,
+                PlaceholderPart::Subject,
+                ROW_TITLE_LINE_HEIGHT,
+                colors,
+            )
+        } else {
             div()
                 .flex_1()
                 .min_w_0()
                 .type_style(TYPE_BODY)
                 .line_height(px(line_height))
                 .ellipsis()
-                .child(subject_and_snippet(&row, colors)),
-        )
+                .child(subject_and_snippet(&row, colors))
+        })
         .children(status_alert(&row, colors))
         .children(status_icons(&row, colors))
         .child(trailing(&row, quick_actions, colors))
@@ -804,6 +916,9 @@ fn status_alert(row: &MessageRow, colors: &UiColors) -> Option<gpui::Div> {
 }
 
 fn sender(row: &MessageRow, colors: &UiColors) -> gpui::Div {
+    if row.hidden {
+        return placeholder(row, PlaceholderPart::Sender, ROW_SENDER_LINE_HEIGHT, colors);
+    }
     div()
         .min_w_0()
         .type_style(if row.unread {
@@ -815,6 +930,65 @@ fn sender(row: &MessageRow, colors: &UiColors) -> gpui::Div {
         .text_color(rgb(colors.foreground))
         .ellipsis()
         .child(row.sender.clone())
+}
+
+/// Widths a hidden row's bars take, in percent of their line: a few
+/// lengths, picked by the row's id, so the list does not look uniform and
+/// says nothing about the text it hides.
+fn placeholder_widths(part: PlaceholderPart) -> &'static [usize] {
+    match part {
+        PlaceholderPart::Sender => &[40, 55, 70],
+        PlaceholderPart::Subject => &[45, 60, 75, 90],
+        PlaceholderPart::Preview => &[55, 70, 85],
+    }
+}
+
+/// The colour of a hidden row's bars and avatar: the foreground faintly
+/// over the background, as the loading skeleton draws.
+fn placeholder_color(colors: &UiColors) -> u32 {
+    blend_over(colors.foreground, 0x1F, colors.background)
+}
+
+/// A hidden row's bar for `part`, on a line `line_height` tall: a solid
+/// rounded bar in a box that fills the line, with no text in it.
+fn placeholder(
+    row: &MessageRow,
+    part: PlaceholderPart,
+    line_height: f32,
+    colors: &UiColors,
+) -> gpui::Div {
+    let width = placeholder_length(row.placeholder_seed(), part, placeholder_widths(part));
+    let name = match part {
+        PlaceholderPart::Sender => "hidden-sender",
+        PlaceholderPart::Subject => "hidden-subject",
+        PlaceholderPart::Preview => "hidden-preview",
+    };
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .h(rems_from_px(line_height))
+        .debug_selector({
+            let part = row.part(name);
+            move || part
+        })
+        .child(
+            div()
+                .w(relative(width as f32 / 100.0))
+                .h(rems_from_px(line_height * 0.5))
+                .rounded(px(RADIUS_SM))
+                .bg(rgb(placeholder_color(colors))),
+        )
+}
+
+/// A hidden row's avatar: a plain circle, with no initials or colour from
+/// the sender.
+fn placeholder_avatar(density: DensityTokens, colors: &UiColors) -> gpui::Div {
+    div()
+        .size(px(density.avatar_size))
+        .rounded_full()
+        .bg(rgb(placeholder_color(colors)))
 }
 
 /// The unread dot. In compact rows read rows keep its space, so senders
@@ -861,14 +1035,16 @@ fn status_icons(row: &MessageRow, colors: &UiColors) -> Vec<gpui::Div> {
                     move || part
                 })
                 .child(account_dot(account.color))
-                .child(
-                    div()
-                        .min_w_0()
-                        .type_style(TYPE_CAPTION)
-                        .text_color(rgb(colors.muted))
-                        .ellipsis()
-                        .child(account.name),
-                ),
+                .when(!account.name.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .min_w_0()
+                            .type_style(TYPE_CAPTION)
+                            .text_color(rgb(colors.muted))
+                            .ellipsis()
+                            .child(account.name),
+                    )
+                }),
         );
     }
     if let Some(label) = row.label.clone() {

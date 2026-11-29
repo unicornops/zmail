@@ -97,6 +97,9 @@ pub(crate) enum FixtureView {
     /// The seeded inbox with its three newest threads selected, showing
     /// the bulk action bar and the reader's selection count.
     MultiSelect,
+    /// The reader on the seeded inbox in privacy mode (ADR 0010): the
+    /// open conversation shows, every other row shows placeholder bars.
+    PrivacyMode,
     /// A conversation in the Trash, with the question before deleting it
     /// for good.
     DeleteForGood,
@@ -257,6 +260,7 @@ impl FixtureView {
             "sidebar" => Self::Sidebar,
             "accounts" => Self::Accounts,
             "multi-select" => Self::MultiSelect,
+            "privacy-mode" => Self::PrivacyMode,
             "delete-for-good" => Self::DeleteForGood,
             "search" => Self::Search,
             "search-filters" => Self::SearchFilters,
@@ -507,6 +511,12 @@ pub(crate) fn seed(store: &LocalStore, view: FixtureView, now: u64) -> Result<In
         }
         FixtureView::Sidebar => InitialView::Sidebar,
         FixtureView::MultiSelect => InitialView::MultiSelect,
+        FixtureView::PrivacyMode => {
+            store
+                .update_ui_preferences(|preferences| preferences.privacy.on = true)
+                .context("failed to save the fixture privacy mode")?;
+            InitialView::Thread(thread_id(store, account_id, "inbox", "Q4 roadmap review")?)
+        }
         FixtureView::DeleteForGood => {
             let thread = thread_id(store, account_id, "inbox", "Q4 roadmap review")?;
             store.delete_thread(thread)?;

@@ -327,6 +327,7 @@ impl WorkspaceView {
         view.apply_theme_preference(window.appearance());
         view.apply_layout_preferences();
         view.apply_mail_preferences(cx);
+        view.apply_privacy_preference(true, cx);
         view.apply_motion(cx);
         view.read_system_motion(cx);
         view.apply_text_size(cx);
@@ -623,6 +624,7 @@ impl WorkspaceView {
             outbox_jobs: self.outbox_jobs.clone(),
             selected_outbox_job_id: self.selected_outbox_job_id,
             density: self.density,
+            privacy_mode: crate::privacy::is_on(cx),
             selection: ListSelection {
                 account_id: if self.list_selection.is_multiple() {
                     self.list_selection.account_id
@@ -3645,6 +3647,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::sync_all_action))
             .on_action(cx.listener(Self::toggle_theme))
             .on_action(cx.listener(Self::toggle_density))
+            .on_action(cx.listener(Self::toggle_privacy_mode))
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::go_back))
             .on_action(cx.listener(Self::focus_next_pane))

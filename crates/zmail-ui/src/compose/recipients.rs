@@ -8,7 +8,7 @@
 //!   [`LocalStore::address_suggestions`] show below it, best first. Up and
 //!   Down move the highlight, Enter or a click adds the highlighted one,
 //!   and Escape closes the list. Suggestions are read from the local store
-//!   only.
+//!   only, and none show in privacy mode (ADR 0010).
 //! - Backspace in the empty field removes the last chip, and each chip has
 //!   a remove button.
 //! - A chip whose text is not a valid address is drawn in the danger
@@ -289,7 +289,9 @@ impl RecipientField {
 
     fn refresh_suggestions(&mut self, cx: &mut Context<Self>) {
         let query = self.input.read(cx).text().trim().to_owned();
-        self.suggestions = if query.is_empty() {
+        // Privacy mode (ADR 0010) offers no suggestions: they would show
+        // the names and addresses of people you write to.
+        self.suggestions = if query.is_empty() || crate::privacy::is_on(cx) {
             Vec::new()
         } else {
             // A few spare, in case some are already chips.

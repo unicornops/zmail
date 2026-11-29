@@ -135,6 +135,8 @@ MATRIX=(
   "accounts-light accounts light 1440 920"
   "multi-select-dark multi-select dark 1440 920"
   "multi-select-light multi-select light 1440 920"
+  "privacy-mode-dark privacy-mode dark 1440 920"
+  "privacy-mode-light privacy-mode light 1440 920"
   "delete-for-good-dark delete-for-good dark 1440 920"
   "delete-for-good-light delete-for-good light 1440 920"
   "search-dark search dark 1440 920"

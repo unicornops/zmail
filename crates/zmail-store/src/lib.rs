@@ -13080,6 +13080,10 @@ mod tests {
                 bell: false,
                 ..Default::default()
             },
+            privacy: zmail_core::preferences::PrivacyPreferences {
+                on: true,
+                start_on: false,
+            },
         };
         store
             .save_ui_preferences(&preferences)

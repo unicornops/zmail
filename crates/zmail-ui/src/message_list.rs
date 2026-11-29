@@ -117,6 +117,9 @@ pub(crate) struct MessageListState {
     pub(crate) selected_outbox_job_id: Option<i64>,
     /// Comfortable (three-line) or compact (one-line) rows.
     pub(crate) density: Density,
+    /// Privacy mode (ADR 0010): every row but the selected one hides its
+    /// details ([`MessageRow::hidden`]).
+    pub(crate) privacy_mode: bool,
     /// The multi-row selection (see `selection.rs`).
     pub(crate) selection: ListSelection,
     /// Every account's mailboxes, for Move to….
@@ -160,6 +163,7 @@ impl Default for MessageListState {
             outbox_jobs: Vec::new(),
             selected_outbox_job_id: None,
             density: Density::default(),
+            privacy_mode: false,
             selection: ListSelection::default(),
             mailboxes: Vec::new(),
             first_sync: false,
@@ -825,6 +829,7 @@ impl MessageListView {
                         name: account.name.clone(),
                         color: account.color,
                     });
+                let row = self.hide_unless_selected(row, thread_id);
 
                 // The hovered row shows quick actions for that row; the
                 // selection hooks act on the selection.
@@ -946,6 +951,7 @@ impl MessageListView {
                             color: account.color,
                         });
                 }
+                let row = self.hide_unless_selected(row, thread_id);
                 let quick_actions = (self.hovered_thread == Some(thread_id))
                     .then(|| self.quick_actions(thread_id, &row, cx));
                 // A hit says where it is, so it can be dragged to one of
@@ -1002,7 +1008,8 @@ impl MessageListView {
                 let draft_id = draft.id;
                 let row_id = draft_row_id(draft_id);
                 let is_selected = Some(draft_id) == self.state.selected_draft_id;
-                let row = MessageRow::draft(row_id.clone(), draft, &now, self.hour_cycle);
+                let row = MessageRow::draft(row_id.clone(), draft, &now, self.hour_cycle)
+                    .hidden_when(self.state.privacy_mode && !is_selected);
 
                 row_shell(row_id, is_selected, focused, density, colors)
                     .debug_selector(move || format!("draft-row-{draft_id}"))
@@ -1068,7 +1075,8 @@ impl MessageListView {
                             draft,
                             &now,
                             self.hour_cycle,
-                        );
+                        )
+                        .hidden_when(self.state.privacy_mode && !is_selected);
                         // A message waiting for a retry, or one that gave up,
                         // offers Retry now where the date goes; one refused
                         // for the account's sign-in offers Re-authenticate.
@@ -1427,6 +1435,16 @@ pub(crate) fn saved_keys_description(recipient: &str) -> String {
     format!(
         "When Zmail last sent to {recipient}, your Proton contact for them asked for encrypted mail. Now Zmail has no key to encrypt this message to, so it stopped sending rather than send it unencrypted. If the contact changed by mistake, fix it in the Proton Mail web app and send again. If you changed it on purpose, forget the keys Zmail saved for {recipient}: this message then goes as the contact says now, which may be unencrypted."
     )
+}
+
+impl MessageListView {
+    /// `row` as privacy mode draws it: hidden unless it is the selected
+    /// conversation. In a multi-row selection only the conversation the
+    /// selection moved to last (the one the reader would open) shows;
+    /// hovering never reveals one.
+    fn hide_unless_selected(&self, row: MessageRow, thread_id: i64) -> MessageRow {
+        row.hidden_when(self.state.privacy_mode && self.state.selected_thread_id != Some(thread_id))
+    }
 }
 
 fn thread_row_id(thread_id: i64) -> SharedString {

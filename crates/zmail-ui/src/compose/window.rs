@@ -265,7 +265,14 @@ impl ComposeWindow {
 impl Render for ComposeWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = ComponentTheme::get(cx);
-        let title = self.compose.read(cx).title(cx);
+        // Privacy mode (ADR 0010) keeps the subject out of the window
+        // title, which the taskbar, window switcher and screen-share
+        // picker show whatever is in front.
+        let title = if crate::privacy::is_on(cx) {
+            "New Message".to_owned()
+        } else {
+            self.compose.read(cx).title(cx)
+        };
         if title != self.window_title {
             window.set_window_title(&title);
             self.window_title = title;

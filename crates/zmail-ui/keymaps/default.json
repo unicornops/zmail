@@ -25,6 +25,7 @@
       "secondary-shift-n": "zmail::SyncAll",
       "secondary-shift-t": "zmail::ToggleTheme",
       "secondary-b": "zmail::ToggleSidebar",
+      "secondary-shift-p": "zmail::TogglePrivacyMode",
       "secondary-[": "zmail::GoBack",
       "alt-left": "zmail::GoBack",
       "tab": "zmail::FocusNextControl",

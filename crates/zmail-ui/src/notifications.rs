@@ -16,7 +16,8 @@
 //! It can also leave the sender and subject out
 //! ([`NotificationPreferences::show_content`]), for a lock screen or a
 //! shared screen: the notifier then says only "New mail" (or how many
-//! messages) and the account.
+//! messages) and the account. Privacy mode (ADR 0010) does the same
+//! whatever that choice is, for as long as it is on.
 //!
 //! [`NotificationPreferences::enabled`]: zmail_core::preferences::NotificationPreferences
 //! [`NotificationPreferences::show_content`]: zmail_core::preferences::NotificationPreferences
@@ -48,6 +49,9 @@ impl Global for NotificationTargets {}
 /// The user's notification choices, and the notifier they apply to.
 struct NotificationSettings {
     preferences: NotificationPreferences,
+    /// Privacy mode is on: the sender and subject stay out whatever the
+    /// preferences say.
+    privacy_mode: bool,
     /// The sync service's notifier: what it composes follows the
     /// preferences too.
     notifier: Arc<MailNotifier>,
@@ -84,6 +88,7 @@ pub(crate) fn start(cx: &mut App) -> Arc<MailNotifier> {
     let notifier = Arc::new(NewMailNotifier::with_sink(sink));
     cx.set_global(NotificationSettings {
         preferences: NotificationPreferences::default(),
+        privacy_mode: false,
         notifier: notifier.clone(),
     });
     cx.on_system_notification_response(open_clicked);
@@ -102,8 +107,26 @@ pub(crate) fn start(cx: &mut App) -> Arc<MailNotifier> {
 pub(crate) fn apply_preferences(preferences: NotificationPreferences, cx: &mut App) {
     if cx.has_global::<NotificationSettings>() {
         let settings = cx.global_mut::<NotificationSettings>();
-        settings.notifier.set_show_content(preferences.show_content);
         settings.preferences = preferences;
+        settings.apply();
+    }
+}
+
+/// Keeps the sender and subject out of notifications while privacy mode
+/// is on, and puts the saved choice back when it goes off.
+pub(crate) fn set_privacy_mode(on: bool, cx: &mut App) {
+    if cx.has_global::<NotificationSettings>() {
+        let settings = cx.global_mut::<NotificationSettings>();
+        settings.privacy_mode = on;
+        settings.apply();
+    }
+}
+
+impl NotificationSettings {
+    /// Tells the notifier whether to name the sender and subject.
+    fn apply(&self) {
+        self.notifier
+            .set_show_content(self.preferences.show_content && !self.privacy_mode);
     }
 }
 

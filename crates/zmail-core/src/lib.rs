@@ -7,6 +7,7 @@ pub mod identity_sync;
 pub mod key_change;
 pub mod participants;
 pub mod preferences;
+pub mod privacy;
 pub mod reauth;
 pub mod search;
 pub mod text;

@@ -33,8 +33,8 @@ use crate::actions::{
     HideOthers, Minimize, NewMessage, OpenSettings, Quit, Reply, ReplyAll, RetryOutbox,
     SaveAttachments, SaveDraft, SearchAllAccounts, SearchInAccount, SearchInFolder, Send, ShowAll,
     ShowBcc, ShowCc, ShowDrafts, ShowKeyboardShortcuts, ShowMail, ShowOutbox, SyncAccount, SyncAll,
-    ToggleCommandPalette, ToggleDensity, ToggleFlag, ToggleRead, ToggleSidebar, ToggleTheme, Undo,
-    Zoom,
+    ToggleCommandPalette, ToggleDensity, ToggleFlag, TogglePrivacyMode, ToggleRead, ToggleSidebar,
+    ToggleTheme, Undo, Zoom,
 };
 use crate::components::text_input;
 use crate::styles::{MenuPlacement, Platform, PlatformStyle};
@@ -276,6 +276,7 @@ impl MenuModel {
                 command("Back to List", GoBack),
                 command("Switch Light/Dark Theme", ToggleTheme),
                 command("Switch Comfortable/Compact Rows", ToggleDensity),
+                command("Privacy Mode On/Off", TogglePrivacyMode),
             ],
         });
 

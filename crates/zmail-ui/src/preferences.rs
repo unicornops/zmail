@@ -2,10 +2,10 @@
 //!
 //! The theme mode, the imported theme, the sidebar's collapsed state, the
 //! pane widths, the list density, the reading pane, motion, the text
-//! size, HTML mail as plain text and new-mail notifications are wired up
-//! here; background indexing is read by the sync service's indexer before
-//! each batch. The rest are stored by `zmail-store` and get
-//! wired as the views that use them land. The Settings window writes the
+//! size, HTML mail as plain text, new-mail notifications and privacy
+//! mode are wired up here; background indexing is read by the sync
+//! service's indexer before each batch. The rest are stored by
+//! `zmail-store` and get wired as the views that use them land. The Settings window writes the
 //! preferences to the store and then calls
 //! [`WorkspaceView::apply_preferences`].
 
@@ -15,7 +15,8 @@ use zmail_core::{
     preferences::{Density, MotionMode, PaneWidths, ReadingPanePosition, ThemeMode, UiPreferences},
 };
 
-use crate::actions::ToggleDensity;
+use crate::a11y::Politeness;
+use crate::actions::{ToggleDensity, TogglePrivacyMode};
 use crate::motion;
 use crate::styles::TextScale;
 
@@ -68,6 +69,7 @@ impl WorkspaceView {
         self.read_system_motion(cx);
         self.apply_text_size(cx);
         self.apply_mail_preferences(cx);
+        self.apply_privacy_preference(false, cx);
         if self.reading_pane != reading_pane {
             self.reading_pane_changed(window, cx);
         }
@@ -113,6 +115,62 @@ impl WorkspaceView {
         self.reader.update(cx, |reader, cx| {
             reader.set_html_as_text(preferences.html_as_text, cx)
         });
+    }
+
+    /// Applies the saved privacy mode (ADR 0010). At `startup` it is on
+    /// when it was on at the last change or Settings says to start in it,
+    /// and that is saved, so a later Settings change does not turn it off
+    /// again; afterwards it follows what Settings saved.
+    pub(crate) fn apply_privacy_preference(&mut self, startup: bool, cx: &mut Context<Self>) {
+        let privacy = match self.store.ui_preferences() {
+            Ok(preferences) => preferences.privacy,
+            Err(error) => {
+                self.store_error = Some(format!("Could not load the UI preferences: {error:#}"));
+                return;
+            }
+        };
+        let on = if startup {
+            privacy.starts_on()
+        } else {
+            privacy.on
+        };
+        if startup && on != privacy.on {
+            self.persist_privacy_mode(on);
+        }
+        if crate::privacy::set(on, cx) {
+            cx.notify();
+        }
+    }
+
+    /// Turns privacy mode on or off, saves it and says so.
+    pub(crate) fn toggle_privacy_mode(
+        &mut self,
+        _: &TogglePrivacyMode,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let on = !crate::privacy::is_on(cx);
+        crate::privacy::set(on, cx);
+        self.persist_privacy_mode(on);
+        self.announcer.announce(
+            if on {
+                "Privacy mode on: only the selected conversation shows"
+            } else {
+                "Privacy mode off"
+            },
+            Politeness::Polite,
+        );
+        crate::settings::preferences_changed(cx);
+        cx.notify();
+    }
+
+    /// Saves whether privacy mode is on.
+    fn persist_privacy_mode(&mut self, on: bool) {
+        if let Err(error) = self.store.update_ui_preferences(|preferences| {
+            preferences.privacy.on = on;
+        }) {
+            self.store_error = Some(format!("Could not save privacy mode: {error:#}"));
+        }
     }
 
     /// Turns animations on or off in every window for the saved motion

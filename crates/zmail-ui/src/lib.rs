@@ -35,6 +35,7 @@
 //! | `widgets` | `toolbar_button`, `input_card`, `empty_state`, `icon`, … |
 //! | `settings` | `SettingsWindow`: Accounts, Appearance, Keyboard, Privacy, Sending, About & Diagnostics |
 //! | `notifications` | new-mail notifications through GPUI; a click opens the conversation |
+//! | `privacy` | privacy mode (ADR 0010): the app-wide switch the list, compose windows, recipient fields and notifications follow |
 //! | `store_unlock` | unlocking the encrypted store before the workspace: the "Encrypting your mail" progress window and the keychain and lost-key screens |
 //! | `open_urls` | `mailto:` links from the system's open-URL event and from a second launch: a compose window each, held until the store is unlocked |
 
@@ -89,6 +90,7 @@ pub use open_urls::{UrlReceiver, UrlSender, url_channel};
 mod outbox_detail;
 mod pane;
 mod preferences;
+mod privacy;
 mod reader;
 mod refusals;
 mod search;

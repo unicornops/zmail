@@ -1,5 +1,5 @@
-//! The shell's toolbar: sidebar toggle, Compose, search and the sync
-//! indicator.
+//! The shell's toolbar: sidebar toggle, Compose, search, the privacy mode
+//! switch and the sync indicator.
 //!
 //! [`Toolbar`] is bare content (no background, border or fixed height):
 //! it sits inside the window's title bar (`components::title_bar`), which
@@ -28,7 +28,7 @@ use zmail_core::{
 
 use super::WorkspaceView;
 use crate::a11y::AccessibleExt;
-use crate::actions::{NewMessage, SyncAll, ToggleSidebar};
+use crate::actions::{NewMessage, SyncAll, TogglePrivacyMode, ToggleSidebar};
 use crate::components::{Button, IconButton, TextInput};
 use crate::pane::dispatch_from;
 use crate::styles::{SEARCH_FIELD_MAX_WIDTH, SEARCH_FIELD_MIN_WIDTH, UiColors};
@@ -41,12 +41,13 @@ impl WorkspaceView {
     pub(crate) fn render_toolbar(
         &self,
         _colors: &UiColors,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
         Toolbar {
             focus_handle: self.focus_handle.clone(),
             search: self.search_query.clone(),
             sidebar_shown: self.sidebar_shown(),
+            privacy_mode: crate::privacy::is_on(cx),
             sync: sync_indicator(&self.accounts, Stamp::now()),
         }
     }
@@ -60,6 +61,9 @@ pub(crate) struct Toolbar {
     search: Entity<TextInput>,
     /// Whether the sidebar is showing, for the toggle's label.
     sidebar_shown: bool,
+    /// Privacy mode is on: the switch says so in words, so it is not left
+    /// on (or off) by mistake.
+    privacy_mode: bool,
     /// The sync indicator, or `None` with no accounts.
     sync: Option<SyncIndicator>,
 }
@@ -131,8 +135,15 @@ impl RenderOnce for Toolbar {
                             .child(self.search),
                     ),
             )
-            // ---- Trailing: sync indicator ---------------------------------
-            // The title bar puts the app-menu button after it.
+            // ---- Trailing: privacy mode and the sync indicator ------------
+            // The title bar puts the app-menu button after them.
+            .child(
+                div()
+                    .debug_selector(|| "toolbar-privacy".into())
+                    .flex_none()
+                    .occlude()
+                    .child(privacy_switch(self.privacy_mode, &self.focus_handle)),
+            )
             .when_some(self.sync, |this, sync| {
                 this.child(
                     div()
@@ -147,6 +158,32 @@ impl RenderOnce for Toolbar {
                         ),
                 )
             })
+    }
+}
+
+/// What privacy mode's switch says: its words while the mode is on, and
+/// its name, tooltip and shortcut either way.
+pub(crate) const PRIVACY_ON_LABEL: &str = "Privacy Mode";
+pub(crate) const PRIVACY_ON_TOOLTIP: &str =
+    "Privacy mode is on: only the selected conversation shows. Click to show every conversation";
+pub(crate) const PRIVACY_OFF_LABEL: &str = "Turn privacy mode on";
+
+/// The privacy mode switch (ADR 0010): a labelled, highlighted button
+/// while the mode is on, an icon button while it is off.
+fn privacy_switch(on: bool, focus_handle: &FocusHandle) -> gpui::AnyElement {
+    if on {
+        Button::new("toolbar-privacy", PRIVACY_ON_LABEL)
+            .icon("eye-off")
+            .selected(true)
+            .tooltip(PRIVACY_ON_TOOLTIP)
+            .shortcut("secondary-shift-p")
+            .on_click(dispatch_from(focus_handle, TogglePrivacyMode))
+            .into_any_element()
+    } else {
+        IconButton::new("toolbar-privacy", "eye-off", PRIVACY_OFF_LABEL)
+            .shortcut("secondary-shift-p")
+            .on_click(dispatch_from(focus_handle, TogglePrivacyMode))
+            .into_any_element()
     }
 }
 
