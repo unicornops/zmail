@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.47.1](https://github.com/unicornops/zmail/compare/v0.47.0...v0.47.1) (2026-11-29)
+
+
+### Bug Fixes
+
+* **deps:** Bump the cargo-minor-and-patch group across 1 directory with 5 updates ([#564](https://github.com/unicornops/zmail/issues/564)) ([874a17e](https://github.com/unicornops/zmail/commit/874a17e22c5babbc015cdc9e05ff2c3140fdd80c))
+
 ## [0.47.0](https://github.com/unicornops/zmail/compare/v0.46.0...v0.47.0) (2026-11-29)
 
 
