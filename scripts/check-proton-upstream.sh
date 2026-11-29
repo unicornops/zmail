@@ -21,8 +21,10 @@ set -euo pipefail
 #      (gh api repos/ProtonMail/{repo}/compare/{pin}...{new}) and intersects
 #      the changed files with the manifest,
 #   4. diffs Bridge's SPKI pins (internal/dialer/dialer_pinning.go) between
-#      the two commits, and against the local port of that file when the
-#      manifest lists one.
+#      the two commits, and against each local port of that file that holds
+#      the pins as pin-sha256="..." lines (crates/zmail-proton-api/src/pins.txt;
+#      a port without such lines, such as the verifier code in pinning.rs, is
+#      not compared).
 #
 # It never changes the repository and never opens pull requests. It writes
 # an issue body to $ISSUE_BODY_FILE (default: a temp file) and, when
@@ -262,36 +264,49 @@ with open(os.path.join(work, "repos.tsv"), encoding="utf-8") as f:
             status = g.read().strip()
         repos.append((repo, pin, release, new, new_label, status, files))
 
+PIN_LINE = re.compile(r'pin-sha256="([A-Za-z0-9+/]{43}=)"')
+
 def spki(path):
     with open(path, encoding="utf-8") as f:
-        return re.findall(r'pin-sha256="([A-Za-z0-9+/]{43}=)"', f.read())
+        return PIN_LINE.findall(f.read())
 
 old_pins, new_pins = spki(os.path.join(work, "spki-old.go")), spki(os.path.join(work, "spki-new.go"))
 added = [p for p in new_pins if p not in old_pins]
 removed = [p for p in old_pins if p not in new_pins]
 
-# The local port of the pinning file, if the manifest names one.
+# The local ports of the pinning file, if the manifest names any. Only a
+# port that holds `pin-sha256="..."` lines is a copy of the pin list; one
+# without (the verifier code, whose tests quote pins in Rust strings) is
+# not compared.
 local_pins_note = []
 local_mismatch = False
-for port in ports:
-    if port["repo"] == "proton-bridge" and port["upstream"] == pinning_file:
-        local = os.path.join(local_root, port["local"])
-        if not os.path.isfile(local):
-            local_pins_note.append(f"- `{port['local']}` (the manifest's port of `{pinning_file}`) does not exist.")
-            continue
-        text = open(local, encoding="utf-8").read()
-        ours = set(re.findall(r"[A-Za-z0-9+/]{43}=", text))
-        missing = [p for p in new_pins if p not in ours]
-        extra = sorted(ours - set(new_pins))
-        local_mismatch = local_mismatch or bool(missing or extra)
-        if missing:
-            local_pins_note.append(f"- `{port['local']}` lacks {len(missing)} of Bridge {bridge_tag}'s pins: "
-                                   + ", ".join(f"`{p}`" for p in missing))
-        if extra:
-            local_pins_note.append(f"- `{port['local']}` has {len(extra)} pin(s) Bridge {bridge_tag} no longer lists: "
-                                   + ", ".join(f"`{p}`" for p in extra))
-        if not missing and not extra:
-            local_pins_note.append(f"- `{port['local']}` matches Bridge {bridge_tag}'s pins.")
+pin_ports = [p for p in ports if p["repo"] == "proton-bridge" and p["upstream"] == pinning_file]
+pin_lists = 0
+for port in pin_ports:
+    local = os.path.join(local_root, port["local"])
+    if not os.path.isfile(local):
+        local_pins_note.append(f"- `{port['local']}` (the manifest's port of `{pinning_file}`) does not exist.")
+        continue
+    text = open(local, encoding="utf-8").read()
+    ours = set(PIN_LINE.findall(text))
+    if not ours:
+        local_pins_note.append(f'- `{port["local"]}` holds no `pin-sha256="..."` lines, so it is not compared.')
+        continue
+    pin_lists += 1
+    missing = [p for p in new_pins if p not in ours]
+    extra = sorted(ours - set(new_pins))
+    local_mismatch = local_mismatch or bool(missing or extra)
+    if missing:
+        local_pins_note.append(f"- `{port['local']}` lacks {len(missing)} of Bridge {bridge_tag}'s pins: "
+                               + ", ".join(f"`{p}`" for p in missing))
+    if extra:
+        local_pins_note.append(f"- `{port['local']}` has {len(extra)} pin(s) Bridge {bridge_tag} no longer lists: "
+                               + ", ".join(f"`{p}`" for p in extra))
+    if not missing and not extra:
+        local_pins_note.append(f"- `{port['local']}` matches Bridge {bridge_tag}'s pins.")
+if pin_ports and pin_lists == 0:
+    local_mismatch = True
+    local_pins_note.append(f"- No local port of `{pinning_file}` holds its pins as `pin-sha256=\"...\"` lines.")
 
 moved = [r for r in repos if r[5] not in ("identical", "behind")]
 touched_total = 0

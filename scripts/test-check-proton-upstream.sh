@@ -75,10 +75,10 @@ api_compare="https://github.com/ProtonMail/go-proton-api/compare/$(printf '3%.0s
 run moved proton-moved.md local-stale
 expect_status moved 0
 expect_output moved updated true
-expect_output moved touched 5
+expect_output moved touched 6
 expect_output moved spki_changed true
 expect_output moved bridge_tag v3.28.0
-expect_output moved title "Proton upstream: Bridge v3.28.0, 5 ported file(s) changed, SPKI pins changed"
+expect_output moved title "Proton upstream: Bridge v3.28.0, 6 ported file(s) changed, SPKI pins changed"
 expect_in moved md "<!-- proton-upstream-check -->"
 expect_in moved md "[\`internal/events/user.go\`](${bridge_compare}#diff-$(anchor internal/events/user.go)) | modified | \`crates/zmail-proton/src/events.rs\` |"
 expect_in moved md "[\`internal/events/user_test.go\`](${bridge_compare}#diff-$(anchor internal/events/user_test.go)) | added |"
@@ -96,14 +96,19 @@ expect_in moved md "### gopenpgp"
 expect_in moved md "Up to date at [\`777777777777\`]"
 expect_in moved md "- added \`Dddddddddddddddddddddddddddddddddddddddddd0=\`"
 expect_in moved md "- removed \`AfMENBVvOS8MnISprtvyPsjKlPooqh8nMB/pvCrpJpw=\`"
-expect_in moved md "\`crates/zmail-proton-api/src/pinning.rs\` lacks 1 of Bridge v3.28.0's pins: \`Dddddddddddddddddddddddddddddddddddddddddd0=\`"
-expect_in moved md "has 1 pin(s) Bridge v3.28.0 no longer lists: \`AfMENBVvOS8MnISprtvyPsjKlPooqh8nMB/pvCrpJpw=\`"
+expect_in moved md "\`crates/zmail-proton-api/src/pins.txt\` lacks 1 of Bridge v3.28.0's pins: \`Dddddddddddddddddddddddddddddddddddddddddd0=\`"
+expect_in moved md "\`crates/zmail-proton-api/src/pins.txt\` has 1 pin(s) Bridge v3.28.0 no longer lists: \`AfMENBVvOS8MnISprtvyPsjKlPooqh8nMB/pvCrpJpw=\`"
+# A code port of the pin file (its test strings hold pins) is not a copy of
+# the pin list and is never compared with it.
+expect_in moved md "\`crates/zmail-proton-api/src/pinning.rs\` holds no \`pin-sha256=\"...\"\` lines, so it is not compared."
+expect_not_in moved md "\`crates/zmail-proton-api/src/pinning.rs\` lacks"
+expect_not_in moved md "w8Iej+c8CZbEzpfZigKNhMQF1/ZM9EOLj7sR10YYCMM="
 expect_in moved log "ProtonMail/not-a-dependency is pinned but Bridge v3.28.0's go.mod does not require it; skipped."
 
 # An explicit tag gives the same result as releases/latest.
 run tagged proton-moved.md local-stale v3.28.0
 expect_status tagged 0
-expect_output tagged touched 5
+expect_output tagged touched 6
 
 # Every pin current and the local SPKI pins matching: nothing to report.
 run current proton-current.md local-current
@@ -119,6 +124,12 @@ expect_status stale-pins 0
 expect_output stale-pins updated true
 expect_output stale-pins touched 0
 expect_in stale-pins md "are current, but zmail's SPKI pins differ from Bridge's"
+
+# Pins current but no local port holds the pin list: worth an issue too.
+run no-list proton-current.md local-no-list
+expect_status no-list 0
+expect_output no-list updated true
+expect_in no-list md "No local port of \`internal/dialer/dialer_pinning.go\` holds its pins"
 
 # Malformed input fails loudly.
 run bad-row proton-bad-row.md local-current

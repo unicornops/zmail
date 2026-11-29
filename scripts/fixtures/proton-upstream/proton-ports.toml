@@ -18,6 +18,11 @@ local = "crates/zmail-proton/src/mailbox.rs"
 [[port]]
 repo = "proton-bridge"
 upstream = "internal/dialer/dialer_pinning.go"
+local = "crates/zmail-proton-api/src/pins.txt"
+
+[[port]]
+repo = "proton-bridge"
+upstream = "internal/dialer/dialer_pinning.go"
 local = "crates/zmail-proton-api/src/pinning.rs"
 
 [[port]]
