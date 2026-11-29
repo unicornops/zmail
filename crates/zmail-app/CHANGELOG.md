@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.50.0](https://github.com/unicornops/zmail/compare/v0.49.4...v0.50.0) (2026-11-29)
+
+
+### Features
+
+* **security:** show the mail server's SPF, DKIM and DMARC checks in the sender banner ([#599](https://github.com/unicornops/zmail/issues/599)) ([23fbcb4](https://github.com/unicornops/zmail/commit/23fbcb4a819fc481c5e0a93534200bfd2f1a65ff))
+
 ## [0.49.4](https://github.com/unicornops/zmail/compare/v0.49.3...v0.49.4) (2026-11-29)
 
 
