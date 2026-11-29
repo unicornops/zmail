@@ -27,9 +27,9 @@
 # Email/query, an interrupted send's copies since None
 {"methodCalls":[["Email/query",{"accountId":"a1","limit":250,"position":250,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
 # Email/get, the sync
-{"methodCalls":[["Email/get",{"accountId":"a1","fetchAllBodyValues":true,"ids":["e1","e2"],"properties":["id","threadId","mailboxIds","keywords","from","replyTo","to","subject","preview","hasAttachment","attachments","bodyValues","textBody","htmlBody","receivedAt","messageId","inReplyTo","references","cc","header:Delivered-To:all","header:X-Original-To:all"]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
+{"methodCalls":[["Email/get",{"accountId":"a1","fetchAllBodyValues":true,"ids":["e1","e2"],"properties":["id","threadId","mailboxIds","keywords","from","replyTo","to","subject","preview","hasAttachment","attachments","bodyValues","textBody","htmlBody","receivedAt","messageId","inReplyTo","references","cc","header:Delivered-To:all","header:X-Original-To:all","header:Authentication-Results:all"]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
 # Email/get, the header backfill
-{"methodCalls":[["Email/get",{"accountId":"a1","ids":["e1","e2"],"properties":["id","messageId","inReplyTo","references","cc","header:Delivered-To:all","header:X-Original-To:all"]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
+{"methodCalls":[["Email/get",{"accountId":"a1","ids":["e1","e2"],"properties":["id","messageId","inReplyTo","references","cc","header:Delivered-To:all","header:X-Original-To:all","header:Authentication-Results:all"]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
 # Email/get, the light fetch after a change
 {"methodCalls":[["Email/get",{"accountId":"a1","ids":["e1","e2"],"properties":["id","threadId","mailboxIds","keywords","hasAttachment"]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
 # Email/get, an interrupted send's copies

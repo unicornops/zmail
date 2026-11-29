@@ -1496,7 +1496,9 @@ pub struct ThreadMessage {
     /// Whether the source HTML referenced remote content that remains blocked.
     pub has_remote_content: bool,
     /// Whether the user chose to always load remote content from this
-    /// message's sender (per account; ADR 0006).
+    /// message's sender (per account; ADR 0006) and the user's mail
+    /// server confirmed this message is from the sender's domain (#139):
+    /// the choice applies to such mail only.
     pub remote_content_sender_allowed: bool,
     /// Whether the user marked this message's sender-safety warning as
     /// "Looks safe", so the reader no longer shows it.

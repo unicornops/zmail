@@ -250,6 +250,9 @@ fn a_failed_sender_check_is_warned_about_with_its_evidence() {
         ),
         "{screen}"
     );
-    assert!(screen.contains("Sender checks: SPF fail, DMARC fail"), "{screen}");
+    assert!(
+        screen.contains("Sender checks: SPF fail, DMARC fail"),
+        "{screen}"
+    );
     assert!(screen.contains("Checked by: mx.work.example"), "{screen}");
 }

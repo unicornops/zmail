@@ -1912,7 +1912,8 @@ fn received_seconds(date: &UtcDate) -> Option<i64> {
 }
 
 /// The `Email/get` properties [`email_headers`] reads: the threading ids,
-/// Cc, and the raw `Delivered-To` and `X-Original-To` header fields.
+/// Cc, and the raw `Delivered-To`, `X-Original-To` and
+/// `Authentication-Results` header fields.
 fn header_properties() -> Vec<EmailProperty> {
     vec![
         EmailProperty::MessageId,
@@ -1921,11 +1922,15 @@ fn header_properties() -> Vec<EmailProperty> {
         EmailProperty::Cc,
         HeaderProperty::raw(DELIVERED_TO).all().into(),
         HeaderProperty::raw(ORIGINAL_TO).all().into(),
+        HeaderProperty::raw(AUTHENTICATION_RESULTS).all().into(),
     ]
 }
 
 const DELIVERED_TO: &str = "Delivered-To";
 const ORIGINAL_TO: &str = "X-Original-To";
+/// Every copy, in the order the message has them (RFC 8621 section
+/// 4.1.3), so the first is the topmost: the receiving server's.
+const AUTHENTICATION_RESULTS: &str = "Authentication-Results";
 
 /// The headers a reply is worked out from, from an email fetched with
 /// [`header_properties`].
@@ -1961,7 +1966,11 @@ fn email_headers(email: &EmailRecord) -> MessageHeaders {
             value => value,
         },
         delivered_to,
-        authentication_results: None,
+        authentication_results: zmail_core::threading::topmost_authentication_results(
+            email
+                .header_all::<AsRaw>(AUTHENTICATION_RESULTS)
+                .unwrap_or_default(),
+        ),
     }
 }
 

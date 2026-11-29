@@ -17,6 +17,7 @@ headers: [
             delivered_to: [
                 "jmap@localhost",
             ],
+            authentication_results: None,
         },
     ),
     (
@@ -32,6 +33,7 @@ headers: [
             delivered_to: [
                 "jmap@localhost",
             ],
+            authentication_results: None,
         },
     ),
     (
@@ -47,6 +49,7 @@ headers: [
             delivered_to: [
                 "jmap@localhost",
             ],
+            authentication_results: None,
         },
     ),
 ]

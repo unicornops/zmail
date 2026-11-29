@@ -1,0 +1,2 @@
+mx.example.net; dmarc=pass header.from=müller.example
+evil.example; dmarc=pass header.from=example.com

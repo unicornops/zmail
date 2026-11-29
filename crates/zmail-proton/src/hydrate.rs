@@ -155,8 +155,13 @@ async fn download_within(
 /// The headers of a rebuilt Proton message as the store keeps them:
 /// without the message's own internal id in References
 /// ([`drop_own_reference`]) and without `Authentication-Results`.
+///
+/// Proton's servers check the sender, but its header holds what they or
+/// the sender wrote, not a server the account names, and Bridge does not
+/// say which is which: no result is shown rather than a borrowed one.
 fn settle_headers(headers: &mut MessageHeaders, message_id: &str) {
     drop_own_reference(headers, message_id);
+    headers.authentication_results = None;
 }
 
 /// Bridge adds the message's own internal ID to the References it builds

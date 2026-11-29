@@ -56,8 +56,9 @@ pub const MAX_AUTHENTICATION_RESULTS_LEN: usize = 16 * 1024;
 pub fn topmost_authentication_results<S: AsRef<str>>(
     values: impl IntoIterator<Item = S>,
 ) -> Option<String> {
-    let _ = values;
-    None
+    let first = values.into_iter().next()?;
+    let value = first.as_ref().trim();
+    (!value.is_empty() && value.len() <= MAX_AUTHENTICATION_RESULTS_LEN).then(|| value.to_owned())
 }
 
 /// How many ids a reply's References keeps: the conversation's first

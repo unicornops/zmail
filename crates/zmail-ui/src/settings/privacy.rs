@@ -8,16 +8,18 @@
 //!
 //! Remote content is blocked until the user allows it on a message
 //! (ADR 0006): "Load remote content" for that message until Zmail quits,
-//! or "Always for this sender", stored per account and address. The row
-//! says so, and below it the always-allowed senders are listed from the
+//! or "Always for this sender", stored per account and address, which
+//! applies only to mail the user's mail server confirms is from that
+//! sender's domain (#139, `zmail_security::authentication_results`). The
+//! row says so, and below it the always-allowed senders are listed from the
 //! store, each with Remove, which blocks that sender's remote content
 //! again (as "Block" on one of their messages does).
 //!
 //! Sender warnings have two levels (`UiPreferences::sender_warnings`):
 //! Standard shows every warning; Fewer warnings leaves out the
 //! informational one for a Reply-To on another part of the sender's own
-//! domain. Warnings about lookalike senders and unrelated Reply-To domains
-//! always show.
+//! domain. Warnings about lookalike senders, a failed sender check and
+//! unrelated Reply-To domains always show.
 
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, IntoElement, Render, Role, SharedString,
@@ -53,7 +55,7 @@ pub(crate) const REMOTE_CONTENT_BADGE: &str = "Blocked until you allow it";
 /// The heading over the always-allowed senders.
 pub(crate) const ALLOWED_SENDERS_HEADING: &str = "Senders you always load";
 /// What the list is, under its heading.
-const ALLOWED_SENDERS_NOTE: &str = "Remote content in mail from these addresses loads without asking. Remove one to block it again.";
+const ALLOWED_SENDERS_NOTE: &str = "Remote content in mail from these addresses loads without asking, when your mail server confirms the mail is from them. Remove one to block it again.";
 /// The list's empty state.
 pub(crate) const NO_ALLOWED_SENDERS: &str =
     "None yet. Choose Always for this sender on a message's remote-content notice to add one.";
@@ -371,7 +373,7 @@ impl Render for PrivacySettings {
             .child(setting_row(
                 "Remote content",
                 Some(
-                    "Images and other files a message loads from the web can tell the sender when and where you read it. Zmail blocks them and says so above the message. Load remote content shows them in that message until Zmail quits; Always for this sender loads them in every message from that address."
+                    "Images and other files a message loads from the web can tell the sender when and where you read it. Zmail blocks them and says so above the message. Load remote content shows them in that message until Zmail quits; Always for this sender loads them in every message from that address that your mail server confirms is from them."
                         .into(),
                 ),
                 Badge::label(REMOTE_CONTENT_BADGE).tone(BadgeTone::Neutral),
@@ -380,7 +382,7 @@ impl Render for PrivacySettings {
             .child(setting_row(
                 "Sender warnings",
                 Some(
-                    "A banner warns when a sender's domain imitates a well-known one, or when replies would go to a different domain. Fewer Warnings leaves out the note for replies that go to another part of the sender's own domain; the other warnings always show."
+                    "A banner warns when a sender's domain imitates a well-known one, when your mail server's sender check (DMARC) failed, or when replies would go to a different domain. Fewer Warnings leaves out the note for replies that go to another part of the sender's own domain; the other warnings always show."
                         .into(),
                 ),
                 self.sender_warnings.clone(),

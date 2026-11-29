@@ -81,6 +81,7 @@ JmapSync {
                                     delivered_to: [
                                         "jmap@localhost",
                                     ],
+                                    authentication_results: None,
                                 },
                             },
                         ],
@@ -126,6 +127,7 @@ JmapSync {
                                     delivered_to: [
                                         "jmap@localhost",
                                     ],
+                                    authentication_results: None,
                                 },
                             },
                         ],
@@ -169,6 +171,7 @@ JmapSync {
                                     delivered_to: [
                                         "jmap@localhost",
                                     ],
+                                    authentication_results: None,
                                 },
                             },
                         ],

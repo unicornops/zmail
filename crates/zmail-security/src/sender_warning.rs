@@ -1,10 +1,11 @@
 //! What a sender-safety warning says (#108), for both frontends: the
 //! desktop app's reader banner and the terminal's Message Text show the
-//! same title, sentence and evidence from [`analyze_sender_identity`].
+//! same title, sentence and evidence from [`analyze_message_sender`].
 //!
 //! | Finding | Tier |
 //! |---|---|
 //! | The From domain imitates a well-known domain (look-alike letters from any alphabet included) | Danger |
+//! | The user's mail server says DMARC failed (its topmost `Authentication-Results`, [`crate::authentication_results`]) | Caution |
 //! | The display name shows an address or website on another domain | Caution |
 //! | The From domain mixes alphabets in one label (Latin and Cyrillic, say) | Caution |
 //! | Reply-To is on an unrelated domain | Caution |
@@ -13,7 +14,10 @@
 //! | The From domain is written with international letters | Info |
 //!
 //! One banner shows, at the highest tier, worded after the first finding
-//! of that tier in this table; its evidence lists every finding's.
+//! of that tier in this table; its evidence lists every finding's, and
+//! the server's SPF, DKIM and DMARC results when the message has a
+//! trusted `Authentication-Results`. A pass never lowers the tier or
+//! shows a banner of its own.
 //!
 //! "Looks safe" hides the warning for that message only (stored with the
 //! message, `LocalStore::dismiss_sender_warning`). With the sender
@@ -27,15 +31,13 @@ use zmail_core::{
     preferences::SenderWarnings,
 };
 
-use crate::sender_safety::{
-    SafetyTier, SenderSafetyReport, analyze_message_sender, analyze_sender_identity,
-};
+use crate::sender_safety::{SafetyTier, SenderSafetyReport, analyze_message_sender};
 
 /// Whether `message`'s sender warrants a warning above Info (a look-alike
 /// domain, or a Reply-To elsewhere), whatever the warning level setting
 /// and even after "Looks safe": such a sender is never trusted for good.
 pub fn sender_is_suspect(message: &ThreadMessage) -> bool {
-    analyze_sender_identity(&message.sender, message.reply_to.as_deref())
+    report(message)
         .tier()
         .is_some_and(|tier| tier > SafetyTier::Info)
 }
@@ -44,8 +46,20 @@ pub fn sender_is_suspect(message: &ThreadMessage) -> bool {
 /// From domain ([`crate::authentication_results::sender_confirmed`]):
 /// what "Always load remote content for this sender" needs.
 pub fn sender_confirmed(message: &ThreadMessage) -> bool {
-    let _ = message;
-    false
+    crate::authentication_results::sender_confirmed(
+        &message.sender,
+        message.headers.authentication_results.as_deref(),
+    )
+}
+
+/// The sender-safety report of `message`, with its stored
+/// `Authentication-Results`.
+fn report(message: &ThreadMessage) -> SenderSafetyReport {
+    analyze_message_sender(
+        &message.sender,
+        message.reply_to.as_deref(),
+        message.headers.authentication_results.as_deref(),
+    )
 }
 
 /// What a sender-safety banner says: its tier, title, sentence and the
@@ -69,7 +83,7 @@ pub fn sender_warning(message: &ThreadMessage, level: SenderWarnings) -> Option<
     if message.sender_warning_dismissed {
         return None;
     }
-    let report = analyze_sender_identity(&message.sender, message.reply_to.as_deref());
+    let report = report(message);
     describe(&report, &message.sender, message.reply_to.as_deref())
         .filter(|warning| shows(warning.tier, level))
 }
@@ -117,7 +131,14 @@ fn describe(
             )
         }
         SafetyTier::Caution => {
-            if let Some(shown) = &report.name_shows {
+            if report.sender_check_failed() {
+                (
+                    "Sender check failed",
+                    format!(
+                        "Your mail server could not confirm that this message is from {from_domain}."
+                    ),
+                )
+            } else if let Some(shown) = &report.name_shows {
                 (
                     "Name shows another address",
                     format!(
@@ -188,6 +209,12 @@ fn describe(
     {
         details.push(("Replies go to (Reply-To)", addresses));
     }
+    if let Some(checks) = &report.sender_checks
+        && let Some(summary) = checks.summary()
+    {
+        details.push(("Sender checks", summary));
+        details.push(("Checked by", checks.checked_by.clone()));
+    }
     Some(SenderWarning {
         tier,
         title,
@@ -199,6 +226,7 @@ fn describe(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sender_safety::analyze_sender_identity;
 
     #[test]
     fn fewer_warnings_leaves_out_info_only() {
@@ -242,7 +270,10 @@ mod tests {
             warning.details,
             vec![
                 ("From", "alerts@bank.example".to_owned()),
-                ("Sender checks", "SPF fail, DKIM none, DMARC fail".to_owned()),
+                (
+                    "Sender checks",
+                    "SPF fail, DKIM none, DMARC fail".to_owned()
+                ),
                 ("Checked by", "mx.example.net".to_owned()),
             ]
         );
@@ -276,11 +307,10 @@ mod tests {
         )
         .expect("flagged");
         assert_eq!(warning.title, "Sender check failed");
-        assert!(
-            warning
-                .details
-                .contains(&("Replies go to (Reply-To)", "collect@evil.example".to_owned()))
-        );
+        assert!(warning.details.contains(&(
+            "Replies go to (Reply-To)",
+            "collect@evil.example".to_owned()
+        )));
 
         // A pass alone shows no banner; an unreadable field changes nothing.
         assert_eq!(

@@ -20,6 +20,8 @@ libfuzzer-sys = "0.4.13"
 # zmail's own parsing path: hydrated_body_from_rfc822 and its BlobStore.
 zmail-core = { path = "../crates/zmail-core" }
 zmail-imap = { path = "../crates/zmail-imap" }
+# The Authentication-Results reader.
+zmail-security = { path = "../crates/zmail-security" }
 # The versions in the app's Cargo.lock (the fuzz workflow keeps them in step).
 mail-parser = "1.0.1"
 encodify = "1.0.2"
@@ -37,6 +39,13 @@ bench = false
 [[bin]]
 name = "encodify_decoders"
 path = "fuzz_targets/encodify_decoders.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "authentication_results"
+path = "fuzz_targets/authentication_results.rs"
 test = false
 doc = false
 bench = false

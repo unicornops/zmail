@@ -163,15 +163,297 @@ impl SenderChecks {
     /// The checks as the banner's evidence shows them ("SPF pass, DKIM
     /// pass, DMARC fail"), or `None` when the field has none of the three.
     pub fn summary(&self) -> Option<String> {
-        let _ = self;
-        None
+        let checks: Vec<String> = [
+            ("SPF", &self.spf),
+            ("DKIM", &self.dkim),
+            ("DMARC", &self.dmarc),
+        ]
+        .into_iter()
+        .filter(|(_, results)| !results.is_empty())
+        .map(|(label, results)| format!("{label} {}", results.join("/")))
+        .collect();
+        (!checks.is_empty()).then(|| checks.join(", "))
     }
 }
 
 /// Parses one `Authentication-Results` value (what follows the colon).
 pub fn parse(value: &str) -> Result<AuthenticationResults, ParseError> {
-    let _ = value;
-    Err(ParseError::Malformed)
+    if value.len() > MAX_AUTHENTICATION_RESULTS_LEN {
+        return Err(ParseError::TooLong);
+    }
+    if value
+        .chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\r' | '\n'))
+    {
+        return Err(ParseError::ControlCharacter);
+    }
+    let mut cursor = Cursor { text: value, at: 0 };
+    cursor.skip_cfws()?;
+    let authserv_id = if cursor.peek() == Some(b'"') {
+        cursor.quoted()?
+    } else {
+        cursor.token().to_owned()
+    };
+    if authserv_id.trim().is_empty() {
+        return Err(ParseError::MissingAuthservId);
+    }
+    cursor.skip_cfws()?;
+    if cursor.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+        let version = cursor.take_while(|byte| byte.is_ascii_digit());
+        if version != "1" {
+            return Err(ParseError::UnsupportedVersion);
+        }
+    }
+
+    let mut results = Vec::new();
+    let mut no_result = false;
+    loop {
+        cursor.skip_cfws()?;
+        match cursor.peek() {
+            None => break,
+            Some(b';') => cursor.at += 1,
+            Some(_) => return Err(ParseError::Malformed),
+        }
+        cursor.skip_cfws()?;
+        if cursor.peek().is_none() {
+            // A trailing `;`.
+            break;
+        }
+        if no_result {
+            return Err(ParseError::Malformed);
+        }
+        let method = cursor.keyword()?;
+        cursor.skip_cfws()?;
+        if method == "none" && !matches!(cursor.peek(), Some(b'=' | b'/')) {
+            // `none` stands alone: no checks were done.
+            if !results.is_empty() {
+                return Err(ParseError::Malformed);
+            }
+            no_result = true;
+            continue;
+        }
+        if cursor.peek() == Some(b'/') {
+            cursor.at += 1;
+            cursor.skip_cfws()?;
+            if cursor.take_while(|byte| byte.is_ascii_digit()).is_empty() {
+                return Err(ParseError::Malformed);
+            }
+            cursor.skip_cfws()?;
+        }
+        cursor.expect(b'=')?;
+        cursor.skip_cfws()?;
+        let result = cursor.keyword()?;
+        let mut reason = None;
+        let mut properties = Vec::new();
+        loop {
+            cursor.skip_cfws()?;
+            if matches!(cursor.peek(), None | Some(b';')) {
+                break;
+            }
+            let key = cursor.keyword()?;
+            cursor.skip_cfws()?;
+            match cursor.peek() {
+                Some(b'.') => {
+                    cursor.at += 1;
+                    cursor.skip_cfws()?;
+                    let name = cursor.keyword()?;
+                    cursor.skip_cfws()?;
+                    cursor.expect(b'=')?;
+                    let value = cursor.property_value()?;
+                    if properties.len() == MAX_PROPERTIES {
+                        return Err(ParseError::TooMany);
+                    }
+                    properties.push(Property {
+                        ptype: key,
+                        name,
+                        value,
+                    });
+                }
+                Some(b'=') => {
+                    // `reason=`, or a key without a property type
+                    // (`action=none`), which is skipped.
+                    cursor.at += 1;
+                    let value = cursor.property_value()?;
+                    if key == "reason" && reason.is_none() {
+                        reason = Some(value);
+                    }
+                }
+                _ => return Err(ParseError::Malformed),
+            }
+        }
+        if results.len() == MAX_RESULTS {
+            return Err(ParseError::TooMany);
+        }
+        results.push(MethodResult {
+            method,
+            result,
+            reason,
+            properties,
+        });
+    }
+    if results.is_empty() && !no_result {
+        return Err(ParseError::Malformed);
+    }
+    Ok(AuthenticationResults {
+        authserv_id,
+        results,
+    })
+}
+
+/// A position in the value being parsed. It only ever stops on an ASCII
+/// byte or at the end, so slicing the text there is always on a character
+/// boundary.
+struct Cursor<'a> {
+    text: &'a str,
+    at: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.text.as_bytes().get(self.at).copied()
+    }
+
+    fn rest(&self) -> &'a str {
+        self.text.get(self.at..).unwrap_or_default()
+    }
+
+    fn expect(&mut self, byte: u8) -> Result<(), ParseError> {
+        if self.peek() == Some(byte) {
+            self.at += 1;
+            Ok(())
+        } else {
+            Err(ParseError::Malformed)
+        }
+    }
+
+    /// The ASCII bytes from here for which `keep` holds.
+    fn take_while(&mut self, keep: impl Fn(u8) -> bool) -> &'a str {
+        let start = self.at;
+        while self
+            .peek()
+            .is_some_and(|byte| byte.is_ascii() && keep(byte))
+        {
+            self.at += 1;
+        }
+        &self.text[start..self.at]
+    }
+
+    /// Spaces, tabs, line breaks (folding) and comments.
+    fn skip_cfws(&mut self) -> Result<(), ParseError> {
+        loop {
+            match self.peek() {
+                Some(b' ' | b'\t' | b'\r' | b'\n') => self.at += 1,
+                Some(b'(') => self.skip_comment()?,
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    /// A comment, from its `(`: nested comments and quoted pairs, to
+    /// [`MAX_COMMENT_DEPTH`]. A quoted string means nothing in a comment
+    /// (RFC 5322), so a `"` does not hide a `)`.
+    fn skip_comment(&mut self) -> Result<(), ParseError> {
+        let bytes = self.text.as_bytes();
+        let mut depth = 0usize;
+        while let Some(&byte) = bytes.get(self.at) {
+            self.at += 1;
+            match byte {
+                b'\\' => {
+                    // The quoted character, all of it.
+                    let Some(ch) = self.rest().chars().next() else {
+                        return Err(ParseError::UnclosedComment);
+                    };
+                    self.at += ch.len_utf8();
+                }
+                b'(' => {
+                    depth += 1;
+                    if depth > MAX_COMMENT_DEPTH {
+                        return Err(ParseError::CommentTooDeep);
+                    }
+                }
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Err(ParseError::UnclosedComment)
+    }
+
+    /// A quoted string, from its `"`, unquoted and unfolded.
+    fn quoted(&mut self) -> Result<String, ParseError> {
+        self.at += 1;
+        let mut value = String::new();
+        let mut chars = self.rest().char_indices();
+        while let Some((index, ch)) = chars.next() {
+            match ch {
+                '"' => {
+                    self.at += index + 1;
+                    return Ok(value);
+                }
+                '\\' => match chars.next() {
+                    Some((_, quoted)) => value.push(quoted),
+                    None => break,
+                },
+                '\r' | '\n' => {}
+                ch => value.push(ch),
+            }
+        }
+        Err(ParseError::UnclosedQuote)
+    }
+
+    /// A token: up to a space, a comment, a quote, `;` or `=`.
+    fn token(&mut self) -> &'a str {
+        let start = self.at;
+        while let Some(byte) = self.peek() {
+            if matches!(
+                byte,
+                b' ' | b'\t' | b'\r' | b'\n' | b';' | b'(' | b')' | b'"' | b'='
+            ) {
+                break;
+            }
+            // A character outside ASCII is part of the token, whole.
+            let len = self.rest().chars().next().map_or(1, char::len_utf8);
+            self.at += len;
+        }
+        &self.text[start..self.at]
+    }
+
+    /// A method, result, property type or property name: letters,
+    /// digits, `-` and `_`, lowercased. Empty is an error.
+    fn keyword(&mut self) -> Result<String, ParseError> {
+        let keyword =
+            self.take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+        if keyword.is_empty() {
+            Err(ParseError::Malformed)
+        } else {
+            Ok(keyword.to_ascii_lowercase())
+        }
+    }
+
+    /// A property or `reason` value: up to a space, a comment or `;`,
+    /// with any quoted string in it unquoted (`"a b"@example.com`).
+    fn property_value(&mut self) -> Result<String, ParseError> {
+        self.skip_cfws()?;
+        let mut value = String::new();
+        while let Some(byte) = self.peek() {
+            match byte {
+                b' ' | b'\t' | b'\r' | b'\n' | b';' | b'(' => break,
+                b'"' => value.push_str(&self.quoted()?),
+                _ => {
+                    let Some(ch) = self.rest().chars().next() else {
+                        break;
+                    };
+                    value.push(ch);
+                    self.at += ch.len_utf8();
+                }
+            }
+        }
+        Ok(value)
+    }
 }
 
 /// The results Zmail trusts from a message: its topmost
@@ -180,22 +462,110 @@ pub fn parse(value: &str) -> Result<AuthenticationResults, ParseError> {
 /// is known for the account. `None` for a missing, unreadable or
 /// untrusted field.
 pub fn trusted(topmost: Option<&str>, authserv_id: Option<&str>) -> Option<AuthenticationResults> {
-    let _ = (topmost, authserv_id);
-    None
+    let results = parse(topmost?).ok()?;
+    match authserv_id {
+        Some(expected) if !results.authserv_id.eq_ignore_ascii_case(expected.trim()) => None,
+        _ => Some(results),
+    }
 }
 
 /// What `results` say about the sender, whose From domain is
 /// `from_domain` (lowercase ASCII, as `sender_safety` reads it).
 pub fn sender_checks(results: &AuthenticationResults, from_domain: Option<&str>) -> SenderChecks {
+    let distinct = |method: &str| {
+        results
+            .results
+            .iter()
+            .filter(|result| result.method == method)
+            .fold(Vec::<String>::new(), |mut seen, result| {
+                if !seen.contains(&result.result) {
+                    seen.push(result.result.clone());
+                }
+                seen
+            })
+    };
+    let from = from_domain.and_then(ascii_domain);
+    let dmarc: Vec<&MethodResult> = results
+        .results
+        .iter()
+        .filter(|result| result.method == "dmarc")
+        .collect();
+    let from_domain = if dmarc.iter().any(|result| result.result == "fail") {
+        FromDomainCheck::Failed
+    } else if let Some(from) = from.as_deref() {
+        let dmarc_passed = !dmarc.is_empty()
+            && dmarc.iter().all(|result| {
+                result.result == "pass"
+                    && result
+                        .property("header", "from")
+                        .and_then(value_domain)
+                        .as_deref()
+                        == Some(from)
+            });
+        let no_dmarc_policy = dmarc.iter().all(|result| result.result == "none");
+        if dmarc_passed || (no_dmarc_policy && aligned_pass(results, from)) {
+            FromDomainCheck::Confirmed
+        } else {
+            FromDomainCheck::Unconfirmed
+        }
+    } else {
+        FromDomainCheck::Unconfirmed
+    };
     SenderChecks {
         checked_by: results.authserv_id.clone(),
-        spf: Vec::new(),
-        dkim: Vec::new(),
-        dmarc: Vec::new(),
-        from_domain: {
-            let _ = from_domain;
-            FromDomainCheck::Unconfirmed
-        },
+        spf: distinct("spf"),
+        dkim: distinct("dkim"),
+        dmarc: distinct("dmarc"),
+        from_domain,
+    }
+}
+
+/// Whether an SPF pass for the envelope sender's domain
+/// (`smtp.mailfrom`) or a DKIM pass for the signing domain (`header.d`,
+/// else the domain of `header.i`) is aligned with `from`: the same
+/// domain, or a parent of it. A subdomain does not vouch for its parent
+/// (stricter than DMARC's relaxed alignment, which needs the public
+/// suffix list), so `news.example.com` signing for `example.com` does not
+/// count.
+fn aligned_pass(results: &AuthenticationResults, from: &str) -> bool {
+    let aligned = |domain: &str| {
+        from == domain
+            || from
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    };
+    results.results.iter().any(|result| {
+        let domain = match (result.method.as_str(), result.result.as_str()) {
+            ("dkim", "pass") => result
+                .property("header", "d")
+                .or_else(|| result.property("header", "i"))
+                .and_then(value_domain),
+            ("spf", "pass") => result.property("smtp", "mailfrom").and_then(value_domain),
+            _ => None,
+        };
+        domain.is_some_and(|domain| aligned(&domain))
+    })
+}
+
+/// The domain a property value names: what follows its last `@` (an
+/// address, or `@example.com` for `header.i`), or the whole value.
+fn value_domain(value: &str) -> Option<String> {
+    let value = value.trim().trim_matches(|ch| matches!(ch, '<' | '>'));
+    let domain = value.rsplit_once('@').map_or(value, |(_, domain)| domain);
+    ascii_domain(domain)
+}
+
+/// A domain as the checks compare it: lowercase ASCII (`xn--` labels for
+/// international ones), without a trailing dot; `None` when it is not a
+/// domain name.
+fn ascii_domain(domain: &str) -> Option<String> {
+    let domain = domain.trim().trim_end_matches('.');
+    if domain.is_empty() {
+        return None;
+    }
+    match url::Host::parse(&domain.to_lowercase()) {
+        Ok(url::Host::Domain(domain)) => Some(domain.trim_end_matches('.').to_ascii_lowercase()),
+        _ => None,
     }
 }
 
@@ -205,8 +575,11 @@ pub fn sender_checks(results: &AuthenticationResults, from_domain: Option<&str>)
 /// `Authentication-Results` value. What "Always load remote content for
 /// this sender" needs.
 pub fn sender_confirmed(sender: &str, topmost: Option<&str>) -> bool {
-    let _ = (sender, topmost);
-    false
+    let Some(results) = trusted(topmost, None) else {
+        return false;
+    };
+    let from = crate::sender_safety::from_domain(sender);
+    sender_checks(&results, from.as_deref()).from_domain == FromDomainCheck::Confirmed
 }
 
 #[cfg(test)]
@@ -302,7 +675,10 @@ mod tests {
         );
         assert!(parsed("mx.example.net 1; none").results.is_empty());
         // A trailing `;` is tolerated.
-        assert_eq!(methods(&parsed("mx.example.net; spf=pass;")), [("spf", "pass")]);
+        assert_eq!(
+            methods(&parsed("mx.example.net; spf=pass;")),
+            [("spf", "pass")]
+        );
     }
 
     #[test]
@@ -317,10 +693,7 @@ mod tests {
             "mx.example.net; spf=pass smtp.mailfrom={}",
             "a".repeat(MAX_AUTHENTICATION_RESULTS_LEN)
         );
-        let too_many = format!(
-            "mx.example.net{}",
-            "; spf=pass".repeat(MAX_RESULTS + 1)
-        );
+        let too_many = format!("mx.example.net{}", "; spf=pass".repeat(MAX_RESULTS + 1));
         let too_many_properties = format!(
             "mx.example.net; spf=pass{}",
             " smtp.helo=a".repeat(MAX_PROPERTIES + 1)
@@ -333,19 +706,37 @@ mod tests {
             ("mx.example.net; =pass", ParseError::Malformed),
             ("mx.example.net; spf=", ParseError::Malformed),
             ("mx.example.net; spf=pass smtp.", ParseError::Malformed),
-            ("mx.example.net; spf=pass smtp.mailfrom", ParseError::Malformed),
-            ("mx.example.net; spf=pass (open", ParseError::UnclosedComment),
-            ("mx.example.net; spf=pass (open \\)", ParseError::UnclosedComment),
+            (
+                "mx.example.net; spf=pass smtp.mailfrom",
+                ParseError::Malformed,
+            ),
+            (
+                "mx.example.net; spf=pass (open",
+                ParseError::UnclosedComment,
+            ),
+            (
+                "mx.example.net; spf=pass (open \\)",
+                ParseError::UnclosedComment,
+            ),
             ("\"mx.example.net; spf=pass", ParseError::UnclosedQuote),
-            ("mx.example.net; spf=pass reason=\"x", ParseError::UnclosedQuote),
+            (
+                "mx.example.net; spf=pass reason=\"x",
+                ParseError::UnclosedQuote,
+            ),
             ("mx.example.net 2; spf=pass", ParseError::UnsupportedVersion),
             (
                 "mx.example.net 99999999999999999999; spf=pass",
                 ParseError::UnsupportedVersion,
             ),
-            ("mx.example.net; spf=pass\u{1b}]0;x\u{7}", ParseError::ControlCharacter),
+            (
+                "mx.example.net; spf=pass\u{1b}]0;x\u{7}",
+                ParseError::ControlCharacter,
+            ),
             ("mx.example.net; spf=pass\0", ParseError::ControlCharacter),
-            ("mx.example.net; spf=pass\u{7f}", ParseError::ControlCharacter),
+            (
+                "mx.example.net; spf=pass\u{7f}",
+                ParseError::ControlCharacter,
+            ),
             (deep.as_str(), ParseError::CommentTooDeep),
             (deep_closed.as_str(), ParseError::CommentTooDeep),
             (too_long.as_str(), ParseError::TooLong),
@@ -424,7 +815,11 @@ mod tests {
                 FromDomainCheck::Unconfirmed,
             ),
         ] {
-            assert_eq!(checks(value, "example.com").from_domain, expected, "{value}");
+            assert_eq!(
+                checks(value, "example.com").from_domain,
+                expected,
+                "{value}"
+            );
         }
     }
 
@@ -486,7 +881,11 @@ mod tests {
                 FromDomainCheck::Confirmed,
             ),
         ] {
-            assert_eq!(checks(value, from).from_domain, expected, "{value} for {from}");
+            assert_eq!(
+                checks(value, from).from_domain,
+                expected,
+                "{value} for {from}"
+            );
         }
         // No From domain: nothing is confirmed, but a fail still counts.
         let results = parsed("mx.example.net; dmarc=pass header.from=example.com");
@@ -523,8 +922,14 @@ mod tests {
         )
         .summary();
         assert_eq!(summary.as_deref(), Some("DKIM pass/fail"));
-        assert_eq!(checks("mx.example.net; iprev=pass", "example.com").summary(), None);
-        assert_eq!(checks("mx.example.net; none", "example.com").summary(), None);
+        assert_eq!(
+            checks("mx.example.net; iprev=pass", "example.com").summary(),
+            None
+        );
+        assert_eq!(
+            checks("mx.example.net; none", "example.com").summary(),
+            None
+        );
     }
 
     #[test]

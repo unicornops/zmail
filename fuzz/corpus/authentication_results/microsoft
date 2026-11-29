@@ -1,0 +1,4 @@
+mx.outlook.example; spf=pass (sender IP is 192.0.2.1)
+ smtp.mailfrom=example.com; dkim=pass (signature was verified)
+ header.d=example.com;dmarc=pass action=none
+ header.from=example.com;compauth=pass reason=100

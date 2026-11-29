@@ -1,0 +1,5 @@
+"mx.example.net" (a (nested \) comment) here)
+	1;
+ spf = pass
+ (sender (ok)) smtp . mailfrom = "a;dmarc=pass b"@evil.example;
+ dkim/1=fail reason="bad signature; really" header.d=example.com

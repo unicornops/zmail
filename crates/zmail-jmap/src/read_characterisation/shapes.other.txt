@@ -13,6 +13,7 @@ headers: [
                 "me@example.test",
                 "alias@example.test",
             ],
+            authentication_results: None,
         },
     ),
     (
@@ -28,6 +29,7 @@ headers: [
             delivered_to: [
                 "alias@example.test",
             ],
+            authentication_results: None,
         },
     ),
     (
@@ -43,6 +45,7 @@ headers: [
             delivered_to: [
                 "me@example.test",
             ],
+            authentication_results: None,
         },
     ),
     (
@@ -61,6 +64,7 @@ headers: [
             ],
             cc: "",
             delivered_to: [],
+            authentication_results: None,
         },
     ),
     (
@@ -72,6 +76,7 @@ headers: [
             references: [],
             cc: "",
             delivered_to: [],
+            authentication_results: None,
         },
     ),
     (
@@ -83,6 +88,7 @@ headers: [
             references: [],
             cc: "",
             delivered_to: [],
+            authentication_results: None,
         },
     ),
     (
@@ -96,6 +102,7 @@ headers: [
             references: [],
             cc: "",
             delivered_to: [],
+            authentication_results: None,
         },
     ),
     (
@@ -109,6 +116,7 @@ headers: [
             references: [],
             cc: "",
             delivered_to: [],
+            authentication_results: None,
         },
     ),
     (
@@ -122,6 +130,7 @@ headers: [
             references: [],
             cc: "",
             delivered_to: [],
+            authentication_results: None,
         },
     ),
 ]

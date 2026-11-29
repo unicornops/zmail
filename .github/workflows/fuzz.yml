@@ -34,7 +34,7 @@ permissions:
     contents: read
 
 env:
-    # Seconds of fuzzing per target; the two targets run side by side.
+    # Seconds of fuzzing per target; the targets run side by side.
     FUZZ_SECONDS: 300
 
 jobs:
@@ -146,7 +146,7 @@ jobs:
               timeout-minutes: 5
               working-directory: fuzz
               run: |
-                  for target in zmail_parse encodify_decoders; do
+                  for target in zmail_parse encodify_decoders authentication_results; do
                     cargo +nightly fuzz run -O --debug-assertions "$target" "corpus/$target" -- \
                       -runs=0 -timeout=10 -rss_limit_mb=2048
                   done
@@ -161,7 +161,7 @@ jobs:
               run: |
                   mkdir -p artifacts
                   pids=()
-                  for target in zmail_parse encodify_decoders; do
+                  for target in zmail_parse encodify_decoders authentication_results; do
                     mkdir -p "artifacts/$target" "$RUNNER_TEMP/corpus-$target"
                     cargo +nightly fuzz run -O --debug-assertions "$target" \
                       "$RUNNER_TEMP/corpus-$target" "corpus/$target" -- \
@@ -175,7 +175,7 @@ jobs:
                   for pid in "${pids[@]}"; do
                     wait "$pid" || status=1
                   done
-                  for target in zmail_parse encodify_decoders; do
+                  for target in zmail_parse encodify_decoders authentication_results; do
                     echo "== $target"
                     grep -E '^#[0-9]+: cov' "artifacts/$target.log" | tail -n 1 || true
                     if [[ $status -ne 0 ]]; then tail -n 60 "artifacts/$target.log"; fi

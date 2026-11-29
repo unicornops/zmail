@@ -54,7 +54,9 @@ fn thread(id: &str, sender: &str, reply_to: Option<&str>, remote_content: bool) 
 fn confirmed(mut thread: ThreadSnapshot, domain: &str) -> ThreadSnapshot {
     with_checks(
         &mut thread,
-        &format!("mx.example.test; spf=pass smtp.mailfrom={domain}; dmarc=pass header.from={domain}"),
+        &format!(
+            "mx.example.test; spf=pass smtp.mailfrom={domain}; dmarc=pass header.from={domain}"
+        ),
     );
     thread
 }
@@ -331,7 +333,10 @@ fn an_info_warning_still_offers_always_for_this_sender(cx: &mut TestAppContext) 
 }
 
 /// The remote-content state and notice of the reader's only message.
-fn remote_notice(view: &Entity<WorkspaceView>, cx: &mut VisualTestContext) -> (Option<&'static str>, String) {
+fn remote_notice(
+    view: &Entity<WorkspaceView>,
+    cx: &mut VisualTestContext,
+) -> (Option<&'static str>, String) {
     cx.read_entity(view, |view, cx| {
         let reader = view.reader.read(cx);
         let state = reader.state();
@@ -354,7 +359,10 @@ fn an_unconfirmed_sender_is_never_always_allowed(cx: &mut TestAppContext) {
         Setup::Account,
         |harness| InitialView::Thread(only_thread(harness).0),
         move |store| {
-            seed(store, thread("unchecked", "News <news@example.test>", None, true));
+            seed(
+                store,
+                thread("unchecked", "News <news@example.test>", None, true),
+            );
             let account_id = store.list_accounts().expect("the accounts load")[0].id;
             let inbox = store
                 .mailbox_id_by_role(account_id, "inbox")

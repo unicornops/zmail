@@ -7,9 +7,13 @@
 //! content" (for that message, until Zmail quits) and "Always for this
 //! sender" (stored per account and sender address); an always-allowed
 //! sender's messages say so and offer "Block". A message whose sender
-//! warrants a Caution or Danger warning (whether or not the user hid it)
-//! never offers "Always for this sender": only this message's content
-//! can be loaded. The text view itself never
+//! warrants a Caution or Danger warning (whether or not the user hid it),
+//! or whose sender the user's mail server did not confirm (#139: a DMARC
+//! pass, or an aligned SPF or DKIM pass, in its trusted
+//! `Authentication-Results`), never offers "Always for this sender": only
+//! this message's content can be loaded. An always-allowed sender's
+//! unconfirmed message stays blocked (the store applies the choice to
+//! confirmed mail only), and its notice says why. The text view itself never
 //! loads anything: the choice is what HTML renderers are given.
 //!
 //! Sender safety comes from `zmail_security::sender_safety` (#108), and
@@ -20,6 +24,7 @@
 //! | Finding | Tier |
 //! |---|---|
 //! | The From domain imitates a well-known domain | Danger |
+//! | The user's mail server says DMARC failed | Caution |
 //! | The display name shows an address or website on another domain | Caution |
 //! | The From domain mixes alphabets in one label | Caution |
 //! | Reply-To is on an unrelated domain | Caution |
@@ -36,7 +41,7 @@ use gpui::{AnyElement, IntoElement, SharedString, div, prelude::*};
 use zmail_core::{ThreadMessage, participants::sender_identity, preferences::SenderWarnings};
 use zmail_security::{
     sender_safety::SafetyTier,
-    sender_warning::{sender_is_suspect, sender_warning},
+    sender_warning::{sender_confirmed, sender_is_suspect, sender_warning},
 };
 
 use crate::actions::{
@@ -117,6 +122,9 @@ pub(crate) fn remote_content_state(
 /// The sentence on `message`'s remote-content notice in `state`.
 pub(crate) fn remote_content_notice(message: &ThreadMessage, state: RemoteContentState) -> String {
     match state {
+        RemoteContentState::Blocked if !sender_is_suspect(message) && !sender_confirmed(message) => {
+            "Remote content is blocked in this message to protect your privacy. The sender isn't confirmed, so it can be loaded for this message only.".to_owned()
+        }
         RemoteContentState::Blocked => {
             "Remote content is blocked in this message to protect your privacy.".to_owned()
         }
@@ -151,60 +159,46 @@ fn remote_content_banner(message: &ThreadMessage, remote_allowed: bool) -> Optio
                     }),
             )
     };
-    let offers_always = !sender_is_suspect(message);
+    let offers_always = !sender_is_suspect(message) && sender_confirmed(message);
+    let notice = remote_content_notice(message, state);
     let banner = match state {
-        RemoteContentState::Blocked => Banner::new(
-            ("remote-content", id),
-            "Remote content is blocked in this message to protect your privacy.",
-        )
-        .action(
-            div()
-                .debug_selector(move || format!("remote-content-load-{message_id}"))
-                .child(
-                    Button::new(("remote-content-load", id), "Load remote content")
-                        .icon("eye")
-                        .size(ButtonSize::Small)
-                        .tooltip(SharedString::from(
-                            "Allow this message's remote images and styles until Zmail quits",
-                        ))
-                        .on_click(move |_, window, cx| {
-                            window.dispatch_action(Box::new(LoadRemoteContent { message_id }), cx);
-                        }),
-                ),
-        )
-        .when(offers_always, |banner| banner.action(always())),
-        RemoteContentState::AllowedForMessage => Banner::new(
-            ("remote-content", id),
-            "Remote content is allowed in this message until Zmail quits.",
-        )
-        .when(offers_always, |banner| banner.action(always())),
-        RemoteContentState::AllowedForSender => {
-            let address = sender_identity(&message.sender)
-                .1
-                .unwrap_or_else(|| sender_identity(&message.sender).0);
-            Banner::new(
-                ("remote-content", id),
-                format!("Remote content from {address} is always allowed."),
-            )
+        RemoteContentState::Blocked => Banner::new(("remote-content", id), notice)
             .action(
                 div()
-                    .debug_selector(move || format!("remote-content-block-{message_id}"))
+                    .debug_selector(move || format!("remote-content-load-{message_id}"))
                     .child(
-                        Button::new(("remote-content-block", id), "Block")
-                            .icon("eye-off")
+                        Button::new(("remote-content-load", id), "Load remote content")
+                            .icon("eye")
                             .size(ButtonSize::Small)
                             .tooltip(SharedString::from(
-                                "Block remote content from this sender again",
+                                "Allow this message's remote images and styles until Zmail quits",
                             ))
                             .on_click(move |_, window, cx| {
                                 window.dispatch_action(
-                                    Box::new(BlockRemoteContent { message_id }),
+                                    Box::new(LoadRemoteContent { message_id }),
                                     cx,
                                 );
                             }),
                     ),
             )
-        }
+            .when(offers_always, |banner| banner.action(always())),
+        RemoteContentState::AllowedForMessage => Banner::new(("remote-content", id), notice)
+            .when(offers_always, |banner| banner.action(always())),
+        RemoteContentState::AllowedForSender => Banner::new(("remote-content", id), notice).action(
+            div()
+                .debug_selector(move || format!("remote-content-block-{message_id}"))
+                .child(
+                    Button::new(("remote-content-block", id), "Block")
+                        .icon("eye-off")
+                        .size(ButtonSize::Small)
+                        .tooltip(SharedString::from(
+                            "Block remote content from this sender again",
+                        ))
+                        .on_click(move |_, window, cx| {
+                            window.dispatch_action(Box::new(BlockRemoteContent { message_id }), cx);
+                        }),
+                ),
+        ),
     };
     Some(banner)
 }

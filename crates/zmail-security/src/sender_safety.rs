@@ -85,6 +85,13 @@ impl SenderSafetyReport {
         self.tier().is_none()
     }
 
+    /// Whether the user's mail server says DMARC failed.
+    pub fn sender_check_failed(&self) -> bool {
+        self.sender_checks
+            .as_ref()
+            .is_some_and(|checks| checks.from_domain == FromDomainCheck::Failed)
+    }
+
     /// Whether the Reply-To domain is a parent or subdomain of the From
     /// domain.
     fn reply_to_related(&self) -> bool {
@@ -98,9 +105,10 @@ impl SenderSafetyReport {
     }
 
     /// The highest tier that applies, or `None` when the sender looks
-    /// safe. A lookalike From domain is [`SafetyTier::Danger`]; a Reply-To
-    /// on an unrelated domain, a display name showing another domain and a
-    /// From domain mixing alphabets are [`SafetyTier::Caution`]; a mailing
+    /// safe. A lookalike From domain is [`SafetyTier::Danger`]; a DMARC
+    /// fail from the user's mail server, a Reply-To on an unrelated
+    /// domain, a display name showing another domain and a From domain
+    /// mixing alphabets are [`SafetyTier::Caution`]; a mailing
     /// list's rewrite of a member's address in the name, a Reply-To on a
     /// parent or subdomain of the From domain and an international From
     /// domain are [`SafetyTier::Info`].
@@ -113,7 +121,7 @@ impl SenderSafetyReport {
             .as_ref()
             .is_some_and(|domain| domain.mixed);
         let reply_to_unrelated = self.reply_to_mismatch.is_some() && !self.reply_to_related();
-        if self.name_shows.is_some() || mixed || reply_to_unrelated {
+        if self.name_shows.is_some() || mixed || reply_to_unrelated || self.sender_check_failed() {
             return Some(SafetyTier::Caution);
         }
         (self.mailing_list_member.is_some()
@@ -366,6 +374,16 @@ fn address_domain_parts(address: &str) -> Option<AddressDomain> {
     })
 }
 
+/// The domain of the From address `from` (one mailbox, as stored and
+/// shown), lowercase ASCII: the domain every check here is about.
+pub fn from_domain(from: &str) -> Option<String> {
+    Participant::parse(from)
+        .email
+        .as_deref()
+        .and_then(address_domain_parts)
+        .map(|domain| domain.ascii)
+}
+
 /// Extracts the bare domain from an address or address list, lowercased
 /// and in its ASCII form.
 ///
@@ -434,8 +452,12 @@ pub fn analyze_message_sender(
     reply_to: Option<&str>,
     authentication_results: Option<&str>,
 ) -> SenderSafetyReport {
-    let _ = authentication_results;
-    analyze_sender_identity(from, reply_to)
+    let mut report = analyze_sender_identity(from, reply_to);
+    report.sender_checks =
+        authentication_results::trusted(authentication_results, None).map(|results| {
+            authentication_results::sender_checks(&results, report.from_domain.as_deref())
+        });
+    report
 }
 
 /// The Reply-To domain that differs from `from_domain`: the first one on
@@ -734,7 +756,10 @@ mod tests {
 
         let report = analyze_message_sender("Kai <kai@example.com>", None, Some(fail));
         assert_eq!(
-            report.sender_checks.as_ref().map(|checks| checks.from_domain),
+            report
+                .sender_checks
+                .as_ref()
+                .map(|checks| checks.from_domain),
             Some(FromDomainCheck::Failed)
         );
         assert_eq!(report.tier(), Some(SafetyTier::Caution));
@@ -749,7 +774,10 @@ mod tests {
         // A pass for a look-alike domain is still impersonation.
         let report = analyze_message_sender("PayPal <x@paypa1.com>", None, Some(pass));
         assert_eq!(
-            report.sender_checks.as_ref().map(|checks| checks.from_domain),
+            report
+                .sender_checks
+                .as_ref()
+                .map(|checks| checks.from_domain),
             Some(FromDomainCheck::Confirmed)
         );
         assert_eq!(report.tier(), Some(SafetyTier::Danger));

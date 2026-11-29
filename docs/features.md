@@ -58,6 +58,22 @@ For reading mail in a public place or while sharing the screen, privacy mode sho
 
 The sidebar's folder and label names and the account names are not hidden; hide the sidebar (Ctrl+B, Cmd+B on macOS) as well when they would say too much.
 
+## Sender checks
+
+When your mail server accepts a message, it usually checks the sender with SPF, DKIM and DMARC and writes what it found into the message as an `Authentication-Results` header field (RFC 8601). Zmail reads that field to tell you more about who sent a message (#139):
+
+- **A failed DMARC check** shows a Caution banner, "Sender check failed": your mail server could not confirm that the message is from the domain in its From address. It shows at both sender-warning levels.
+- **The checks are evidence.** Whenever a sender-safety banner shows, Show details lists the server's results ("SPF pass, DKIM pass, DMARC fail") and the server that checked. A pass never shows a banner of its own and never hides a warning: a look-alike domain can pass its own checks.
+- **Always for this sender** (remote content) applies only to mail your mail server confirms is from that sender's domain: a DMARC pass for it, or, when the domain publishes no DMARC policy, an SPF or DKIM pass for it or a parent domain. Other mail from that address asks each time, and its notice says the sender isn't confirmed. A message has to be confirmed before Always for this sender is offered on it.
+
+Which field Zmail trusts, and why:
+
+- **Only the topmost one.** Your server adds its field at the top of the message when it accepts it. A sender can write fields of their own, but they sit lower down, so Zmail keeps only the topmost field (IMAP and JMAP) and never reads another, even when the topmost one cannot be read.
+- **Nothing raises trust without a result.** A missing field, one that does not parse (comments, quoted strings and folded lines are read; anything else unusual rejects the whole field), one longer than 16 KiB or with an unknown version gives no result: no checks are shown and the sender is not confirmed.
+- **When the topmost could be the sender's.** A server that adds no field of its own leaves the sender's on top. A forged pass then confirms the sender for Always for this sender, which before sender checks applied to every message from the address anyway; a forged fail only warns about the forger's own mail.
+- **Proton Mail** shows no sender checks: its header does not say which results Proton's own servers added, so none is shown rather than one that may not be theirs. Mail synced before this release has none either.
+- **Microsoft 365 and Outlook.com** write their field without the server name RFC 8601 requires, so Zmail cannot read it and shows no checks for it.
+
 ## Your own keys in the desktop app
 
 The desktop app reads a keymap file of your own, `keymap.json` in the store's folder, beside the terminal UI's `tui-keymap.json` (see [Where Zmail keeps its data](./install.md#where-zmail-keeps-its-data): `~/.local/share/zmail/keymap.json` on Linux, `~/Library/Application Support/zmail/keymap.json` on macOS, `%APPDATA%\zmail\keymap.json` on Windows, or in `ZMAIL_DATA_DIR`). Zmail reads it when it starts, so restart Zmail after changing it; Settings → Keyboard shows where it is, how many shortcuts it adds, or why it isn't used. The format is the one of the keymaps Zmail ships (`crates/zmail-ui/keymaps/default.json` in the source, Zed's format): a JSON array of sections, each with an optional `context` and `bindings` from keys to actions:

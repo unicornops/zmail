@@ -421,6 +421,9 @@ fn parse_message(raw: &[u8]) -> Option<mail_parser::Message<'_>> {
         .or_else(|| (!raw.is_empty()).then(|| parser.parse(b"\r\n")).flatten())
 }
 
+/// The header field whose topmost copy is kept for the sender checks.
+const AUTHENTICATION_RESULTS: &str = "Authentication-Results";
+
 /// The headers a reply is worked out from, read from a parsed message
 /// (its full header, so a header-only fetch has them all).
 pub fn message_headers(message: &mail_parser::Message<'_>) -> MessageHeaders {
@@ -453,7 +456,19 @@ pub fn message_headers(message: &mail_parser::Message<'_>) -> MessageHeaders {
         references: message_ids(message.references()),
         cc: collect_addresses(message.cc()).join(", "),
         delivered_to,
-        authentication_results: None,
+        // The receiving server's field is the topmost; a sender's own sit
+        // below it and are never read (`zmail_security::authentication_results`).
+        authentication_results: zmail_core::threading::topmost_authentication_results(
+            message
+                .headers()
+                .iter()
+                .filter(|header| {
+                    header
+                        .raw_name()
+                        .eq_ignore_ascii_case(AUTHENTICATION_RESULTS)
+                })
+                .map(|header| String::from_utf8_lossy(header.raw_value()).into_owned()),
+        ),
     }
 }
 
@@ -2627,7 +2642,9 @@ mod tests {
             .expect("parses");
         assert_eq!(
             message_headers(&message).authentication_results.as_deref(),
-            Some("mx.example.net;\r\n spf=fail smtp.mailfrom=evil.example;\r\n dmarc=fail header.from=bank.example")
+            Some(
+                "mx.example.net;\r\n spf=fail smtp.mailfrom=evil.example;\r\n dmarc=fail header.from=bank.example"
+            )
         );
         let bare = mail_parser::MessageParser::default()
             .parse(b"From: a@example.test\r\nSubject: hi\r\n\r\nbody".as_slice())

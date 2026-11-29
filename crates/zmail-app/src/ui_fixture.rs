@@ -126,6 +126,11 @@ pub(crate) enum FixtureView {
     /// The reader on a lookalike sender with blocked remote content: the
     /// danger banner and the remote-content notice.
     ReaderSafetyDanger,
+    /// The reader on a message whose sender failed the user's mail
+    /// server's DMARC check, with blocked remote content: the caution
+    /// banner with the server's checks, and a notice without "Always for
+    /// this sender".
+    ReaderSafetyDmarc,
     /// The reader on a message with several attachments of different
     /// types, one of them a program.
     ReaderAttachments,
@@ -277,6 +282,7 @@ impl FixtureView {
             "reader-safety-info" => Self::ReaderSafetyInfo,
             "reader-safety-caution" => Self::ReaderSafetyCaution,
             "reader-safety-danger" => Self::ReaderSafetyDanger,
+            "reader-safety-dmarc" => Self::ReaderSafetyDmarc,
             "reader-attachments" => Self::ReaderAttachments,
             "reader-download-failed" => Self::ReaderDownloadFailed,
             "command-palette" => Self::CommandPalette,
@@ -584,7 +590,8 @@ pub(crate) fn seed(store: &LocalStore, view: FixtureView, now: u64) -> Result<In
         )?),
         FixtureView::ReaderSafetyInfo
         | FixtureView::ReaderSafetyCaution
-        | FixtureView::ReaderSafetyDanger => {
+        | FixtureView::ReaderSafetyDanger
+        | FixtureView::ReaderSafetyDmarc => {
             InitialView::Thread(thread_id(store, account_id, "inbox", SAFETY_SUBJECT)?)
         }
         FixtureView::ReaderAttachments => {
@@ -883,24 +890,36 @@ fn fixture_invite() -> String {
 /// Subject of the sender-safety views' thread.
 const SAFETY_SUBJECT: &str = "Action needed: confirm your payment details";
 
-/// The newest Inbox thread of a sender-safety view: its sender, Reply-To
-/// and whether it has blocked remote content.
+/// The newest Inbox thread of a sender-safety view: its sender, Reply-To,
+/// whether it has blocked remote content, and its mail server's checks.
 fn safety_thread(view: FixtureView, now: u64) -> Option<ThreadSnapshot> {
-    let (sender, reply_to, remote_content) = match view {
+    let (sender, reply_to, remote_content, checks) = match view {
         FixtureView::ReaderSafetyInfo => (
             "Example Billing <billing@example.com>",
-            "Billing replies <replies@billing.example.com>",
+            Some("Billing replies <replies@billing.example.com>"),
             false,
+            None,
         ),
         FixtureView::ReaderSafetyCaution => (
             "Example Billing <billing@example.com>",
-            "Accounts <accounts@example.net>",
+            Some("Accounts <accounts@example.net>"),
             false,
+            None,
         ),
         FixtureView::ReaderSafetyDanger => (
             "PayPal Service <service@paypa1.com>",
-            "Accounts <accounts@example.net>",
+            Some("Accounts <accounts@example.net>"),
             true,
+            fixture_checks("paypa1.com"),
+        ),
+        FixtureView::ReaderSafetyDmarc => (
+            "Example Billing <billing@example.com>",
+            None,
+            true,
+            Some(
+                "mx.fixture.zmail.invalid;\r\n spf=fail smtp.mailfrom=billing@example.net;\r\n dkim=none;\r\n dmarc=fail (p=REJECT) header.from=example.com"
+                    .to_owned(),
+            ),
         ),
         _ => return None,
     };
@@ -923,8 +942,9 @@ fn safety_thread(view: FixtureView, now: u64) -> Option<ThreadSnapshot> {
     thread.participants = sender.to_owned();
     for message in &mut thread.messages {
         message.sender = sender.to_owned();
-        message.reply_to = Some(reply_to.to_owned());
+        message.reply_to = reply_to.map(str::to_owned);
         message.has_remote_content = remote_content;
+        message.headers.authentication_results = checks.clone();
     }
     Some(thread)
 }
@@ -1682,6 +1702,14 @@ fn seed_more_accounts(store: &LocalStore, work_id: i64, now: u64) -> Result<()> 
     Ok(())
 }
 
+/// The `Authentication-Results` of the fixture's mail server for mail
+/// from `domain`: every check passed.
+fn fixture_checks(domain: &str) -> Option<String> {
+    Some(format!(
+        "mx.fixture.zmail.invalid; spf=pass smtp.mailfrom={domain}; dkim=pass header.d={domain}; dmarc=pass header.from={domain}"
+    ))
+}
+
 /// The Message-ID of a fixture thread's `index`th message.
 fn fixture_message_id(thread_id: &str, index: usize) -> String {
     format!("{thread_id}-{index}@fixture.zmail.invalid")
@@ -1745,6 +1773,11 @@ fn thread_snapshot(thread: &Thread, now: u64) -> ThreadSnapshot {
                     references: (0..index)
                         .map(|earlier| fixture_message_id(thread.id, earlier))
                         .collect(),
+                    // The fixture's own mail server confirmed every sender.
+                    authentication_results: zmail_security::sender_safety::from_domain(
+                        message.sender,
+                    )
+                    .and_then(|domain| fixture_checks(&domain)),
                     ..MessageHeaders::default()
                 },
             }
@@ -1829,6 +1862,7 @@ mod tests {
             "reader-safety-info",
             "reader-safety-caution",
             "reader-safety-danger",
+            "reader-safety-dmarc",
             "reader-attachments",
             "reader-download-failed",
             "command-palette",
@@ -2036,12 +2070,13 @@ mod tests {
 
     #[test]
     fn safety_views_open_a_message_at_each_tier() -> Result<()> {
-        use zmail_security::sender_safety::{SafetyTier, analyze_sender_identity};
+        use zmail_security::sender_safety::{SafetyTier, analyze_message_sender};
 
         for (view, tier, remote_content) in [
             (FixtureView::ReaderSafetyInfo, SafetyTier::Info, false),
             (FixtureView::ReaderSafetyCaution, SafetyTier::Caution, false),
             (FixtureView::ReaderSafetyDanger, SafetyTier::Danger, true),
+            (FixtureView::ReaderSafetyDmarc, SafetyTier::Caution, true),
         ] {
             let (store, initial_view) = seeded(view)?;
             let InitialView::Thread(thread_id) = initial_view else {
@@ -2053,7 +2088,11 @@ mod tests {
             assert_eq!(thread.subject, SAFETY_SUBJECT);
             assert_eq!(thread.has_remote_content, remote_content, "{view:?}");
             let message = &thread.messages[0];
-            let report = analyze_sender_identity(&message.sender, message.reply_to.as_deref());
+            let report = analyze_message_sender(
+                &message.sender,
+                message.reply_to.as_deref(),
+                message.headers.authentication_results.as_deref(),
+            );
             assert_eq!(report.tier(), Some(tier), "{view:?}");
         }
         Ok(())
