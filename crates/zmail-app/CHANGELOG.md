@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.52.1](https://github.com/unicornops/zmail/compare/v0.52.0...v0.52.1) (2026-11-29)
+
+
+### Bug Fixes
+
+* **deps:** move curve25519-dalek to 5.1.0 for RUSTSEC-2026-0620 ([#608](https://github.com/unicornops/zmail/issues/608)) ([b97d2cc](https://github.com/unicornops/zmail/commit/b97d2cc48dd7c00f3afd9ab6a64e8d8a92373419))
+
 ## [0.52.0](https://github.com/unicornops/zmail/compare/v0.51.0...v0.52.0) (2026-11-29)
 
 
