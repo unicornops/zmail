@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.53.0](https://github.com/unicornops/zmail/compare/v0.52.1...v0.53.0) (2026-11-29)
+
+
+### Features
+
+* **reader:** one-click unsubscribe, after asking ([#607](https://github.com/unicornops/zmail/issues/607)) ([40cb031](https://github.com/unicornops/zmail/commit/40cb031a6301108bba1289592913fea7f9743d23))
+
 ## [0.52.1](https://github.com/unicornops/zmail/compare/v0.52.0...v0.52.1) (2026-11-29)
 
 
