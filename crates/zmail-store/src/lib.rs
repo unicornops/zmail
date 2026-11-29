@@ -4879,6 +4879,7 @@ impl LocalStore {
             "#,
             params![draft_id, DraftState::Queued.as_str(), now],
         )?;
+        address_history::draft_left_sending(&transaction, draft_id)?;
         transaction
             .commit()
             .context("failed to commit the outbox requeue transaction")
@@ -5025,6 +5026,7 @@ impl LocalStore {
             "#,
             params![draft_id, DraftState::Queued.as_str(), error.as_ref(), now],
         )?;
+        address_history::draft_left_sending(&transaction, draft_id)?;
         transaction
             .commit()
             .context("failed to commit the outbox retry transaction")
@@ -5068,6 +5070,7 @@ impl LocalStore {
             "#,
             params![draft_id, DraftState::Failed.as_str(), error.as_ref(), now],
         )?;
+        address_history::draft_left_sending(&transaction, draft_id)?;
         transaction
             .commit()
             .context("failed to commit the outbox failure transaction")

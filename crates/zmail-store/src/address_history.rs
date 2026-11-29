@@ -31,6 +31,11 @@
 //! - **Outbox counts** go up by one for every recipient of each message
 //!   delivered from this device ([`record_outbox_recipients`]), so a
 //!   recipient is suggested at once, before the sent copy syncs back.
+//!   That copy is the same message, so the mirror counts leave it out: a
+//!   mirrored message with the Message-ID of a draft this device is
+//!   sending or has sent ([`SENT_FROM_HERE`]) counts nothing (#205). A
+//!   draft that stops sending without being sent marks the history stale,
+//!   since its copy, if one synced, counts again.
 //!
 //! [`LocalStore::address_suggestions`] ranks matching addresses across
 //! every account with Firefox-style frecency: sent mail weighs more than
@@ -128,6 +133,25 @@ fn stale_key(account_id: i64) -> String {
     format!("address_history_stale:{account_id}")
 }
 
+/// Marks an account's history stale: the next sync that changes mail
+/// rebuilds it.
+pub(crate) fn mark_stale(conn: &Connection, account_id: i64) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO app_settings(key, value) VALUES (?1, '1')",
+        params![stale_key(account_id)],
+    )
+    .context("failed to mark the address history stale")?;
+    Ok(())
+}
+
+/// The Message-IDs of account `?1`'s messages sent, or being sent, from
+/// this device. The outbox counts their recipients, so their copies in
+/// the mirror do not.
+const SENT_FROM_HERE: &str = r#"
+    SELECT message_id_header FROM drafts
+    WHERE account_id = ?1 AND state IN ('sending', 'sent') AND message_id_header IS NOT NULL
+"#;
+
 /// Whether the account's history may no longer match its mirror.
 fn is_stale(conn: &Connection, account_id: i64) -> Result<bool> {
     Ok(conn
@@ -209,7 +233,7 @@ pub(crate) fn rebuild_account_address_history(
     let own = own_addresses(transaction, Some(account_id))?;
     let mut tallies: HashMap<String, Tally> = HashMap::new();
     {
-        let mut statement = transaction.prepare(
+        let mut statement = transaction.prepare(&format!(
             r#"
             SELECT messages.sender, messages.recipients, COUNT(*), MAX(messages.received_at)
             FROM messages
@@ -217,9 +241,11 @@ pub(crate) fn rebuild_account_address_history(
             JOIN mailboxes ON mailboxes.id = threads.mailbox_id
             WHERE mailboxes.account_id = ?1
               AND lower(COALESCE(mailboxes.role, '')) NOT IN ('junk', 'spam')
+              AND (messages.message_id_header IS NULL
+                   OR messages.message_id_header NOT IN ({SENT_FROM_HERE}))
             GROUP BY messages.sender, messages.recipients
-            "#,
-        )?;
+            "#
+        ))?;
         let mut rows = statement.query(params![account_id])?;
         while let Some(row) = rows.next()? {
             let sender: String = row.get(0)?;
@@ -316,11 +342,20 @@ impl AddressUse {
     }
 }
 
+/// A message row a partial write added, with its Message-ID, so the sent
+/// copy of a message from this device is left out as the rebuild leaves
+/// it out.
+#[derive(Debug)]
+struct AddedUse {
+    row: AddressUse,
+    message_id: Option<String>,
+}
+
 /// What a partial write did to the mail the history counts: the message
 /// rows it added, or that only a rebuild can follow it.
 #[derive(Debug, Default)]
 pub(crate) struct MirrorChanges {
-    added: Vec<AddressUse>,
+    added: Vec<AddedUse>,
     rebuild: bool,
 }
 
@@ -342,7 +377,7 @@ impl MirrorChanges {
             return;
         }
         for message in messages {
-            self.add(AddressUse::of(message));
+            self.add(AddressUse::of(message), message_id(message));
         }
     }
 
@@ -366,7 +401,7 @@ impl MirrorChanges {
             let row = AddressUse::of(message);
             match kept.get_mut(&row) {
                 Some(count) if *count > 0 => *count -= 1,
-                _ => self.add(row),
+                _ => self.add(row, message_id(message)),
             }
         }
         if kept.values().any(|count| *count > 0) {
@@ -374,18 +409,27 @@ impl MirrorChanges {
         }
     }
 
-    fn add(&mut self, row: AddressUse) {
+    fn add(&mut self, row: AddressUse, message_id: Option<String>) {
         // Adding a row gives what the rebuild gives when times compare the
         // same as text and as instants: the rebuild takes the greatest
         // `received_at` of equal headers as text. That holds for whole
         // seconds in UTC, which is how the adapters that write partially
         // (Proton) format them; anything else is left to the rebuild.
         if is_utc_seconds(&row.received_at) {
-            self.added.push(row);
+            self.added.push(AddedUse { row, message_id });
         } else {
             self.rebuild = true;
         }
     }
+}
+
+/// The Message-ID `message` is stored with.
+fn message_id(message: &MessageSnapshot) -> Option<String> {
+    message
+        .headers
+        .message_id
+        .clone()
+        .filter(|id| !id.is_empty())
 }
 
 /// Whether `value` is `YYYY-MM-DDTHH:MM:SS+00:00`.
@@ -431,8 +475,16 @@ pub(crate) fn apply_mirror_changes(
     }
 
     let own = own_addresses(transaction, Some(account_id))?;
+    let mut sent_from_here = transaction.prepare_cached(&format!(
+        "SELECT EXISTS(SELECT 1 FROM ({SENT_FROM_HERE}) WHERE message_id_header = ?2)"
+    ))?;
     let mut tallies: HashMap<String, Tally> = HashMap::new();
-    for row in &changes.added {
+    for AddedUse { row, message_id } in &changes.added {
+        if let Some(message_id) = message_id
+            && sent_from_here.query_row(params![account_id, message_id], |found| found.get(0))?
+        {
+            continue;
+        }
         let at = parse_utc(&row.received_at);
         tally_messages(&mut tallies, &own, &row.sender, &row.recipients, at, 1);
     }
@@ -528,6 +580,18 @@ fn tally(
         .entry(address)
         .or_default()
         .add(participant.name.as_deref(), at, sent, received);
+}
+
+/// Draft `draft_id` stopped sending without being sent (it failed, or
+/// went back to the queue): a copy of it that synced meanwhile was left
+/// out of the mirror counts, and counts again, so the history is marked
+/// stale.
+pub(crate) fn draft_left_sending(conn: &Connection, draft_id: i64) -> Result<()> {
+    let account_id: i64 = conn
+        .prepare_cached("SELECT account_id FROM drafts WHERE id = ?1")?
+        .query_row(params![draft_id], |row| row.get(0))
+        .context("failed to load the draft's account")?;
+    mark_stale(conn, account_id)
 }
 
 /// Counts one message delivered from this device to each of `recipients`
