@@ -75,7 +75,7 @@ use crate::actions::{
     Forward, NextMessage, PageDown, PageUp, PreviousMessage, Reply, ReplyAll, ScrollDown, ScrollUp,
     ToggleMessage,
 };
-use crate::components::{Button, IconButton, ModalState};
+use crate::components::{Button, IconButton, ModalState, Scrollbar};
 use crate::compose::ComposeView;
 use crate::pane::{dispatch_from, pane_focus_indicator};
 use crate::styles::UiColors;
@@ -770,13 +770,22 @@ impl Render for ReaderView {
                     self.list_state.clone(),
                     cx.processor(|reader, index, window, cx| reader.render_item(index, window, cx)),
                 )
-                .flex_1()
-                .w_full();
+                .size_full();
                 // With web views, the host follows the list's viewport.
-                match self.web.host() {
+                let list = match self.web.host() {
                     Some(host) => host.viewport(list).into_any_element(),
                     None => list.into_any_element(),
-                }
+                };
+                // The overlay scrollbar sits in the messages' right
+                // padding, clear of the web views placed inside it.
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(list)
+                    .child(Scrollbar::for_list("reader-scrollbar", &self.list_state))
+                    .into_any_element()
             })
             .children(self.render_source(&colors, cx))
             .children(self.render_link_prompt(&colors, cx))

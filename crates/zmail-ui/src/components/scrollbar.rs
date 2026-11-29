@@ -1,5 +1,5 @@
-//! `Scrollbar`: an overlay scrollbar for a scrolling `div` or
-//! `uniform_list`, following `PlatformStyle::scrollbar`.
+//! `Scrollbar`: an overlay scrollbar for a scrolling `div`, a
+//! `uniform_list` or a `list`, following `PlatformStyle::scrollbar`.
 //!
 //! - macOS and Linux: drawn over the content, hidden while idle, shown
 //!   while scrolling or hovered, and wider while hovered or dragged. On
@@ -20,9 +20,9 @@ use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use gpui::{
     App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId, Hitbox, HitboxBehavior,
-    InspectorElementId, IntoElement, LayoutId, Length, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Orientation, Pixels, Position, Role, ScrollHandle, Size, Style, Task,
-    UniformListScrollHandle, Window, accesskit, fill, point, px, rgb, size,
+    InspectorElementId, IntoElement, LayoutId, Length, ListState, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Orientation, Pixels, Position, Role, ScrollHandle, Size, Style,
+    Task, UniformListScrollHandle, Window, accesskit, fill, point, px, rgb, size,
 };
 
 use crate::styles::{Platform, ScrollbarBehavior, contrast::mix};
@@ -101,11 +101,68 @@ pub(crate) fn scrolled_percent(scrolled: f32, max_scroll: f32) -> f64 {
     f64::from((scrolled / max_scroll).clamp(0.0, 1.0) * 100.0).round()
 }
 
+/// What a scrollbar scrolls: a `div` or `uniform_list` (a
+/// [`ScrollHandle`]), or a `list` of items of differing heights (its
+/// [`ListState`]).
+#[derive(Clone)]
+enum ScrollSource {
+    Handle(ScrollHandle),
+    List(ListState),
+}
+
+impl ScrollSource {
+    /// The visible height.
+    fn viewport(&self) -> f32 {
+        f32::from(match self {
+            Self::Handle(handle) => handle.bounds().size.height,
+            Self::List(state) => state.viewport_bounds().size.height,
+        })
+    }
+
+    /// How far the view can scroll. A list knows only the heights of the
+    /// items it has measured; while a drag is in progress it holds the
+    /// height it had when the drag started, so the thumb stays under the
+    /// pointer.
+    fn max_scroll(&self) -> f32 {
+        f32::from(match self {
+            Self::Handle(handle) => handle.max_offset().y,
+            Self::List(state) => state.max_offset_for_scrollbar().y,
+        })
+    }
+
+    /// How far down the view is scrolled.
+    fn scrolled(&self) -> f32 {
+        -f32::from(match self {
+            Self::Handle(handle) => handle.offset().y,
+            Self::List(state) => state.scroll_px_offset_for_scrollbar().y,
+        })
+    }
+
+    /// Scrolls the view `scrolled` pixels down from the top.
+    fn scroll_to(&self, scrolled: f32) {
+        match self {
+            Self::Handle(handle) => handle.set_offset(point(handle.offset().x, px(-scrolled))),
+            Self::List(state) => state.set_offset_from_scrollbar(point(px(0.), px(-scrolled))),
+        }
+    }
+
+    /// A drag of the thumb starts or ends.
+    fn set_dragging(&self, dragging: bool) {
+        if let Self::List(state) = self {
+            if dragging {
+                state.scrollbar_drag_started();
+            } else {
+                state.scrollbar_drag_ended();
+            }
+        }
+    }
+}
+
 /// A vertical overlay scrollbar. Place it as the last child of a
 /// `.relative()` wrapper around the scrolling element.
 pub(crate) struct Scrollbar {
     id: ElementId,
-    handle: ScrollHandle,
+    source: ScrollSource,
 }
 
 impl Scrollbar {
@@ -113,7 +170,7 @@ impl Scrollbar {
     pub(crate) fn vertical(id: impl Into<ElementId>, handle: &ScrollHandle) -> Self {
         Self {
             id: id.into(),
-            handle: handle.clone(),
+            source: ScrollSource::Handle(handle.clone()),
         }
     }
 
@@ -125,7 +182,15 @@ impl Scrollbar {
         let base = handle.0.borrow().base_handle.clone();
         Self {
             id: id.into(),
-            handle: base,
+            source: ScrollSource::Handle(base),
+        }
+    }
+
+    /// A scrollbar for a `list` drawn from `state`.
+    pub(crate) fn for_list(id: impl Into<ElementId>, state: &ListState) -> Self {
+        Self {
+            id: id.into(),
+            source: ScrollSource::List(state.clone()),
         }
     }
 }
@@ -169,8 +234,8 @@ impl Element for Scrollbar {
         node.set_min_numeric_value(0.0);
         node.set_max_numeric_value(100.0);
         node.set_numeric_value(scrolled_percent(
-            -f32::from(self.handle.offset().y),
-            f32::from(self.handle.max_offset().y),
+            self.source.scrolled(),
+            self.source.max_scroll(),
         ));
     }
 
@@ -238,10 +303,10 @@ impl Element for Scrollbar {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let handle = self.handle.clone();
-        let viewport = f32::from(handle.bounds().size.height);
-        let max_scroll = f32::from(handle.max_offset().y);
-        let scrolled = -f32::from(handle.offset().y);
+        let source = self.source.clone();
+        let viewport = source.viewport();
+        let max_scroll = source.max_scroll();
+        let scrolled = source.scrolled();
         let track_top = bounds.top() + px(EDGE_PADDING);
         let track = f32::from(bounds.size.height) - EDGE_PADDING * 2.0;
         let Some(geometry) = thumb_geometry(track, viewport, max_scroll, scrolled) else {
@@ -327,7 +392,7 @@ impl Element for Scrollbar {
         let hitbox = prepaint.hitbox.clone();
         window.on_mouse_event({
             let state = state.clone();
-            let handle = handle.clone();
+            let source = source.clone();
             move |event: &MouseMoveEvent, phase, window, _cx| {
                 if phase != DispatchPhase::Bubble {
                     return;
@@ -339,10 +404,15 @@ impl Element for Scrollbar {
                 if let Some(grab) = state.drag_grab {
                     if event.pressed_button == Some(MouseButton::Left) {
                         let thumb_offset = f32::from(event.position.y - track_top) - grab;
-                        let new = scroll_for_thumb(thumb_offset, geometry, track, max_scroll);
-                        handle.set_offset(point(handle.offset().x, px(-new)));
+                        source.scroll_to(scroll_for_thumb(
+                            thumb_offset,
+                            geometry,
+                            track,
+                            max_scroll,
+                        ));
                     } else {
                         state.drag_grab = None;
+                        source.set_dragging(false);
                     }
                     changed = true;
                 }
@@ -355,7 +425,7 @@ impl Element for Scrollbar {
         let hitbox = prepaint.hitbox.clone();
         window.on_mouse_event({
             let state = state.clone();
-            let handle = handle.clone();
+            let source = source.clone();
             move |event: &MouseDownEvent, phase, window, cx| {
                 if phase != DispatchPhase::Bubble
                     || event.button != MouseButton::Left
@@ -371,11 +441,11 @@ impl Element for Scrollbar {
                 } else {
                     // A click on the track centres the thumb there.
                     let grab = geometry.length / 2.0;
-                    let new = scroll_for_thumb(along - grab, geometry, track, max_scroll);
-                    handle.set_offset(point(handle.offset().x, px(-new)));
+                    source.scroll_to(scroll_for_thumb(along - grab, geometry, track, max_scroll));
                     grab
                 };
                 state.borrow_mut().drag_grab = Some(grab);
+                source.set_dragging(true);
                 cx.stop_propagation();
                 window.refresh();
             }
@@ -385,6 +455,7 @@ impl Element for Scrollbar {
             let state = state.clone();
             move |_: &MouseUpEvent, phase, window, _cx| {
                 if phase == DispatchPhase::Bubble && state.borrow_mut().drag_grab.take().is_some() {
+                    source.set_dragging(false);
                     window.refresh();
                 }
             }
