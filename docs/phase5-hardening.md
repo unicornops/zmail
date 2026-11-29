@@ -9,6 +9,7 @@ This section records what ships today, so nobody relies on support that does not
 ### Keyboard
 
 - Every command is a GPUI action with a key binding (`crates/zmail-ui/keymaps/default.json`, plus `macos.json` on macOS), a menu entry and a command palette entry (Ctrl+K, Cmd+K on macOS). Settings → Keyboard offers an optional Gmail keymap, and a keymap file of your own (`keymap.json` beside the store) adds or takes over keys ([Your own keys in the desktop app](./features.md#your-own-keys-in-the-desktop-app)). Ctrl+/ (Cmd+/) and the Gmail keymap's `?` open a cheat sheet of the bound keys.
+- Ctrl+Shift+P (Cmd+Shift+P on macOS) turns privacy mode on and off from anywhere in the main window, the search field included, without being a plain key in any text field ([Privacy mode](./features.md#privacy-mode)); turning it on or off is announced.
 - Each pane (sidebar, message list, reader, compose) has its own focus. F6 and Ctrl+Tab move between panes, and Shift+F6 and Ctrl+Shift+Tab move back. Arrow keys, Home and End move the selection in the focused pane, and Enter opens it.
 - Tab and Shift+Tab move through the controls of the focused pane, in the order they are drawn, and come back round to the pane itself, so Tab never leaves the pane: in the reader, the conversation's buttons, each message's sender, recipient summary (Show details), Reply and More, its banners (Load remote content, Always for this sender, Block, Looks safe, Show details) and its attachments' Open and Save As; in the sidebar, Add Account, the account toggles and Fix…; in the message list, its header's buttons and an Outbox row's Retry now, Trust New Key…, Forget Saved Keys… or Re-authenticate. Escape from a control, from the reader or from the sidebar goes back to the message list. In compose and in dialogs, Tab moves between fields and buttons as usual.
 - Text fields are real editors, with selection, copy, cut, paste, undo and redo, word movement and IME input.
@@ -23,6 +24,7 @@ GPUI (pinned to a Zed stable release, see `docs/upstream/zed.md`) ships AccessKi
 - **Structure.**
   - The sidebar is a tree: levels, expanded state, and Expand/Collapse actions. Rows read "Unified Inbox, 5 unread" or "Work account, Updated just now".
   - The message list is a multi-select list box. Rows read "Unread, from Alice, Lunch on Friday, 10:42, has attachments", with the preview line and the full date as the description.
+  - In privacy mode, every row but the selected one reads "Hidden message", then only its state and date ("Hidden message, unread, flagged, 10:42, has attachments"), with the date as the description: no sender, subject, preview or folder.
   - The reader is a pane with a "Conversation actions" toolbar, the subject as a heading, and each message as an article ("Unread message, from Alice, …") that can be expanded and collapsed.
   - Compose is a form named after its subject.
   - Settings is a tab list of sections, with headings. Each account's controls are grouped under the account's name.

@@ -39,6 +39,7 @@
   - [ADR 0007: Terminal UI](./adr/0007-terminal-ui.md)
   - [ADR 0008: Zmail's own JMAP client library](./adr/0008-own-jmap-client-library.md)
   - [ADR 0009: One TLS trust policy](./adr/0009-one-tls-trust-policy.md)
+  - [ADR 0010: Privacy mode](./adr/0010-privacy-mode.md)
 
 # Project
 

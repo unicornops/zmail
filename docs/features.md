@@ -29,6 +29,7 @@ What is built so far (Zmail is beta, so expect gaps and rough edges):
 - release archives ship platform binaries plus a Linux `.deb`, a macOS DMG (Developer ID signed and notarised), and a Windows MSI installer, each with checksums and a build provenance attestation; the Windows and Linux downloads are not signed (see [Installing Zmail](./install.md))
 - a terminal UI for reading, triaging and writing mail (with saving attachments, sender-safety warnings, a `:` command palette and a user keymap file), `zmail-app tui` ([ADR 0007](./adr/0007-terminal-ui.md); see [Terminal UI](./tui.md)): Pine/Alpine-style screens on the same encrypted store, every string from mail filtered for escape sequences before it reaches the terminal; delete, archive, save to a folder, flag and mark read with undo, sharing the desktop app's mail actions; Pico-style compose, reply and forward with drafts, attachments, undo-send and an Outbox; and Setup → Accounts to add (with autodiscovery, a connection test, OAuth through the browser, and Proton sign-in in builds with Proton), change and delete accounts, through the same account setup code as the desktop app (`zmail-setup`)
 - screen-reader roles, names and announcements through AccessKit (VoiceOver, UI Automation, AT-SPI), Windows contrast themes and macOS Increase Contrast, reduced motion, text size up to 200% and 24px pointer targets; not yet checked with a real screen reader (see [`docs/phase5-hardening.md`](./phase5-hardening.md#accessibility))
+- privacy mode, for reading mail in a public place or while sharing the screen: only the selected conversation shows its sender, subject and preview, in the desktop app and the terminal UI ([Privacy mode](#privacy-mode), [ADR 0010](./adr/0010-privacy-mode.md))
 - Phase 5 hardening and release policy documentation
 
 ## Settings → Mail
@@ -41,6 +42,20 @@ The desktop app's Settings window has a Mail section. Each choice is saved and a
 - **Background indexing:** downloads the messages you have not opened, newest first and within each account's cache budget, so [search](./search.md) can find words in them (IMAP accounts only; other accounts download whole messages as they sync). Turning it off stops after the current batch; turning it on resumes after the next sync.
   - **On battery power:** Pause (the default) or Keep Indexing. Zmail can tell it runs on battery only on Linux so far; elsewhere indexing never pauses for this.
   - **On metered connections:** Pause (the default) or Keep Indexing. Zmail cannot tell yet when a connection is metered, so for now this changes nothing.
+
+## Privacy mode
+
+For reading mail in a public place or while sharing the screen, privacy mode shows the details of the selected conversation only ([ADR 0010](./adr/0010-privacy-mode.md)):
+
+- **Every other row** of the message list, search results, Drafts and the Outbox shows grey bars instead of its sender, subject and preview, and a plain circle instead of the sender's avatar. Its unread, flag and attachment markers, a failed message's alert, the account's colour and the date stay, so the list can still be read and moved through. The bars' lengths come from the row, not its text, and the text is never drawn underneath them.
+- **Only selection reveals a row.** Moving the selection shows the new conversation and hides the one left behind; hovering shows nothing. In a selection of several conversations, only the one the selection moved to last shows.
+- **Screen readers** hear a hidden row as "Hidden message", then only its state and date ("Hidden message, unread, flagged, 10:42, has attachments").
+- **Notifications** say only "New mail" (or how many messages) and the account, whatever Settings → Mail says; a compose window's title is "New Message" rather than its subject; and new messages suggest no addresses.
+- **Turning it on and off:** Ctrl+Shift+P (Cmd+Shift+P on macOS), View → Privacy Mode On/Off and the command palette, the toolbar's switch, or Settings → Privacy → On a shared screen. While it is on, the toolbar shows a highlighted Privacy Mode button.
+- **It is remembered:** Zmail starts in privacy mode when it was on when Zmail quit. Settings → Privacy → When Zmail starts → Always On starts in it every time.
+- **In the terminal UI** `H` turns it on and off (on every screen but Compose and the account forms), the title bar says PRIVACY, hidden rows show `▒` bars (`#` in ASCII mode), Tab and `Ctrl-T` in Compose offer no addresses, and Setup has "Start in privacy mode" ([Terminal UI](./tui.md#screens-and-keys)). The two frontends share the setting.
+
+The sidebar's folder and label names and the account names are not hidden; hide the sidebar (Ctrl+B, Cmd+B on macOS) as well when they would say too much.
 
 ## Your own keys in the desktop app
 

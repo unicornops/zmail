@@ -32,6 +32,7 @@ The app is organised as a Rust workspace with separate crates for UI, store, syn
 - `docs/adr/0007-terminal-ui.md`: a terminal UI as a second frontend (`zmail-tui`, `zmail-app tui`), terminal escape-sequence filtering, one syncing process; Pine/Alpine-style screens, Zellij-style copy and paste
 - `docs/adr/0008-own-jmap-client-library.md`: Zmail's own JMAP client library (`crates/jmap-wire`), the four steps that moved `zmail-jmap` onto it from `jmap-client` (finished: `jmap-client` is gone), and what making the library a project of its own still needs; tracked in #132
 - `docs/adr/0009-one-tls-trust-policy.md`: one TLS trust policy for every mail connection (IMAP, SMTP, JMAP over HTTPS and WebSocket, OAuth, discovery): the operating system's verifier, in one shared configuration (`zmail_security::tls::client_config`); Proton keeps its pinned one, and `webpki-roots` remains only for remote images and `jmap-wire`'s default; tracked in #471
+- `docs/adr/0010-privacy-mode.md`: privacy mode (#501), shared by both frontends: every conversation but the selected one drawn as placeholder bars with no text laid out, announced as hidden, notifications without content, no recipient suggestions; the conservative choices made and the questions left for Rob
 
 ## Workspace Overview
 
