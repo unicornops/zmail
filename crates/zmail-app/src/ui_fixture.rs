@@ -43,10 +43,12 @@ pub(crate) enum FixtureView {
     /// An account in its first sync: skeleton rows.
     Syncing,
     /// The outbox with a message sending, one waiting for a retry, one
-    /// that failed, one stopped by a recipient's key change and one whose
-    /// send was interrupted. (A queued message would be sent, and fail, as
-    /// soon as the window opens.) The interrupted one lists first, so it
-    /// is the row selected on the focused list's accent fill (#407).
+    /// waiting to send, one that failed, one stopped by a recipient's key
+    /// change and one whose send was interrupted. The waiting one is due
+    /// a day later, so the window's first outbox run leaves it waiting
+    /// (one due at once would be sent, and fail, as soon as the window
+    /// opens; #187). The interrupted one lists first, so it is the row
+    /// selected on the focused list's accent fill (#407).
     Outbox,
     /// The same outbox with compact (one-line) rows.
     OutboxCompact,
@@ -925,8 +927,8 @@ fn seed_outbox(store: &LocalStore, account_id: i64) -> Result<()> {
         .into_iter()
         .next()
         .context("the fixture account has no identity")?;
-    let queue = |to: &str, subject: &str| -> Result<i64> {
-        let draft_id = store.create_draft(&NewDraft {
+    let draft = |to: &str, subject: &str| -> Result<i64> {
+        store.create_draft(&NewDraft {
             account_id,
             identity_id: identity.id,
             to: vec![to.to_owned()],
@@ -935,9 +937,9 @@ fn seed_outbox(store: &LocalStore, account_id: i64) -> Result<()> {
             subject: subject.to_owned(),
             body: "Thanks, see you there.\n\nSam".to_owned(),
             threading: Default::default(),
-        })?;
-        store.queue_draft(draft_id)
+        })
     };
+    let queue = |to: &str, subject: &str| -> Result<i64> { store.queue_draft(draft(to, subject)?) };
     // Claimed first, so it is the one sending.
     queue(
         "Priya Raman <priya.raman@example.org>",
@@ -954,6 +956,11 @@ fn seed_outbox(store: &LocalStore, account_id: i64) -> Result<()> {
         retrying,
         "421 4.7.0 Try again later",
         std::time::Duration::from_secs(5 * 60),
+    )?;
+    // Not due until tomorrow, so nothing sends it while the window is open.
+    store.queue_draft_after(
+        draft("Mei Chen <mei.chen@example.org>", "Re: Slides for Thursday")?,
+        std::time::Duration::from_secs(24 * 60 * 60),
     )?;
     let failed = queue(
         "Programme Committee <talks@example.net>",
