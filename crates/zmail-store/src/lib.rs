@@ -13062,6 +13062,7 @@ mod tests {
             pane_widths: PaneWidths {
                 sidebar: Some(220.0),
                 message_list: None,
+                message_list_height: Some(280.0),
             },
             sidebar_collapsed: true,
             sidebar_tree: Default::default(),

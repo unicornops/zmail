@@ -140,7 +140,7 @@ fn appearance_changes_apply_to_the_main_window_live(cx: &mut TestAppContext) {
 
     // Reading pane off: the list and the reader take turns beside the
     // sidebar, and opening a row shows it in place of the list.
-    pick(&reading_pane, 1, &mut window_cx);
+    pick(&reading_pane, 2, &mut window_cx);
     assert_eq!(preferences(&harness).reading_pane, ReadingPanePosition::Off);
     let layout = cx.read_entity(&view, |view, _| view.pane_layout());
     assert!(layout.stacked && layout.sidebar.is_some());
@@ -163,6 +163,48 @@ fn appearance_changes_apply_to_the_main_window_live(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_reading_pane_can_sit_below_the_list(cx: &mut TestAppContext) {
+    let (view, cx, harness) = open_workspace(cx, Setup::Mail);
+    cx.update(|_, cx| settings::open(Some(SettingsSection::Appearance), cx));
+    cx.run_until_parked();
+    let (root, mut window_cx) = settings_window(cx);
+    let [_, _, reading_pane] =
+        root.read_with(&window_cx, |root, cx| root.appearance().read(cx).selects());
+    let label = |window_cx: &VisualTestContext| {
+        reading_pane.read_with(window_cx, |select, _| {
+            select.selected_label().map(|label| label.to_string())
+        })
+    };
+    assert_eq!(label(&window_cx).as_deref(), Some("Beside the List"));
+
+    // Below the List is offered, saved, and moves the reader under the
+    // list in the main window at once.
+    pick(&reading_pane, 1, &mut window_cx);
+    assert_eq!(label(&window_cx).as_deref(), Some("Below the List"));
+    assert_eq!(
+        preferences(&harness).reading_pane,
+        ReadingPanePosition::Bottom
+    );
+    let layout = cx.read_entity(&view, |view, _| view.pane_layout());
+    assert!(!layout.stacked && layout.reader_below.is_some());
+    assert!(cx.debug_bounds("split-handle-list-height-split").is_some());
+    assert!(cx.debug_bounds("split-handle-list-split").is_none());
+
+    // Settings shows the saved choice when it opens again.
+    root.update(&mut window_cx, |root, cx| {
+        root.appearance()
+            .update(cx, |appearance, cx| appearance.reload(cx))
+    });
+    assert_eq!(label(&window_cx).as_deref(), Some("Below the List"));
+
+    // Back beside the list.
+    pick(&reading_pane, 0, &mut window_cx);
+    let layout = cx.read_entity(&view, |view, _| view.pane_layout());
+    assert!(!layout.stacked && layout.reader_below.is_none());
+    assert!(cx.debug_bounds("split-handle-list-split").is_some());
+}
+
+#[gpui::test]
 fn the_window_opens_with_the_saved_reading_pane(cx: &mut TestAppContext) {
     let (view, cx, _harness) = open_workspace_with(
         cx,
@@ -177,6 +219,23 @@ fn the_window_opens_with_the_saved_reading_pane(cx: &mut TestAppContext) {
         },
     );
     assert!(cx.read_entity(&view, |view, _| view.pane_layout().stacked));
+}
+
+#[gpui::test]
+fn the_window_opens_with_the_reader_below_the_list_when_saved(cx: &mut TestAppContext) {
+    let (view, cx, _harness) = open_workspace_with(
+        cx,
+        Setup::Mail,
+        |_| InitialView::Inbox,
+        |store| {
+            store
+                .update_ui_preferences(|preferences| {
+                    preferences.reading_pane = ReadingPanePosition::Bottom;
+                })
+                .expect("saved");
+        },
+    );
+    assert!(cx.read_entity(&view, |view, _| view.pane_layout().reader_below.is_some()));
 }
 
 #[gpui::test]

@@ -380,4 +380,79 @@ mod tests {
         cx.simulate_keystrokes("home left");
         assert_eq!(panes.read_with(cx, |panes, _| panes.width), 200.0);
     }
+
+    /// A pane above a horizontal handle, and one below it.
+    struct Stacked {
+        height: f32,
+    }
+
+    impl Render for Stacked {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .child(div().h(px(self.height)).w_full())
+                .child(
+                    SplitHandle::new("split", self.height)
+                        .horizontal()
+                        .range(100.0, 300.0)
+                        .default_width(160.0)
+                        .on_resize(cx.listener(|panes, height: &f32, _, cx| {
+                            panes.height = *height;
+                            cx.notify();
+                        })),
+                )
+                .child(div().flex_1().w_full())
+        }
+    }
+
+    #[gpui::test]
+    fn a_horizontal_handle_resizes_the_pane_above_it(cx: &mut TestAppContext) {
+        let (panes, cx) = cx.add_window_view(|_, _| Stacked { height: 160.0 });
+        cx.run_until_parked();
+        let height =
+            |cx: &mut gpui::VisualTestContext| panes.read_with(cx, |panes, _| panes.height);
+
+        // Dragging down grows the pane above; sideways moves do nothing.
+        let x = px(100.0);
+        let button = Some(MouseButton::Left);
+        cx.simulate_event(MouseDownEvent {
+            position: point(x, px(160.0)),
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseMoveEvent {
+            position: point(px(400.0), px(200.0)),
+            pressed_button: button,
+            modifiers: Modifiers::default(),
+        });
+        assert_eq!(height(cx), 200.0);
+        // Far past the maximum: clamped to 300.
+        cx.simulate_event(MouseMoveEvent {
+            position: point(x, px(900.0)),
+            pressed_button: button,
+            modifiers: Modifiers::default(),
+        });
+        cx.simulate_event(MouseUpEvent {
+            position: point(x, px(900.0)),
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        });
+        assert_eq!(height(cx), 300.0);
+
+        // Up and down move it from the keyboard; left and right do not.
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("up shift-up");
+        assert_eq!(height(cx), 300.0 - KEY_STEP - KEY_STEP_LARGE);
+        cx.simulate_keystrokes("left right");
+        assert_eq!(height(cx), 300.0 - KEY_STEP - KEY_STEP_LARGE);
+        cx.simulate_keystrokes("down");
+        assert_eq!(height(cx), 300.0 - KEY_STEP_LARGE);
+        cx.simulate_keystrokes("home");
+        assert_eq!(height(cx), 100.0);
+    }
 }

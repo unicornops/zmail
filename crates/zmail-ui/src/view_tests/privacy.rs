@@ -7,6 +7,7 @@
 //! follow it.
 
 use gpui::{AppContext as _, Modifiers, Role, TestAppContext, VisualTestContext};
+use zmail_core::preferences::ReadingPanePosition;
 use zmail_notify::{NewMailArrival, NewMailBatch};
 
 use super::compose::{new_draft, state, suggestions};
@@ -139,6 +140,44 @@ fn moving_the_selection_reveals_the_new_row_and_hides_the_old(cx: &mut TestAppCo
         hidden(&thread_row(second), cx),
         "the rest of the selection is hidden"
     );
+}
+
+#[gpui::test]
+fn it_works_with_the_reader_below_the_list(cx: &mut TestAppContext) {
+    let (view, cx, harness) = open_workspace_with(
+        cx,
+        Setup::Mail,
+        |_| InitialView::Inbox,
+        |store| {
+            store
+                .update_ui_preferences(|preferences| {
+                    preferences.reading_pane = ReadingPanePosition::Bottom;
+                })
+                .expect("saved");
+        },
+    );
+    assert!(cx.read_entity(&view, |view, _| view.pane_layout().reader_below.is_some()));
+    let [first, second, third] = [0, 1, 2].map(|index| harness.threads[index]);
+
+    keys("secondary-shift-p", cx);
+    assert!(privacy_on(cx));
+    assert!(shown(&thread_row(first), cx), "the selected row shows");
+    for thread in [second, third] {
+        assert!(hidden(&thread_row(thread), cx), "the others are hidden");
+    }
+    // The reader below still shows the open conversation.
+    assert!(cx.debug_bounds("reader-more").is_some());
+
+    // Moving the selection reveals the new row and hides the old one.
+    keys("down", cx);
+    assert_eq!(super::selected_thread(&view, cx), Some(second));
+    assert!(shown(&thread_row(second), cx));
+    assert!(hidden(&thread_row(first), cx));
+
+    keys("secondary-shift-p", cx);
+    for thread in [first, second, third] {
+        assert!(shown(&thread_row(thread), cx), "off again: every row shows");
+    }
 }
 
 #[gpui::test]

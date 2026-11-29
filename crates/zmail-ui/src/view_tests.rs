@@ -53,6 +53,7 @@ mod reader;
 mod reader_attachments;
 mod reader_long;
 mod reader_safety;
+mod reading_pane;
 mod search;
 mod send_checks;
 mod settings;
@@ -1867,6 +1868,7 @@ fn saved_pane_widths_apply_at_startup(cx: &mut TestAppContext) {
                     preferences.pane_widths = PaneWidths {
                         sidebar: Some(240.),
                         message_list: Some(460.),
+                        ..PaneWidths::default()
                     };
                 })
                 .expect("the preferences save");

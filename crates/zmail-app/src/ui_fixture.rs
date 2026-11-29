@@ -1751,6 +1751,7 @@ mod tests {
             "outbox",
             "outbox-compact",
             "reader",
+            "reader-bottom",
             "reader-expanded",
             "reader-long",
             "reader-selection",
@@ -2104,6 +2105,22 @@ mod tests {
         // Bodies are seeded, so opening the thread never tries to fetch
         // them from a server.
         assert_eq!(store.messages_missing_bodies(thread_id)?, Some(Vec::new()));
+        Ok(())
+    }
+
+    #[test]
+    fn reader_bottom_opens_the_roadmap_thread_below_the_list() -> Result<()> {
+        let (store, initial_view) = seeded(FixtureView::ReaderBottom)?;
+        let (reader_store, reader_view) = seeded(FixtureView::Reader)?;
+        assert_eq!(initial_view, reader_view);
+        assert_eq!(
+            store.ui_preferences()?.reading_pane,
+            ReadingPanePosition::Bottom
+        );
+        assert_eq!(
+            reader_store.ui_preferences()?.reading_pane,
+            ReadingPanePosition::Right
+        );
         Ok(())
     }
 

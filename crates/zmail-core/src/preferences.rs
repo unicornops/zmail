@@ -475,6 +475,7 @@ mod tests {
             pane_widths: PaneWidths {
                 sidebar: Some(240.0),
                 message_list: Some(420.5),
+                message_list_height: Some(310.0),
             },
             sidebar_collapsed: true,
             sidebar_tree: SidebarTree {
@@ -675,6 +676,41 @@ mod tests {
         let partial_widths = UiPreferences::from_json(r#"{"pane_widths":{"sidebar":250}}"#);
         assert_eq!(partial_widths.pane_widths.sidebar, Some(250.0));
         assert_eq!(partial_widths.pane_widths.message_list, None);
+    }
+
+    #[test]
+    fn the_list_height_loads_from_older_and_damaged_records() {
+        // Written before the reading pane could sit below the list: the
+        // widths load and the height is left to the layout's default.
+        let old = UiPreferences::from_json(
+            r#"{"reading_pane":"bottom","pane_widths":{"sidebar":250,"message_list":400}}"#,
+        );
+        assert_eq!(old.reading_pane, ReadingPanePosition::Bottom);
+        assert_eq!(
+            old.pane_widths,
+            PaneWidths {
+                sidebar: Some(250.0),
+                message_list: Some(400.0),
+                message_list_height: None,
+            }
+        );
+
+        // A height that no longer parses falls back alone.
+        let damaged = UiPreferences::from_json(
+            r#"{"pane_widths":{"sidebar":250,"message_list_height":"tall"}}"#,
+        );
+        assert_eq!(damaged.pane_widths.sidebar, Some(250.0));
+        assert_eq!(damaged.pane_widths.message_list_height, None);
+
+        // A saved height round-trips; an unset one is not written.
+        let saved = UiPreferences::from_json(r#"{"pane_widths":{"message_list_height":300}}"#);
+        assert_eq!(saved.pane_widths.message_list_height, Some(300.0));
+        assert_eq!(UiPreferences::from_json(&saved.to_json()), saved);
+        assert!(
+            !UiPreferences::default()
+                .to_json()
+                .contains("message_list_height")
+        );
     }
 
     #[test]

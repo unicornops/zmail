@@ -157,7 +157,10 @@ fn clamp(value: f32, min: f32, max: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::styles::{MESSAGE_LIST_WIDTH, SIDEBAR_WIDTH};
+    use crate::styles::{
+        DETAIL_MIN_HEIGHT, MESSAGE_LIST_HEIGHT, MESSAGE_LIST_MIN_HEIGHT, MESSAGE_LIST_WIDTH,
+        SIDEBAR_WIDTH,
+    };
 
     fn layout(viewport: f32) -> PaneLayout {
         PaneLayout::compute(viewport, SIDEBAR_WIDTH, MESSAGE_LIST_WIDTH, false)
@@ -233,6 +236,77 @@ mod tests {
 
         assert_eq!(layout(720.0).without_reading_pane(), layout(720.0));
         assert!(!layout(1440.0).stacked);
+    }
+
+    /// Room under the toolbar in a default-sized window.
+    const PANES: f32 = 860.0;
+
+    #[test]
+    fn below_the_list_the_list_and_reader_share_the_width_beside_the_sidebar() {
+        let wide = layout(1440.0).below_the_list(PANES, MESSAGE_LIST_HEIGHT);
+        assert!(!wide.stacked);
+        assert_eq!(wide.sidebar, Some(SIDEBAR_WIDTH));
+        assert_eq!(
+            (wide.list, wide.detail),
+            (1440.0 - SIDEBAR_WIDTH, 1440.0 - SIDEBAR_WIDTH)
+        );
+        assert_eq!(
+            wide.reader_below,
+            Some(ListHeight {
+                height: MESSAGE_LIST_HEIGHT,
+                max: PANES - DETAIL_MIN_HEIGHT,
+            })
+        );
+
+        // 760-1099px: the same split across the whole window, the sidebar
+        // an overlay.
+        let overlay = layout(900.0).below_the_list(PANES, MESSAGE_LIST_HEIGHT);
+        assert_eq!(
+            (overlay.mode, overlay.sidebar, overlay.list, overlay.detail),
+            (LayoutMode::Overlay, None, 900.0, 900.0)
+        );
+        assert!(overlay.reader_below.is_some());
+        assert_eq!(
+            layout(760.0)
+                .below_the_list(PANES, MESSAGE_LIST_HEIGHT)
+                .reader_below
+                .map(|split| split.height),
+            Some(MESSAGE_LIST_HEIGHT)
+        );
+
+        // Below 760px: one pane at a time, as beside the list.
+        let single = layout(759.0).below_the_list(PANES, MESSAGE_LIST_HEIGHT);
+        assert_eq!(single, layout(759.0));
+        assert!(single.stacked && single.reader_below.is_none());
+
+        // The other positions never split the height.
+        assert_eq!(layout(1440.0).reader_below, None);
+        assert_eq!(layout(1440.0).without_reading_pane().reader_below, None);
+    }
+
+    #[test]
+    fn the_list_height_keeps_both_panes_their_minimum() {
+        let height = |panes: f32, list: f32| {
+            layout(1440.0)
+                .below_the_list(panes, list)
+                .reader_below
+                .expect("the reader is below the list")
+        };
+        // Out-of-range heights are pinned to the limits.
+        assert_eq!(height(PANES, 5.0).height, MESSAGE_LIST_MIN_HEIGHT);
+        assert_eq!(height(PANES, 5000.0).height, PANES - DETAIL_MIN_HEIGHT);
+        assert_eq!(height(PANES, 500.0).height, 500.0);
+
+        // A shorter window clamps the saved height; a taller one gives it
+        // back, since the layout never changes what was saved.
+        assert_eq!(height(600.0, 500.0).height, 600.0 - DETAIL_MIN_HEIGHT);
+        assert_eq!(height(1200.0, 500.0).height, 500.0);
+
+        // Too short for both minimums: the list keeps its own and the
+        // drag range collapses onto it.
+        let cramped = height(300.0, 500.0);
+        assert_eq!(cramped.height, MESSAGE_LIST_MIN_HEIGHT);
+        assert_eq!(cramped.max, MESSAGE_LIST_MIN_HEIGHT);
     }
 
     #[test]
