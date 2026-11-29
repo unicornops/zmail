@@ -58,6 +58,7 @@ mod settings;
 mod silent_failures;
 mod store_unlock;
 mod text_scale;
+mod user_keymap;
 
 /// What the store holds when the window opens.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -360,9 +361,11 @@ fn open_workspace_with(
             gpui_version: String::new(),
         },
     };
-    // The keymap the saved preferences pick, as `run()` binds it.
+    // The keymap the saved preferences pick, and the user's keymap file
+    // beside the store, as `run_unlocking()` binds them.
     let saved_keymap = store.ui_preferences().expect("the preferences load").keymap;
     let notifier = cx.update(|cx| {
+        keymap::load_user_keymap(&store, cx);
         keymap::bind_keymap(saved_keymap, cx);
         // The app-wide commands (Settings…), as `run()` registers them.
         crate::menus::init(cx);

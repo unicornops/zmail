@@ -182,16 +182,19 @@ pub(crate) fn use_keymap(store: &LocalStore, keymap: KeymapName, cx: &mut App) -
 mod tests {
     use std::collections::BTreeSet;
 
-    use gpui::TestAppContext;
+    use gpui::{App, KeyContext, Keystroke, TestAppContext};
     use zmail_core::preferences::KeymapName;
     use zmail_store::LocalStore;
 
     use super::{
-        DEFAULT_KEYMAP, GMAIL_KEYMAP, MACOS_KEYMAP, active_keymap, bind_keymap, parse_keymap,
-        use_keymap,
+        DEFAULT_KEYMAP, GMAIL_KEYMAP, KNOWN_CONTEXTS, MACOS_KEYMAP, USER_KEYMAP_FILE, UserKeymap,
+        active_keymap, bind_keymap, chorded, excludes_text_input, load_user_keymap, parse_keymap,
+        parse_user_keymap, unknown_context, use_keymap, user_keymap_path, window_context,
     };
-    use crate::actions::{ACTIONS_WITHOUT_KEYS, NewMessage};
+    use crate::actions::{ACTIONS_WITHOUT_KEYS, Archive, Forward, NewMessage, Reply};
     use crate::components::text_input;
+    use crate::menus::{MACOS_ONLY_ACTIONS, MenuModel, binding_label, menu_binding};
+    use crate::styles::Platform;
 
     #[gpui::test]
     fn binding_a_keymap_replaces_every_binding(cx: &mut TestAppContext) {
@@ -359,6 +362,444 @@ mod tests {
                     format!("{error:#}").contains(expected),
                     "{source}: {error:#}"
                 );
+            }
+        });
+    }
+
+    /// A user keymap file that rebinds keys every way the checks allow:
+    /// a key taken over in a context (Reply's, which gets another), a
+    /// plain key in the list, and a new chord window-wide.
+    const USER_KEYMAP: &str = r#"[
+        {
+            "context": "MessageList || Reader",
+            "bindings": {
+                "secondary-r": "zmail::Forward",
+                "secondary-shift-y": "zmail::Reply"
+            }
+        },
+        {
+            "context": "MessageList && !TextInput",
+            "bindings": { "x": "zmail::Archive" }
+        },
+        { "context": "Workspace", "bindings": { "secondary-alt-n": "zmail::NewMessage" } }
+    ]"#;
+
+    /// `keys` in GPUI syntax as this platform spells them
+    /// (`secondary-r` is `cmd-r` on macOS, `ctrl-r` elsewhere).
+    fn spelled(keys: &str) -> String {
+        let secondary = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        keys.replace("secondary", secondary)
+    }
+
+    /// The key context stack with focus in `contexts`, outermost first.
+    fn stack(contexts: &[&str]) -> Vec<KeyContext> {
+        contexts
+            .iter()
+            .map(|name| {
+                let mut context = KeyContext::new_with_defaults();
+                context.add(*name);
+                context
+            })
+            .collect()
+    }
+
+    /// The action `keys` runs with focus in `contexts`, by the bound keymap.
+    fn action_for(keys: &str, contexts: &[&str], cx: &App) -> Option<String> {
+        let keystrokes = keys
+            .split_whitespace()
+            .map(|key| Keystroke::parse(key).expect("the keystroke parses"))
+            .collect::<Vec<_>>();
+        let keymap = cx.key_bindings();
+        let keymap = keymap.borrow();
+        let (bindings, _) = keymap.bindings_for_input(&keystrokes, &stack(contexts));
+        bindings
+            .first()
+            .map(|binding| binding.action().name().to_owned())
+    }
+
+    /// Binds `keymap` with `source` as the user's keymap file.
+    fn bind_with_user_keymap(source: &str, keymap: KeymapName, cx: &mut App) {
+        let bindings = parse_user_keymap(source, cx).expect("the user keymap is accepted");
+        cx.set_global(UserKeymap {
+            path: None,
+            bindings,
+            error: None,
+        });
+        bind_keymap(keymap, cx);
+    }
+
+    /// The label the menus and the palette show for `action`.
+    fn menu_label(action: &dyn gpui::Action, cx: &App) -> Option<String> {
+        let keymap = cx.key_bindings();
+        let keymap = keymap.borrow();
+        menu_binding(&keymap, action).map(binding_label)
+    }
+
+    #[gpui::test]
+    fn a_user_keymap_rebinds_an_action(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            bind_keymap(KeymapName::Default, cx);
+            let list = ["Workspace", "MessageList"];
+            assert_eq!(
+                action_for("secondary-r", &list, cx).as_deref(),
+                Some("zmail::Reply")
+            );
+            assert_eq!(action_for("x", &list, cx), None);
+
+            bind_with_user_keymap(USER_KEYMAP, KeymapName::Default, cx);
+            assert_eq!(
+                action_for("secondary-r", &list, cx).as_deref(),
+                Some("zmail::Forward"),
+                "the user's binding wins in its context"
+            );
+            assert_eq!(
+                action_for("secondary-shift-y", &["Workspace", "Reader"], cx).as_deref(),
+                Some("zmail::Reply")
+            );
+            assert_eq!(
+                action_for("x", &list, cx).as_deref(),
+                Some("zmail::Archive")
+            );
+            assert_eq!(
+                action_for("x", &["Workspace", "MessageList", "TextInput"], cx),
+                None,
+                "a plain key never fires in a text field"
+            );
+            assert_eq!(
+                action_for("secondary-alt-n", &["Workspace"], cx).as_deref(),
+                Some("zmail::NewMessage")
+            );
+            assert_eq!(
+                action_for("secondary-e", &list, cx).as_deref(),
+                Some("zmail::Archive"),
+                "the bundled keys the file leaves alone keep working"
+            );
+
+            // The menus and the palette show the user's keys, never the
+            // one the user took, and never a plain key.
+            assert_eq!(menu_label(&Reply, cx), Some(spelled("secondary-shift-y")));
+            assert_eq!(menu_label(&Forward, cx), Some(spelled("secondary-r")));
+            assert_eq!(menu_label(&Archive, cx), Some(spelled("secondary-e")));
+            assert_eq!(
+                menu_label(&NewMessage, cx),
+                Some(spelled("secondary-alt-n"))
+            );
+
+            // Switching keymaps keeps the user's keys.
+            bind_keymap(KeymapName::Gmail, cx);
+            assert_eq!(
+                action_for("secondary-r", &list, cx).as_deref(),
+                Some("zmail::Forward")
+            );
+            assert_eq!(
+                action_for("e", &list, cx).as_deref(),
+                Some("zmail::Archive")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn the_user_keymap_is_bound_once_more_and_replaced_by_the_next(cx: &mut TestAppContext) {
+        let count =
+            |cx: &mut TestAppContext| cx.update(|cx| cx.key_bindings().borrow().bindings().len());
+        cx.update(|cx| bind_keymap(KeymapName::Default, cx));
+        let standard = count(cx);
+        cx.update(|cx| bind_with_user_keymap(USER_KEYMAP, KeymapName::Default, cx));
+        // Four bindings, three of them chorded and so bound twice, and
+        // the bundled secondary-r for Reply dropped.
+        assert_eq!(count(cx), standard + 4 + 3 - 1);
+        cx.update(|cx| bind_with_user_keymap("[]", KeymapName::Default, cx));
+        assert_eq!(count(cx), standard);
+    }
+
+    #[gpui::test]
+    fn bad_user_keymaps_are_refused_with_the_reason(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            for (source, expected) in [
+                ("{}", "JSON array"),
+                ("[", "not valid JSON"),
+                (r#"[{"bindings": {"secondary-y": "zmail::Nope"}}]"#, "zmail::Nope"),
+                (r#"[{"bindings": {"secondary-y": "zed::NoAction"}}]"#, "zed::NoAction"),
+                (r#"[{"bindings": {"secondary-y": null}}]"#, "null"),
+                (
+                    r#"[{"context": "MessageLst", "bindings": {"secondary-y": "zmail::Archive"}}]"#,
+                    "\"MessageLst\" is not a context",
+                ),
+                (
+                    r#"[{"context": "MessageList && os == macos && Pane", "bindings": {"secondary-y": "zmail::Archive"}}]"#,
+                    "\"Pane\" is not a context",
+                ),
+                (
+                    r#"[{"context": "MessageList", "bindings": {"secondary-foo": "zmail::Archive"}}]"#,
+                    "\"foo\" is not a key",
+                ),
+                (
+                    r#"[{"context": "MessageList", "bindings": {"ctrl-x-y": "zmail::Archive"}}]"#,
+                    "ctrl-x-y",
+                ),
+                (
+                    r#"[{"context": "MessageList", "bindings": {"x": "zmail::Archive"}}]"#,
+                    "!TextInput",
+                ),
+                (r#"[{"bindings": {"shift-x": "zmail::Archive"}}]"#, "!TextInput"),
+                (
+                    r#"[{"context": "Compose", "bindings": {"enter": "zmail::Send"}}]"#,
+                    "!TextInput",
+                ),
+                (
+                    r#"[{"context": "Workspace && !TextInput", "bindings": {"x": "zmail::Archive"}}]"#,
+                    "inside a pane",
+                ),
+                (
+                    r#"[{"context": "MessageList && !TextInput", "bindings": {"x": "zmail::ShowAll"}}]"#,
+                    "has no key of its own",
+                ),
+                (
+                    r#"[{"context": "Workspace", "bindings": {"secondary-q": "zmail::Archive"}}]"#,
+                    "zmail::Quit's key",
+                ),
+                (
+                    r#"[{"context": "Reader", "bindings": {"secondary-, secondary-x": "zmail::Archive"}}]"#,
+                    "zmail::OpenSettings's key",
+                ),
+                (
+                    r#"[{"context": "MessageList", "bindings": {"secondary-k": "zmail::Archive"}}]"#,
+                    "zmail::ToggleCommandPalette's key",
+                ),
+                (
+                    r#"[{"context": "MessageList || Reader", "bindings": {"secondary-r": "zmail::Forward"}}]"#,
+                    "the only key of zmail::Reply",
+                ),
+            ] {
+                let error = parse_user_keymap(source, cx).expect_err(source);
+                assert!(
+                    format!("{error:#}").contains(expected),
+                    "{source}: {error:#}"
+                );
+            }
+            // Adding keys for the reserved actions is fine.
+            parse_user_keymap(
+                r#"[{"bindings": {"secondary-alt-q": "zmail::Quit"}}]"#,
+                cx,
+            )
+            .expect("another key for Quit is accepted");
+        });
+    }
+
+    #[gpui::test]
+    fn the_hygiene_rules_hold_with_a_user_keymap(cx: &mut TestAppContext) {
+        // The bundled keymaps' rules, checked on what is bound with the
+        // user's file on top.
+        const WORKSPACE_PLAIN_KEYS: &[&str] = &["tab", "f5", "f6", "escape"];
+        for keymap in [KeymapName::Default, KeymapName::Gmail] {
+            cx.update(|cx| {
+                bind_with_user_keymap(USER_KEYMAP, keymap, cx);
+                let user = UserKeymap::get(cx)
+                    .expect("the user keymap is set")
+                    .bindings
+                    .clone();
+                let bound = cx.key_bindings();
+                let bound = bound.borrow();
+
+                // Every action keeps a key.
+                let names = bound
+                    .bindings()
+                    .map(|binding| binding.action().name())
+                    .collect::<BTreeSet<_>>();
+                let unbound = cx
+                    .all_action_names()
+                    .iter()
+                    .copied()
+                    .filter(|name| {
+                        name.starts_with("zmail::")
+                            && !names.contains(name)
+                            && !ACTIONS_WITHOUT_KEYS
+                                .iter()
+                                .any(|(unbound, _)| unbound == name)
+                            && (cfg!(target_os = "macos") || !MACOS_ONLY_ACTIONS.contains(name))
+                    })
+                    .collect::<Vec<_>>();
+                assert!(
+                    unbound.is_empty(),
+                    "{keymap:?}: actions without a key: {unbound:?}"
+                );
+
+                // No plain key window-wide, and the user's plain keys
+                // never in a text field.
+                for binding in bound.bindings() {
+                    let context = binding
+                        .predicate()
+                        .map(|predicate| predicate.to_string())
+                        .unwrap_or_default();
+                    if context == "Workspace" {
+                        for keystroke in binding.keystrokes() {
+                            let modifiers = keystroke.modifiers();
+                            assert!(
+                                modifiers.platform
+                                    || modifiers.control
+                                    || modifiers.alt
+                                    || WORKSPACE_PLAIN_KEYS.contains(&keystroke.key()),
+                                "{keystroke:?} is a plain key bound at the Workspace level"
+                            );
+                        }
+                    }
+                }
+                for binding in &user {
+                    if !chorded(binding) {
+                        assert!(
+                            binding
+                                .predicate()
+                                .as_deref()
+                                .is_some_and(excludes_text_input),
+                            "{:?} can fire in a text field",
+                            binding.keystrokes()
+                        );
+                    }
+                }
+
+                // The menus show keys that are safe as macOS key
+                // equivalents: chords, or keys that apply window-wide.
+                let window = [window_context()];
+                for command in MenuModel::new(Platform::MacOs).commands() {
+                    let Some(binding) = menu_binding(&bound, command.action.as_ref()) else {
+                        continue;
+                    };
+                    assert!(
+                        chorded(binding)
+                            || binding
+                                .predicate()
+                                .is_none_or(|predicate| predicate.eval(&window)),
+                        "{keymap:?}: {} shows the plain key {}",
+                        command.label,
+                        binding_label(binding)
+                    );
+                }
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn the_user_keymap_file_is_read_beside_the_store(cx: &mut TestAppContext) {
+        let store = LocalStore::open_ephemeral().expect("the store opens");
+        let path = user_keymap_path(&store).expect("the store has a folder");
+        assert_eq!(path.parent(), store.path().parent());
+        assert!(path.ends_with(USER_KEYMAP_FILE));
+        let count =
+            |cx: &mut TestAppContext| cx.update(|cx| cx.key_bindings().borrow().bindings().len());
+        cx.update(|cx| bind_keymap(KeymapName::Default, cx));
+        let standard = count(cx);
+
+        // No file: nothing to say, but Settings says where one would go.
+        cx.update(|cx| {
+            assert_eq!(load_user_keymap(&store, cx), None);
+            let user = UserKeymap::get(cx).expect("the file was looked for");
+            assert!(user.bindings.is_empty() && user.error.is_none());
+            let summary = user.summary().expect("Settings says where it goes");
+            assert!(summary.contains(&path.display().to_string()), "{summary}");
+            assert!(summary.contains("when it starts"), "{summary}");
+        });
+
+        // A valid file: bound, and Settings says a change needs a restart.
+        std::fs::write(&path, USER_KEYMAP).expect("the file is written");
+        cx.update(|cx| {
+            assert_eq!(load_user_keymap(&store, cx), None);
+            bind_keymap(KeymapName::Default, cx);
+            assert_eq!(
+                action_for("x", &["Workspace", "MessageList"], cx).as_deref(),
+                Some("zmail::Archive")
+            );
+            let summary = UserKeymap::get(cx)
+                .and_then(UserKeymap::summary)
+                .expect("Settings describes the file");
+            assert!(summary.contains("adds 4 shortcuts"), "{summary}");
+            assert!(summary.contains("Restart Zmail"), "{summary}");
+        });
+
+        // An invalid file: ignored as a whole, and the reason shown.
+        std::fs::write(
+            &path,
+            r#"[
+                { "context": "Reader", "bindings": { "secondary-shift-y": "zmail::Reply" } },
+                { "context": "MessageList", "bindings": { "x": "zmail::Archive" } }
+            ]"#,
+        )
+        .expect("the file is written");
+        cx.update(|cx| {
+            let notice = load_user_keymap(&store, cx).expect("the window says why");
+            assert!(notice.contains("isn't used"), "{notice}");
+            assert!(notice.contains("section 2"), "{notice}");
+            assert!(notice.contains("!TextInput"), "{notice}");
+            bind_keymap(KeymapName::Default, cx);
+            let user = UserKeymap::get(cx).expect("the file was read");
+            assert!(user.bindings.is_empty(), "nothing of it applies");
+            let summary = user.summary().expect("Settings says why");
+            assert!(summary.contains("!TextInput"), "{summary}");
+            assert_eq!(
+                action_for("secondary-shift-y", &["Workspace", "Reader"], cx),
+                None,
+                "not even its valid first section"
+            );
+        });
+        assert_eq!(count(cx), standard, "only the bundled keys are bound");
+
+        // One that can't be read as text is ignored too.
+        std::fs::write(&path, [0xff, 0xfe, 0x00]).expect("the file is written");
+        cx.update(|cx| {
+            let notice = load_user_keymap(&store, cx).expect("the window says why");
+            assert!(notice.contains("can't be read"), "{notice}");
+        });
+    }
+
+    #[gpui::test]
+    fn the_known_contexts_are_the_ones_the_views_set(cx: &mut TestAppContext) {
+        // Every `…CONTEXT: &str = "Name"` constant in the crate's source
+        // (but the component gallery's, a development tool).
+        fn constants(folder: &std::path::Path, found: &mut BTreeSet<String>) {
+            for entry in std::fs::read_dir(folder).expect("the source folder lists") {
+                let path = entry.expect("the entry reads").path();
+                if path.is_dir() {
+                    constants(&path, found);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    let source = std::fs::read_to_string(&path).expect("the source reads");
+                    for line in source.lines() {
+                        let line = line.trim();
+                        if let Some((name, value)) = line
+                            .strip_prefix("pub(crate) const ")
+                            .or_else(|| line.strip_prefix("const "))
+                            .and_then(|rest| rest.split_once(": &str = \""))
+                            && name.ends_with("CONTEXT")
+                            && let Some(value) = value.strip_suffix("\";")
+                        {
+                            found.insert(value.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        let mut found = BTreeSet::new();
+        constants(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut found,
+        );
+        found.remove("Gallery");
+        let known = KNOWN_CONTEXTS
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(found, known);
+
+        // The bundled keymaps name only those.
+        cx.update(|cx| {
+            for source in [DEFAULT_KEYMAP, MACOS_KEYMAP, GMAIL_KEYMAP] {
+                for binding in parse_keymap(source, cx).expect("the keymap parses") {
+                    if let Some(predicate) = binding.predicate() {
+                        assert_eq!(unknown_context(&predicate), None, "{predicate}");
+                    }
+                }
             }
         });
     }
