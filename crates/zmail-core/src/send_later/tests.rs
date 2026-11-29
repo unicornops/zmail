@@ -1,6 +1,7 @@
 //! The Send Later presets and the typed-time reader.
 
 use super::*;
+use crate::snooze::{CustomTimeError, parse_custom_time};
 use crate::time::{HourCycle, TimeZone, clock_at, format_wake_time};
 
 fn at(rfc3339: &str) -> ZonedDateTime {
@@ -75,31 +76,31 @@ fn presets_use_the_users_time_zone() {
 fn a_typed_time_is_read_in_local_time_and_must_be_ahead() {
     let now = at("2026-12-02T10:00:00+01:00");
     assert_eq!(
-        parse_send_time("2026-12-05 09:30", &now).map(Stamp::format_utc),
+        parse_custom_time("2026-12-05 09:30", &now).map(Stamp::format_utc),
         Ok("2026-12-05T08:30:00Z".to_owned())
     );
     assert_eq!(
-        parse_send_time(" 2026-12-05T09:30 ", &now).map(Stamp::format_utc),
+        parse_custom_time(" 2026-12-05T09:30 ", &now).map(Stamp::format_utc),
         Ok("2026-12-05T08:30:00Z".to_owned())
     );
     assert_eq!(
-        parse_send_time("2026-12-05", &now).map(Stamp::format_utc),
+        parse_custom_time("2026-12-05", &now).map(Stamp::format_utc),
         Ok("2026-12-05T07:00:00Z".to_owned()),
         "a date alone is 08:00 that day"
     );
     assert_eq!(
-        parse_send_time("2026-12-02 09:59", &now),
-        Err(SendTimeError::InThePast)
+        parse_custom_time("2026-12-02 09:59", &now),
+        Err(CustomTimeError::InThePast)
     );
     assert_eq!(
-        parse_send_time("2026-12-02 10:00", &now),
-        Err(SendTimeError::InThePast),
+        parse_custom_time("2026-12-02 10:00", &now),
+        Err(CustomTimeError::InThePast),
         "now is not later"
     );
     for unreadable in ["", "tomorrow", "2026-12-05 9", "2026-12-05 24:00", "5/12"] {
         assert_eq!(
-            parse_send_time(unreadable, &now),
-            Err(SendTimeError::Unreadable),
+            parse_custom_time(unreadable, &now),
+            Err(CustomTimeError::Unreadable),
             "{unreadable:?}"
         );
     }
@@ -109,9 +110,9 @@ fn a_typed_time_is_read_in_local_time_and_must_be_ahead() {
 fn the_wording_is_plain() {
     for text in [
         RUNNING_NOTE,
-        SendTimeError::Unreadable.message(),
-        SendTimeError::Skipped.message(),
-        SendTimeError::InThePast.message(),
+        CustomTimeError::Unreadable.message(),
+        CustomTimeError::Skipped.message(),
+        CustomTimeError::InThePast.message(),
     ]
     .into_iter()
     .chain(SendLaterPreset::ALL.map(SendLaterPreset::label))

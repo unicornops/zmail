@@ -85,7 +85,7 @@ pub(crate) struct InlineReply {
 
 /// Where Undo Send puts the draft back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReopenIn {
+pub(crate) enum ReopenIn {
     /// Its compose window.
     Window,
     /// The compose pane.
@@ -405,6 +405,17 @@ impl WorkspaceView {
                         let _ = handle.update(cx, |root, window, cx| {
                             root.compose()
                                 .update(cx, |compose, cx| compose.open_template_picker(window, cx))
+                        });
+                    }
+                })
+            }
+            InitialView::DraftSendLater(draft_id) => {
+                cx.defer_in(window, move |view, window, cx| {
+                    view.open_draft_in_window(draft_id, false, window, cx);
+                    if let Some(handle) = view.compose_window(draft_id, cx) {
+                        let _ = handle.update(cx, |root, window, cx| {
+                            root.compose()
+                                .update(cx, |compose, cx| compose.open_send_later(window, cx))
                         });
                     }
                 })
@@ -2001,9 +2012,10 @@ impl WorkspaceView {
                 draft_id,
                 job_id,
                 undo_delay,
+                send_at,
                 ..
             } => {
-                self.show_undo_send_toast(draft_id, job_id, undo_delay, ReopenIn::Window, cx);
+                self.show_queued_toast(draft_id, job_id, undo_delay, send_at, ReopenIn::Window, cx);
                 self.refresh_from_store(cx);
                 cx.notify();
             }
@@ -2062,7 +2074,7 @@ impl WorkspaceView {
     /// Undo. It stays exactly as long as the window, so Undo is offered
     /// until the message leaves. With no window, a plain status says the
     /// message is on its way.
-    fn show_undo_send_toast(
+    pub(crate) fn show_undo_send_toast(
         &mut self,
         draft_id: i64,
         job_id: i64,
@@ -2098,7 +2110,7 @@ impl WorkspaceView {
 
     /// Undo Send: takes the message back and reopens its draft where it
     /// was written.
-    fn undo_send(
+    pub(crate) fn undo_send(
         &mut self,
         draft_id: i64,
         job_id: i64,
@@ -2251,13 +2263,15 @@ impl WorkspaceView {
                 draft_id,
                 job_id,
                 undo_delay,
+                send_at,
                 ..
             } => {
                 self.inline_reply = None;
-                self.show_undo_send_toast(
+                self.show_queued_toast(
                     draft_id,
                     job_id,
                     undo_delay,
+                    send_at,
                     ReopenIn::Reply(thread_id),
                     cx,
                 );
@@ -3327,6 +3341,7 @@ impl WorkspaceView {
             | MailEvent::DraftAttachmentsChanged { .. }
             | MailEvent::DraftDeleted { .. }
             | MailEvent::OutboxJobRetried { .. }
+            | MailEvent::SendRescheduled { .. }
             | MailEvent::SendCancelled { .. } => {
                 // A change to many threads emits an event for each; the
                 // store is read once, after the last.
@@ -3456,6 +3471,7 @@ impl WorkspaceView {
                 draft_id,
                 job_id,
                 undo_delay,
+                send_at,
                 ..
             } => {
                 // The pane lets go of the queued draft (Undo brings it back)
@@ -3465,7 +3481,7 @@ impl WorkspaceView {
                 if self.list_mode == ListMode::Mail {
                     self.detail_mode = DetailMode::Reader;
                 }
-                self.show_undo_send_toast(draft_id, job_id, undo_delay, ReopenIn::Pane, cx);
+                self.show_queued_toast(draft_id, job_id, undo_delay, send_at, ReopenIn::Pane, cx);
                 self.refresh_from_store(cx);
                 self.schedule_refresh(window, cx);
                 cx.notify();
@@ -3542,12 +3558,19 @@ impl WorkspaceView {
                 self.refresh_from_store(cx);
                 cx.notify();
             }
+            OutboxDetailEvent::SendNow { job_id, draft_id } => {
+                self.send_scheduled_now(job_id, draft_id, window, cx);
+            }
+            OutboxDetailEvent::Reschedule { job_id, at } => self.reschedule_send(job_id, at, cx),
+            OutboxDetailEvent::Unschedule { job_id, draft_id } => {
+                self.unschedule_send(job_id, draft_id, cx);
+            }
         }
     }
 
     /// Takes a message waiting in the Outbox back, as Undo Send does.
     /// Says so and returns `false` when it is too late.
-    fn take_back_outbox_message(
+    pub(crate) fn take_back_outbox_message(
         &mut self,
         job_id: i64,
         draft_id: i64,

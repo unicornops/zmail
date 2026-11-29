@@ -52,6 +52,7 @@ fn sentence(refusal: Refusal) -> &'static str {
             DraftState::Sent => "This message has already been sent, so it can't be changed.",
             DraftState::Editing | DraftState::Failed => "This message can't be changed now.",
         },
+        Refusal::SendTimePassed { .. } => zmail_core::snooze::CustomTimeError::InThePast.message(),
         Refusal::JobNotRetryable { state, .. } => match state {
             OutboxJobState::Sending => "This message is sending now, so there is nothing to retry.",
             OutboxJobState::Sent => {

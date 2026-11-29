@@ -233,6 +233,17 @@ impl MailActions {
         self.inner.cancel_send(job_id, draft_id, &mut emit(cx))
     }
 
+    /// Moves a scheduled message (Send Later) to `at`. Returns `false`
+    /// when it is too late: delivery has started.
+    pub(crate) fn reschedule_send(
+        &mut self,
+        job_id: i64,
+        at: zmail_core::time::Stamp,
+        cx: &mut Context<Self>,
+    ) -> Result<bool> {
+        self.inner.reschedule_send(job_id, at, &mut emit(cx))
+    }
+
     /// Requeues a failed outbox job. The caller asks the sync service to
     /// process the outbox afterwards.
     pub(crate) fn retry_outbox_job(&mut self, job_id: i64, cx: &mut Context<Self>) -> Result<()> {

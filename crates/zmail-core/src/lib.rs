@@ -11,6 +11,7 @@ pub mod preferences;
 pub mod privacy;
 pub mod reauth;
 pub mod search;
+pub mod send_later;
 pub mod snooze;
 pub mod text;
 pub mod threading;
@@ -1006,6 +1007,21 @@ pub struct OutboxJobSummary {
     pub next_attempt_at: Option<String>,
     /// Latest error, if any.
     pub last_error_message: Option<String>,
+    /// When the user chose to send it (Send Later, UTC
+    /// `YYYY-MM-DDTHH:MM:SSZ`), while it waits for that time; `None` for a
+    /// message sent now and once its first attempt has begun.
+    pub send_at: Option<String>,
+}
+
+impl OutboxJobSummary {
+    /// When the message is scheduled to go (Send Later), while it still
+    /// waits for that time: it is queued, with its time set.
+    pub fn scheduled_for(&self) -> Option<time::Stamp> {
+        if self.state != OutboxJobState::Queued {
+            return None;
+        }
+        self.send_at.as_deref().and_then(time::parse_timestamp)
+    }
 }
 
 /// Attachment bytes loaded for a delivery attempt.

@@ -35,6 +35,7 @@ What is built so far (Zmail is beta, so expect gaps and rough edges):
 - a terminal UI for reading, triaging and writing mail (with saving attachments, sender-safety warnings, a `:` command palette and a user keymap file), `zmail-app tui` ([ADR 0007](./adr/0007-terminal-ui.md); see [Terminal UI](./tui.md)): Pine/Alpine-style screens on the same encrypted store, every string from mail filtered for escape sequences before it reaches the terminal; delete, archive, save to a folder, flag and mark read with undo, sharing the desktop app's mail actions; Pico-style compose, reply and forward with drafts, attachments, undo-send and an Outbox; and Setup → Accounts to add (with autodiscovery, a connection test, OAuth through the browser, and Proton sign-in in builds with Proton), change and delete accounts, through the same account setup code as the desktop app (`zmail-setup`)
 - screen-reader roles, names and announcements through AccessKit (VoiceOver, UI Automation, AT-SPI), Windows contrast themes and macOS Increase Contrast, reduced motion, text size up to 200% and 24px pointer targets; not yet checked with a real screen reader (see [`docs/phase5-hardening.md`](./phase5-hardening.md#accessibility))
 - unsubscribing from a mailing list from the reader, always after asking: RFC 8058's one-click request when the list offers it and your mail server confirmed the sender, otherwise an email to the list for you to send, or the list's web page to copy; Zmail never opens a browser for it ([Unsubscribing](#unsubscribing))
+- sending later: Send Later… beside Send holds a message in the Outbox until a time you pick (tomorrow morning, tomorrow afternoon, Monday morning, or a date and time of your own), and it goes only while Zmail is open ([Sending later](#sending-later))
 - privacy mode, for reading mail in a public place or while sharing the screen: only the selected conversation shows its sender, subject and preview, in the desktop app and the terminal UI ([Privacy mode](#privacy-mode), [ADR 0010](./adr/0010-privacy-mode.md))
 - Phase 5 hardening and release policy documentation
 
@@ -130,6 +131,26 @@ Nothing happens until you confirm. The confirmation names the list by its sender
 - **Proton Mail** keeps the list's fields, but Zmail has no sender check for Proton mail, so it never sends the one-click request there: it offers the email, or the web page to copy.
 
 The one-click request carries nothing about you beyond what the list's address already holds: no cookies, no credentials, no `Referer`, the User-Agent `Mozilla/5.0`, and no proxy. It goes over HTTPS only, checked with your operating system's certificate store, within 20 seconds, and reads at most 64 KiB of the answer, which is never shown. It never follows a redirect (RFC 8058 says a list must not send one), and it is never sent to an address on your own network: the list's name is looked up once, and when any of its addresses is a loopback, private, link-local or otherwise non-public one, nothing is sent; the connection then goes to the checked addresses only. Zmail does not archive or delete the message afterwards.
+
+## Sending later
+
+**Send Later…** sits beside Send in the compose window (`Ctrl-Shift-Enter`, `Cmd-Shift-Enter` on macOS; also in the Message menu and the command palette). It asks when the message goes: tomorrow morning (08:00), tomorrow afternoon (13:00), Monday morning (08:00), or a date and time you type (`2026-12-05 09:00`, or a date alone for 08:00 that day), all in your time zone. Then Send's own checks run: a recipient that isn't an address stops it, and a missing subject or attachment asks (#138).
+
+**The message waits on this device, not on your mail server.** It sits in the Outbox, and Zmail sends it at the time you chose only if Zmail is open then. If Zmail is closed (or the computer is off or asleep), the message goes the next time you open Zmail, as soon as it starts. The picker, the Outbox and the confirmation all say so. Whichever Zmail holds the store's sync lock sends it: the desktop app, or `zmail-app tui`.
+
+In the Outbox a scheduled message says when it goes, and offers:
+
+- **Send Now**: it goes as Send sends a message, after the undo-send delay, with Undo.
+- **Change Time…**: the same choices, for a new time.
+- **Edit**: it comes back as a draft in a compose window, and is not sent.
+- **Move to Drafts**: it is not sent, and stays in Drafts.
+- **Delete…**: after asking, it is deleted.
+
+Once it has started sending it is an ordinary send, with the Outbox's retries, and can no longer be changed. Undo on the confirmation takes it back as Undo Send does.
+
+Every account type schedules this way, Proton Mail included. Zmail does not yet hand a scheduled message to the server to hold: SMTP `FUTURERELEASE` (RFC 4865) and JMAP's delayed send (`sendAt`, RFC 8621) are left for later, as is Proton's own scheduled send.
+
+In the terminal UI, answer `l` at Send's question (`Ctrl-X`), then pick a preset by number or type a date and time; the Outbox shows when it goes and `D` takes it back ([Terminal UI](./tui.md)). The command line's `outbox` lists its time as `scheduled for`, and `--json` as `send_at`.
 
 ## Your own keys in the desktop app
 

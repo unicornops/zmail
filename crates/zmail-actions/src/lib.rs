@@ -189,6 +189,11 @@ pub enum MailEvent {
         /// The job.
         job_id: i64,
     },
+    /// A scheduled message (Send Later) was moved to another time.
+    SendRescheduled {
+        /// The outbox job.
+        job_id: i64,
+    },
     /// A queued message was taken back before it was sent (Undo Send);
     /// its draft can be edited again.
     SendCancelled {
@@ -933,6 +938,23 @@ impl MailActions {
             events(MailEvent::SendCancelled { draft_id });
         }
         Ok(cancelled)
+    }
+
+    /// Moves a scheduled message (Send Later) that has not started sending
+    /// to `at`. Returns `false` when it is too late: delivery has started,
+    /// or the message is no longer scheduled. A time that has passed is
+    /// refused (`Refusal::SendTimePassed`).
+    pub fn reschedule_send(
+        &mut self,
+        job_id: i64,
+        at: zmail_core::time::Stamp,
+        events: &mut impl FnMut(MailEvent),
+    ) -> Result<bool> {
+        let moved = self.store.reschedule_outbox_job(job_id, at)?;
+        if moved {
+            events(MailEvent::SendRescheduled { job_id });
+        }
+        Ok(moved)
     }
 
     /// Requeues a failed outbox job. The caller asks the sync service to

@@ -52,6 +52,7 @@ mod quarantine;
 mod refusal;
 mod remote_content;
 mod rotation;
+mod scheduled_sends;
 #[cfg(test)]
 mod scheduled_sends_tests;
 mod search;
@@ -75,10 +76,12 @@ pub use lock::SyncLock;
 use merge_profile::{Lap, MergePhase};
 pub use refusal::Refusal;
 pub use remote_content::RemoteContentSender;
+use scheduled_sends::QueueDue;
 pub use servers::{AccountServers, ServerSettings, ServersUpdated, UNSETTLED_SEND, same_mailbox};
 pub use snoozes::{SNOOZED_ROLE, WokenSnooze};
 pub use templates::{MessageTemplate, TemplateFields};
 pub use thread_changes::ThreadBatch;
+use zmail_core::time::Stamp;
 
 /// A received attachment's encrypted blob (ADR 0005), from
 /// [`LocalStore::attachment_blob`]. Its contents are only ever written out
@@ -285,6 +288,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         auto_replies::AUTO_REPLIES_SCHEMA,
     ),
     ("0042_snoozes", snoozes::SNOOZES_SCHEMA),
+    (
+        "0043_outbox_send_at",
+        scheduled_sends::OUTBOX_SEND_AT_SCHEMA,
+    ),
 ];
 
 /// Failed background body fetches after which a message is skipped by the
@@ -4495,6 +4502,13 @@ impl LocalStore {
     /// [`Self::cancel_queued_outbox_job`] can take it back until it is
     /// claimed.
     pub fn queue_draft_after(&self, draft_id: i64, delay: Duration) -> Result<i64> {
+        self.queue_draft_due(draft_id, QueueDue::After(delay))
+    }
+
+    /// Queues `draft_id` to go when `due` says: after the undo-send delay,
+    /// or at the time Send Later chose ([`QueueDue::At`], kept as the
+    /// job's `send_at`).
+    fn queue_draft_due(&self, draft_id: i64, due: QueueDue) -> Result<i64> {
         let mut conn = self.connection()?;
         let transaction = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -4540,10 +4554,16 @@ impl LocalStore {
         )?;
 
         let now = utc_now_timestamp();
-        let due = if delay.is_zero() {
-            now.clone()
-        } else {
-            utc_timestamp_at_least(delay)
+        let (due, send_at) = match due {
+            QueueDue::After(delay) if delay.is_zero() => (now.clone(), None),
+            QueueDue::After(delay) => (utc_timestamp_at_least(delay), None),
+            QueueDue::At(at) => {
+                if at <= Stamp::now() {
+                    bail!(Refusal::SendTimePassed { draft_id });
+                }
+                let at = at.format_utc();
+                (at.clone(), Some(at))
+            }
         };
         transaction.execute(
             r#"
@@ -4555,9 +4575,10 @@ impl LocalStore {
                 next_attempt_at,
                 last_error_message,
                 created_at,
-                updated_at
+                updated_at,
+                send_at
             )
-            VALUES (?1, ?2, ?3, 0, ?4, NULL, ?5, ?6)
+            VALUES (?1, ?2, ?3, 0, ?4, NULL, ?5, ?6, ?7)
             "#,
             params![
                 draft_id,
@@ -4566,6 +4587,7 @@ impl LocalStore {
                 due,
                 now,
                 now,
+                send_at,
             ],
         )?;
         let job_id = transaction.last_insert_rowid();
@@ -4665,7 +4687,8 @@ impl LocalStore {
                 state,
                 attempt_count,
                 next_attempt_at,
-                last_error_message
+                last_error_message,
+                send_at
             FROM outbox_jobs
             WHERE (?1 IS NULL OR account_id = ?1)
               AND (?2 = 0 OR state <> ?3)
@@ -4682,6 +4705,7 @@ impl LocalStore {
                 attempt_count: row.get::<_, usize>(4)?,
                 next_attempt_at: row.get(5)?,
                 last_error_message: row.get(6)?,
+                send_at: row.get(7)?,
             })
         })?;
 
@@ -4736,7 +4760,8 @@ impl LocalStore {
                 attempt_count = attempt_count + 1,
                 last_attempt_at = ?3,
                 heartbeat_at = ?3,
-                updated_at = ?4
+                updated_at = ?4,
+                send_at = NULL
             WHERE id = ?1
             "#,
             params![job_id, OutboxJobState::Sending.as_str(), now, now],

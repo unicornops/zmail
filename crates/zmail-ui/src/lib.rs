@@ -95,6 +95,7 @@ mod privacy;
 mod reader;
 mod refusals;
 mod search;
+mod send_later;
 mod settings;
 mod sidebar;
 mod snooze_dialog;
@@ -153,6 +154,9 @@ pub enum InitialView {
     /// This stored draft in a compose window with Insert Template's
     /// picker open.
     DraftTemplates(i64),
+    /// This stored draft in a compose window with Send Later… asking when
+    /// it goes.
+    DraftSendLater(i64),
     /// This stored draft just sent from the compose pane, with the Undo
     /// Send toast showing.
     Sending(i64),

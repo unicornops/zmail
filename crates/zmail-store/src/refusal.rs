@@ -34,6 +34,12 @@ pub enum Refusal {
         /// The state the draft is in.
         state: DraftState,
     },
+    /// Scheduling a draft, or moving a scheduled send, to a time that has
+    /// already passed (Send Later).
+    SendTimePassed {
+        /// The draft.
+        draft_id: i64,
+    },
     /// Retrying an outbox job that is sending or sent.
     JobNotRetryable {
         /// The job.
@@ -57,6 +63,9 @@ impl fmt::Display for Refusal {
             }
             Self::DraftNotEditable { state } => {
                 write!(f, "draft cannot be modified while it is {state}")
+            }
+            Self::SendTimePassed { draft_id } => {
+                write!(f, "the time to send draft {draft_id} has already passed")
             }
             Self::JobNotRetryable { job_id, state } => {
                 write!(

@@ -23,7 +23,7 @@ use zmail_store::LocalStore;
 use zmail_sync::SyncService;
 
 use super::{ComposeEvent, ComposeView, Presentation};
-use crate::actions::{AddAttachment, Cancel, DiscardDraft, InsertTemplate, Send};
+use crate::actions::{AddAttachment, Cancel, DiscardDraft, InsertTemplate, Send, SendLater};
 use crate::components::title_bar::TRAFFIC_LIGHT_POSITION;
 use crate::components::{
     ComponentTheme, IconButton, TitleBar, Toast, ToastHost, ToastKind, window_frame,
@@ -260,6 +260,16 @@ impl ComposeWindow {
                                 "Insert a template",
                             )
                             .on_click(dispatch_from(&focus_handle, InsertTemplate)),
+                        ),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "compose-window-send-later".into())
+                        .occlude()
+                        .child(
+                            IconButton::new("compose-window-send-later", "clock", "Send later")
+                                .disabled(attaching)
+                                .on_click(dispatch_from(&focus_handle, SendLater)),
                         ),
                 )
                 .child(

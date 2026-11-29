@@ -439,6 +439,8 @@ pub enum TextPurpose {
     CopyCommand,
     /// Finding text in the body of a message being written.
     FindInBody,
+    /// When the message being written is sent (Send Later).
+    SendLater,
 }
 
 impl TextPurpose {
@@ -450,6 +452,9 @@ impl TextPurpose {
             Self::FindFolder => "Folder name",
             Self::CopyCommand => "Copy command (empty for the default)",
             Self::FindInBody => "Where is",
+            Self::SendLater => {
+                "Send later (1 tomorrow 08:00, 2 tomorrow 13:00, 3 Monday 08:00, or a date)"
+            }
         }
     }
 }
@@ -2443,6 +2448,12 @@ impl App {
                 let yes = matches!(key.code, KeyCode::Char('y' | 'Y'));
                 match confirm {
                     Confirm::Send if yes => self.send(),
+                    Confirm::Send if matches!(key.code, KeyCode::Char('l' | 'L')) => {
+                        self.prompt = Some(Prompt::Text {
+                            purpose: TextPurpose::SendLater,
+                            input: String::new(),
+                        });
+                    }
                     Confirm::Cancel if yes => self.abandon(),
                     Confirm::DeleteDraft(draft_id) if yes => self.delete_draft(draft_id),
                     Confirm::Send => self.status = Some("Not sent".to_owned()),
@@ -2548,6 +2559,7 @@ impl App {
                 self.prefs.copy_command = (!query.is_empty()).then_some(query);
                 self.save_preferences();
             }
+            TextPurpose::SendLater => self.send_later(input),
             TextPurpose::FindInBody => {
                 if let Some(compose) = self.compose.as_mut()
                     && !query.is_empty()
@@ -3103,7 +3115,7 @@ impl App {
             Prompt::Save(save) => save.label(),
             Prompt::ReplyAll { .. } => "Reply to all recipients? (y/n, ^C cancels)".to_owned(),
             Prompt::Postponed => "Continue postponed composition? (y/n, ^C cancels)".to_owned(),
-            Prompt::Confirm(Confirm::Send) => "Send message? (y/n)".to_owned(),
+            Prompt::Confirm(Confirm::Send) => "Send message? (y/n, l later)".to_owned(),
             Prompt::Confirm(Confirm::Cancel) => {
                 "Cancel message? y deletes it, n keeps writing (^O postpones it)".to_owned()
             }

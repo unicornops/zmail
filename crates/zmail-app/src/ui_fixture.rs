@@ -52,6 +52,10 @@ pub(crate) enum FixtureView {
     Outbox,
     /// The same outbox with compact (one-line) rows.
     OutboxCompact,
+    /// The outbox with a message scheduled with Send Later for tomorrow
+    /// morning listed first and selected: when it goes, that Zmail must
+    /// be open then, Send Now and Change Time (#138).
+    OutboxScheduled,
     /// The reader on a longer conversation with an attachment: the read
     /// messages collapsed, the unread one expanded.
     Reader,
@@ -90,6 +94,8 @@ pub(crate) enum FixtureView {
     ComposeInvalidSend,
     /// Send pressed on a message with no subject, which asks first.
     ComposeNoSubject,
+    /// The `compose` draft with Send Later… asking when it goes (#138).
+    ComposeSendLater,
     /// A message from a help desk identity with a reply-to, shown under
     /// From.
     ComposeReplyTo,
@@ -261,6 +267,7 @@ impl FixtureView {
             "syncing" => Self::Syncing,
             "outbox" => Self::Outbox,
             "outbox-compact" => Self::OutboxCompact,
+            "outbox-scheduled" => Self::OutboxScheduled,
             "reader" => Self::Reader,
             "reader-bottom" => Self::ReaderBottom,
             "reader-expanded" => Self::ReaderExpanded,
@@ -276,6 +283,7 @@ impl FixtureView {
             "compose-invalid" => Self::ComposeInvalid,
             "compose-invalid-send" => Self::ComposeInvalidSend,
             "compose-no-subject" => Self::ComposeNoSubject,
+            "compose-send-later" => Self::ComposeSendLater,
             "compose-reply-to" => Self::ComposeReplyTo,
             "compose-recipients" => Self::ComposeRecipients,
             "undo-send" => Self::UndoSend,
@@ -459,6 +467,11 @@ pub(crate) fn seed(store: &LocalStore, view: FixtureView, now: u64) -> Result<In
         | FixtureView::Syncing => InitialView::Inbox,
         FixtureView::Outbox => {
             seed_outbox(store, account_id)?;
+            InitialView::Outbox
+        }
+        FixtureView::OutboxScheduled => {
+            seed_outbox(store, account_id)?;
+            seed_scheduled_send(store, account_id)?;
             InitialView::Outbox
         }
         FixtureView::OutboxCompact => {
@@ -779,6 +792,24 @@ pub(crate) fn seed(store: &LocalStore, view: FixtureView, now: u64) -> Result<In
                 threading: Default::default(),
             })?;
             InitialView::DraftSend(draft_id)
+        }
+        FixtureView::ComposeSendLater => {
+            let identity = store
+                .list_identities(account_id)?
+                .into_iter()
+                .next()
+                .context("the fixture account has no identity")?;
+            let draft_id = store.create_draft(&NewDraft {
+                account_id,
+                identity_id: identity.id,
+                to: vec!["Priya Raman <priya.raman@example.org>".to_owned()],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject: "Re: Q4 roadmap review".to_owned(),
+                body: "Thanks Priya, see you Thursday.\n\nSam".to_owned(),
+                threading: Default::default(),
+            })?;
+            InitialView::DraftSendLater(draft_id)
         }
         FixtureView::ComposeReplyTo => {
             let identity_id = store.add_identity(
@@ -1235,6 +1266,32 @@ fn seed_outbox(store: &LocalStore, account_id: i64) -> Result<()> {
     // Zmail stopped while sending it over SMTP, so it may have gone.
     let interrupted = queue("Dana Whitfield <dana@example.com>", "Invoice for October")?;
     store.record_outbox_failure(interrupted, zmail_core::INTERRUPTED_SEND_MESSAGE)?;
+    Ok(())
+}
+
+/// A message scheduled with Send Later for tomorrow morning, by the real
+/// clock (the store refuses a time that has passed), stored last so it
+/// lists first and is the one selected.
+fn seed_scheduled_send(store: &LocalStore, account_id: i64) -> Result<()> {
+    let identity = store
+        .list_identities(account_id)?
+        .into_iter()
+        .next()
+        .context("the fixture account has no identity")?;
+    let draft_id = store.create_draft(&NewDraft {
+        account_id,
+        identity_id: identity.id,
+        to: vec!["Marcus Chen <marcus.chen@example.net>".to_owned()],
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        subject: "Budget for next quarter".to_owned(),
+        body: "Hi Marcus,\n\nThe figures are attached.\n\nSam".to_owned(),
+        threading: Default::default(),
+    })?;
+    let at = zmail_core::send_later::SendLaterPreset::TomorrowMorning
+        .send_time(&zmail_core::time::now())
+        .context("no time for tomorrow morning")?;
+    store.schedule_draft(draft_id, at)?;
     Ok(())
 }
 
@@ -2094,6 +2151,7 @@ mod tests {
             "syncing",
             "outbox",
             "outbox-compact",
+            "outbox-scheduled",
             "reader",
             "reader-bottom",
             "reader-expanded",
@@ -2109,6 +2167,7 @@ mod tests {
             "compose-invalid",
             "compose-invalid-send",
             "compose-no-subject",
+            "compose-send-later",
             "compose-reply-to",
             "compose-recipients",
             "compose-templates",
@@ -2480,6 +2539,36 @@ mod tests {
         assert_eq!(account.sync_status.phase, SyncPhase::Syncing);
         assert_eq!(account.sync_status.last_success_at, None);
         assert!(store.list_mailboxes(account.id)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn outbox_scheduled_lists_a_scheduled_message_first() -> Result<()> {
+        let (store, initial_view) = seeded(FixtureView::OutboxScheduled)?;
+        assert_eq!(initial_view, InitialView::Outbox);
+        let jobs = store.list_unsent_outbox_jobs(None)?;
+        let first = jobs.first().context("the outbox has jobs")?;
+        assert!(first.scheduled_for().is_some(), "{first:?}");
+        assert_eq!(store.scheduled_send_count()?, 1);
+        // Not due, so the window's first outbox run leaves it waiting.
+        assert!(
+            store
+                .list_unsent_outbox_jobs(None)?
+                .iter()
+                .filter(|job| job.scheduled_for().is_some())
+                .all(|job| job.attempt_count == 0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compose_send_later_opens_the_dialog_on_a_draft() -> Result<()> {
+        let (store, initial_view) = seeded(FixtureView::ComposeSendLater)?;
+        let InitialView::DraftSendLater(draft_id) = initial_view else {
+            bail!("the fixture should open Send Later, not {initial_view:?}");
+        };
+        assert!(store.draft_detail(draft_id)?.is_some());
+        assert!(store.list_outbox_jobs(None)?.is_empty());
         Ok(())
     }
 

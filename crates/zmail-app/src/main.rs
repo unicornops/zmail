@@ -2736,6 +2736,7 @@ mod tests {
                 "attempt_count": jobs[0]["attempt_count"],
                 "next_attempt_at": null,
                 "last_error_message": format!("550 refused{HOSTILE}"),
+                "send_at": null,
             }])
         );
         assert!(jobs[0]["attempt_count"].is_u64());

@@ -168,6 +168,8 @@ actions!(
         // Tab between fields is the text input's own binding.
         /// Send the open draft.
         Send,
+        /// Pick a time for the open draft to send at (Send Later).
+        SendLater,
         /// Save the open draft.
         SaveDraft,
         /// Discard the open draft, after asking unless it is empty.

@@ -5,9 +5,8 @@
 
 use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 use zmail_core::{
-    DraftState, NewDraft, OutboxJobState, OutboxJobSummary,
-    send_later::{SendTimeError, presets},
-    time::Stamp,
+    DraftState, NewDraft, OutboxJobState, OutboxJobSummary, send_later::presets,
+    snooze::CustomTimeError, time::Stamp,
 };
 
 use super::{
@@ -162,7 +161,7 @@ fn a_typed_time_is_checked_and_sends_checks_still_ask(cx: &mut TestAppContext) {
     keys("enter", &mut w);
     assert_eq!(
         w.read_entity(&dialog, |picker, _| picker.error()),
-        Some(SendTimeError::Unreadable.message())
+        Some(CustomTimeError::Unreadable.message())
     );
     focus(&field, &mut w);
     keys("secondary-a backspace", &mut w);
@@ -170,7 +169,7 @@ fn a_typed_time_is_checked_and_sends_checks_still_ask(cx: &mut TestAppContext) {
     click("send-later-confirm", &mut w);
     assert_eq!(
         w.read_entity(&dialog, |picker, _| picker.error()),
-        Some(SendTimeError::InThePast.message())
+        Some(CustomTimeError::InThePast.message())
     );
     assert!(jobs(&harness).is_empty());
 

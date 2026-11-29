@@ -36,7 +36,7 @@ use zmail_core::{
 };
 use zmail_store::LocalStore;
 
-pub(crate) use self::row::outbox_status;
+pub(crate) use self::row::{outbox_status, scheduled_status};
 pub(crate) use self::selection::ListSelection;
 use self::selection::{OpenMovePicker, row_colors};
 use crate::ListMode;
@@ -1100,7 +1100,7 @@ impl MessageListView {
                         // A message waiting for a retry, or one that gave up,
                         // offers Retry now where the date goes; one refused
                         // for the account's sign-in offers Re-authenticate.
-                        let status = outbox_status(job, &now);
+                        let status = outbox_status(job, &now, self.hour_cycle);
                         let retry = if status.needs_reauth {
                             Some(self.reauthenticate_button(job.account_id, &row_id, cx))
                         } else if let Some(change) = status.key_change {

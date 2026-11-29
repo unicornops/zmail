@@ -126,7 +126,7 @@ What each command prints:
 | `attachments THREAD` | array of attachments | `id`, `message_id`, `filename`, `content_type`, `size_bytes` |
 | `drafts [ACCOUNT]` | array of drafts | `id`, `account_id`, `identity_id`, `identity_name`, `state` (`editing`, `queued`, `sending`, `sent` or `failed`), `subject`, `recipient_summary`, `attachment_count`, `updated_at` |
 | `draft DRAFT` | object | `id`, `account_id`, `identity_id`, `identity_name`, `identity_email`, `state`, `to`, `cc`, `bcc` (arrays of addresses), `subject`, `body`, `updated_at`, `queued_at`, `sent_at`, `last_error_message`, `attachments` (`id`, `filename`, `content_type`, `size_bytes`) |
-| `outbox [ACCOUNT]` | array of jobs | `id`, `draft_id`, `account_id`, `state` (`queued`, `sending`, `retrying`, `sent` or `failed`), `attempt_count`, `next_attempt_at`, `last_error_message` |
+| `outbox [ACCOUNT]` | array of jobs | `id`, `draft_id`, `account_id`, `state` (`queued`, `sending`, `retrying`, `sent` or `failed`), `attempt_count`, `next_attempt_at`, `last_error_message`, `send_at` (when Send Later scheduled it, while it waits for that time; otherwise `null`) |
 | `dead-ops [ACCOUNT]` | array of refused changes | `id` (as `retry-op` and `discard-op` take it), `account_id`, `kind` (`mark_read`, `mark_unread`, `set_flagged`, `clear_flagged`, `move` or `destroy`), `remote_id`, `source_mailbox`, `target_mailbox`, `attempts`, `last_error` |
 
 ## Accounts

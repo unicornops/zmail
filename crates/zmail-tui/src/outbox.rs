@@ -7,8 +7,10 @@
 //!   wording. `R` sends a failed one again ([`MailActions::retry_outbox_job`]
 //!   and the outbox pass, as the GUI's Retry does) and `D` takes back one
 //!   that hasn't started sending (the store can't take back the others),
-//!   which returns it to the postponed messages. Sign-in and key decisions
-//!   are made in the Zmail window.
+//!   which returns it to the postponed messages. A message scheduled with
+//!   Send Later says when it goes; `D` takes it back too, and Send Now and
+//!   Change Time are in the Zmail window. Sign-in and key decisions are
+//!   made in the Zmail window.
 //! - **Postponed**: drafts being written. Enter continues one, `D`
 //!   deletes one after asking.
 //!
@@ -19,7 +21,7 @@ use zmail_core::{
     key_change::{EncryptionKeyMissing, PinnedKeyChanged},
     reauth::ReauthReason,
     text::count_noun,
-    time::{Stamp, parse_timestamp},
+    time::{HourCycle, Stamp, ZonedDateTime, format_wake_time, parse_timestamp},
 };
 use zmail_security::terminal::sanitize_line;
 
@@ -67,7 +69,14 @@ fn short_duration(seconds: i64) -> String {
 }
 
 /// Where `job` stands, in the GUI's words, and what can be done about it.
-fn status(job: &OutboxJobSummary, now: Stamp) -> (String, bool, bool, bool) {
+/// `wall` is `now` in the user's time zone, for when a scheduled message
+/// goes.
+fn status(
+    job: &OutboxJobSummary,
+    now: Stamp,
+    wall: &ZonedDateTime,
+    hour_cycle: HourCycle,
+) -> (String, bool, bool, bool) {
     let refused = job
         .last_error_message
         .as_deref()
@@ -104,6 +113,16 @@ fn status(job: &OutboxJobSummary, now: Stamp) -> (String, bool, bool, bool) {
             true,
             true,
             false,
+        ),
+        // Send Later: it waits here for its time, and `D` takes it back.
+        OutboxJobState::Queued if job.scheduled_for().is_some() => (
+            format!(
+                "Scheduled for {} (Zmail must be running then)",
+                format_wake_time(job.scheduled_for().unwrap_or(now), wall, hour_cycle)
+            ),
+            false,
+            false,
+            true,
         ),
         OutboxJobState::Queued => match job
             .next_attempt_at
@@ -161,12 +180,14 @@ impl App {
         };
         // The store's times are the system clock's.
         let now = Stamp::now();
+        let wall = zmail_core::time::now().with_time_zone(self.now().time_zone().clone());
         self.outbox = jobs
             .into_iter()
             .filter(|job| job.state != OutboxJobState::Sent)
             .map(|job| {
                 let draft = self.store.draft_detail(job.draft_id).ok().flatten();
-                let (status, failed, can_retry, can_cancel) = status(&job, now);
+                let (status, failed, can_retry, can_cancel) =
+                    status(&job, now, &wall, self.hour_cycle);
                 OutboxRow {
                     to: draft
                         .as_ref()
@@ -348,14 +369,37 @@ mod tests {
     use zmail_core::{
         OutboxJobState, OutboxJobSummary,
         key_change::{EncryptionKeyMissing, PinnedKeyChanged},
-        time::parse_timestamp,
+        time::{HourCycle, clock_at, parse_timestamp},
     };
 
     use super::{short_duration, status};
 
     #[test]
+    fn a_scheduled_message_says_when_it_goes_and_can_be_taken_back() {
+        let now = parse_timestamp("2026-12-02T10:00:00Z").expect("a timestamp");
+        let wall = clock_at("2026-12-02T10:00:00Z").expect("a clock");
+        let job = OutboxJobSummary {
+            id: 3,
+            draft_id: 4,
+            account_id: 1,
+            state: OutboxJobState::Queued,
+            attempt_count: 0,
+            next_attempt_at: Some("2026-12-03T08:00:00Z".to_owned()),
+            last_error_message: None,
+            send_at: Some("2026-12-03T08:00:00Z".to_owned()),
+        };
+        let (text, failed, can_retry, can_cancel) = status(&job, now, &wall, HourCycle::H24);
+        assert_eq!(
+            text,
+            "Scheduled for Tomorrow, 08:00 (Zmail must be running then)"
+        );
+        assert!(!failed && !can_retry && can_cancel);
+    }
+
+    #[test]
     fn recipient_key_failures_point_to_the_zmail_window() {
         let now = parse_timestamp("2026-10-18T10:00:00Z").expect("a timestamp");
+        let wall = clock_at("2026-10-18T10:00:00Z").expect("a clock");
         let job = |message: String| OutboxJobSummary {
             id: 3,
             draft_id: 4,
@@ -364,6 +408,7 @@ mod tests {
             attempt_count: 1,
             next_attempt_at: None,
             last_error_message: Some(message),
+            send_at: None,
         };
         let (text, failed, can_retry, _) = status(
             &job(
@@ -371,12 +416,16 @@ mod tests {
                     .to_string(),
             ),
             now,
+            &wall,
+            HourCycle::H24,
         );
         assert!(text.contains("decide in the Zmail window"), "{text}");
         assert!(failed && !can_retry);
         let (text, failed, can_retry, _) = status(
             &job(EncryptionKeyMissing::new("kai@example.test").to_string()),
             now,
+            &wall,
+            HourCycle::H24,
         );
         assert_eq!(
             text,

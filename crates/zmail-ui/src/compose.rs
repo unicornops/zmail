@@ -64,7 +64,7 @@ use zmail_sync::SyncService;
 use crate::a11y::AccessibleExt;
 use crate::actions::{
     AddAttachment, ApplyTemplate, DiscardDraft, InsertTemplate, RemoveAttachment, SaveAsTemplate,
-    SaveDraft, SelectIdentity, Send, ShowBcc, ShowCc,
+    SaveDraft, SelectIdentity, Send, SendLater, ShowBcc, ShowCc,
 };
 use crate::components::{
     Button, ButtonSize, HitTargetExt, IconButton, Modal, ModalState, Select, SelectEvent,
@@ -74,6 +74,7 @@ use crate::mail_actions::MailActions;
 use crate::pane::{dispatch_from, pane_focus_indicator};
 use crate::reader::quoted::reply_quote_start;
 use crate::refusals::{plain_error, send_refusal};
+use crate::send_later::{SendLaterEvent, SendLaterPicker, SendLaterPurpose};
 use crate::styles::{
     ICON_BUTTON_SIZE, ICON_SIZE_SM, PlatformStyle, RADIUS_LG, SPACE_3, SendButtonPlacement,
     TYPE_BODY, TYPE_CAPTION, TextScale, TypeStyleExt, UiColors, rems_from_px,
@@ -291,13 +292,14 @@ pub(crate) enum ComposeEvent {
     /// Something failed.
     Error(String),
     /// The draft was queued for sending. It leaves after `undo_delay`
-    /// (the undo-send window); until then the outbox job `job_id` can be
-    /// cancelled.
+    /// (the undo-send window), or at `send_at` when Send Later scheduled
+    /// it; until then the outbox job `job_id` can be cancelled.
     Queued {
         draft_id: i64,
         account_id: i64,
         job_id: i64,
         undo_delay: Duration,
+        send_at: Option<zmail_core::time::Stamp>,
     },
     /// The pane's Open in Window: move this draft into its own window.
     PopOut { draft_id: i64 },
@@ -352,6 +354,12 @@ pub(crate) struct ComposeView {
     send_check_cancel: FocusHandle,
     /// The questions answered Send Anyway during this press of Send.
     waived_checks: Vec<SendCheck>,
+    /// The time Send Later picked, while this press of Send Later goes
+    /// through Send's checks: the draft is scheduled for it instead of
+    /// sent now.
+    send_at: Option<zmail_core::time::Stamp>,
+    /// Send Later's dialog while it shows.
+    send_later: Option<(Entity<SendLaterPicker>, Subscription)>,
     /// Attachments being copied into the open draft, and those that could
     /// not be ([`attaching`]).
     pending_attachments: Vec<attaching::PendingAttachment>,
@@ -420,6 +428,8 @@ impl ComposeView {
             send_check_modal: ModalState::new(cx),
             send_check_cancel: cx.focus_handle(),
             waived_checks: Vec::new(),
+            send_at: None,
+            send_later: None,
             pending_attachments: Vec::new(),
             next_pending_attachment: 0,
             discard_modal: ModalState::new(cx),
@@ -839,11 +849,55 @@ impl ComposeView {
 
     fn send(&mut self, _: &Send, window: &mut Window, cx: &mut Context<Self>) {
         self.waived_checks.clear();
+        self.send_at = None;
         self.send_draft(window, cx);
     }
 
+    /// Send Later…: asks when the draft goes, then sends it through
+    /// Send's checks to wait in the Outbox until then.
+    fn send_later(&mut self, _: &SendLater, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_send_later(window, cx);
+    }
+
+    /// Opens Send Later's dialog for the open draft.
+    pub(crate) fn open_send_later(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.compose.is_none() || self.send_later.is_some() {
+            return;
+        }
+        if self.attaching() {
+            self.send_problem = Some(send_checks::WAIT_FOR_ATTACHMENTS.to_owned());
+            cx.notify();
+            return;
+        }
+        let hour_cycle = zmail_core::time::HourCycle::from_env();
+        let picker =
+            cx.new(|cx| SendLaterPicker::new(SendLaterPurpose::Schedule, hour_cycle, window, cx));
+        let subscription = cx.subscribe_in(
+            &picker,
+            window,
+            |this, _, event: &SendLaterEvent, window, cx| {
+                this.send_later = None;
+                if let SendLaterEvent::Picked(at) = *event {
+                    this.waived_checks.clear();
+                    this.send_at = Some(at);
+                    this.send_draft(window, cx);
+                }
+                cx.notify();
+            },
+        );
+        self.send_later = Some((picker, subscription));
+        cx.notify();
+    }
+
+    /// Send Later's dialog while it shows, for tests.
+    #[cfg(test)]
+    pub(crate) fn send_later_picker(&self) -> Option<Entity<SendLaterPicker>> {
+        self.send_later.as_ref().map(|(picker, _)| picker.clone())
+    }
+
     /// Saves the draft and queues it to send once the undo-send window
-    /// ([`UiPreferences::undo_send_delay`]) has passed, after the checks
+    /// ([`UiPreferences::undo_send_delay`]) has passed, or at the time
+    /// Send Later picked (`send_at`), after the checks
     /// of [`send_checks`]: a problem with the recipients stops it, with a
     /// banner saying what to fix and focus in the field at fault; an empty
     /// subject or a missing attachment asks first.
@@ -896,20 +950,30 @@ impl ComposeView {
             }
             return;
         }
-        let undo_delay = self
-            .store
-            .ui_preferences()
-            .map(|preferences| preferences.undo_send_delay())
-            .unwrap_or_default();
-        match self
-            .sync_service
-            .queue_draft_and_send_after(draft_id, undo_delay)
-        {
+        // Send Later's time, if this press is one: the draft waits for it
+        // in the Outbox and never takes Send's immediate pass.
+        let send_at = self.send_at.take();
+        let undo_delay = match send_at {
+            Some(_) => Duration::ZERO,
+            None => self
+                .store
+                .ui_preferences()
+                .map(|preferences| preferences.undo_send_delay())
+                .unwrap_or_default(),
+        };
+        let queued = match send_at {
+            Some(at) => self.sync_service.schedule_draft(draft_id, at),
+            None => self
+                .sync_service
+                .queue_draft_and_send_after(draft_id, undo_delay),
+        };
+        match queued {
             Ok(job_id) => cx.emit(ComposeEvent::Queued {
                 draft_id,
                 account_id,
                 job_id,
                 undo_delay,
+                send_at,
             }),
             // The store refused it as the draft stands (queued from another
             // window, say): the banner says why, as Send's own checks do.
@@ -918,6 +982,9 @@ impl ComposeView {
                     self.send_problem = Some(problem.to_owned());
                     cx.notify();
                 }
+                None if send_at.is_some() => cx.emit(ComposeEvent::Error(format!(
+                    "Couldn't schedule this message: {error}"
+                ))),
                 None => cx.emit(ComposeEvent::Error(format!(
                     "Couldn't queue this message to send: {error}"
                 ))),
@@ -1012,6 +1079,7 @@ impl ComposeView {
     fn cancel_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let check = self.send_check.take();
         self.waived_checks.clear();
+        self.send_at = None;
         self.send_check_modal.close(window, cx);
         if let Some(compose) = self.compose.as_ref() {
             match check {
@@ -1467,6 +1535,20 @@ pub(crate) fn send_button(id: &'static str, attaching: bool) -> Button {
     }
 }
 
+/// Send Later…, beside Send, disabled with it while attachments are
+/// being copied in.
+pub(crate) fn send_later_button(id: &'static str, attaching: bool) -> Button {
+    let button = Button::new(id, "Send Later\u{2026}")
+        .icon("clock")
+        .shortcut("secondary-shift-enter")
+        .disabled(attaching);
+    if attaching {
+        button.tooltip("Send Later is available once the attachments have finished copying")
+    } else {
+        button.tooltip("Pick a time for this message to send")
+    }
+}
+
 impl ComposeView {
     /// "Discard this draft?", with Cancel focused (see
     /// [`ComposeView::request_discard`]).
@@ -1542,6 +1624,7 @@ impl Render for ComposeView {
             .track_focus(&self.focus_handle)
             .accessible(Role::Form, self.title(cx))
             .on_action(cx.listener(Self::send))
+            .on_action(cx.listener(Self::send_later))
             .on_action(cx.listener(Self::save_draft))
             .on_action(cx.listener(Self::discard_draft))
             .on_action(cx.listener(Self::add_attachment))
@@ -1627,6 +1710,11 @@ impl Render for ComposeView {
             .children(self.render_discard_dialog(cx))
             .children(self.render_template_picker(cx))
             .children(self.render_save_template(&colors, cx))
+            .children(
+                self.send_later
+                    .as_ref()
+                    .map(|(picker, _)| picker.clone().into_any_element()),
+            )
     }
 }
 
@@ -1826,6 +1914,13 @@ impl ComposeView {
         let mut buttons = vec![
             send_button("compose-send", self.attaching())
                 .on_click(dispatch_from(focus_handle, Send))
+                .into_any_element(),
+            div()
+                .debug_selector(|| "compose-send-later".into())
+                .child(
+                    send_later_button("compose-send-later", self.attaching())
+                        .on_click(dispatch_from(focus_handle, SendLater)),
+                )
                 .into_any_element(),
             Button::new("compose-attach", "Attach")
                 .icon("paperclip")

@@ -71,6 +71,8 @@ MATRIX=(
   "outbox-light outbox light 1440 920"
   "outbox-compact-dark outbox-compact dark 1440 920"
   "outbox-compact-light outbox-compact light 1440 920"
+  "outbox-scheduled-dark outbox-scheduled dark 1440 920"
+  "outbox-scheduled-light outbox-scheduled light 1440 920"
   "reader-dark reader dark 1440 920"
   "reader-light reader light 1440 920"
   "reader-bottom-dark reader-bottom dark 1440 920"
@@ -97,6 +99,8 @@ MATRIX=(
   "compose-invalid-light compose-invalid light 760 680"
   "compose-invalid-send-dark compose-invalid-send dark 760 680"
   "compose-no-subject-dark compose-no-subject dark 760 680"
+  "compose-send-later-dark compose-send-later dark 760 680"
+  "compose-send-later-light compose-send-later light 760 680"
   "compose-reply-to-dark compose-reply-to dark 760 680"
   "compose-reply-to-light compose-reply-to light 760 680"
   "compose-recipients-dark compose-recipients dark 760 680"
@@ -291,6 +295,7 @@ window_title_for() {
     compose-invalid) echo "Offline search demo" ;;
     compose-invalid-send) echo "Offline search demo" ;;
     compose-no-subject) echo "New Message" ;;
+    compose-send-later) echo "Re: Q4 roadmap review" ;;
     compose-reply-to) echo "Your support request" ;;
     compose-recipients) echo "Team offsite" ;;
     compose-templates) echo "New Message" ;;

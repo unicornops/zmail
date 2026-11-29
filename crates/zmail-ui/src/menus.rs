@@ -32,9 +32,10 @@ use crate::actions::{
     AddAccount, AddAttachment, Archive, Delete, DiscardDraft, FocusSearch, Forward, GoBack, Hide,
     HideOthers, InsertTemplate, Minimize, NewMessage, OpenSettings, Quit, Reply, ReplyAll,
     RetryOutbox, SaveAsTemplate, SaveAttachments, SaveDraft, SearchAllAccounts, SearchInAccount,
-    SearchInFolder, Send, ShowAll, ShowBcc, ShowCc, ShowDrafts, ShowKeyboardShortcuts, ShowMail,
-    ShowOutbox, Snooze, SyncAccount, SyncAll, ToggleCommandPalette, ToggleDensity, ToggleFlag,
-    TogglePrivacyMode, ToggleRead, ToggleSidebar, ToggleTheme, Undo, Unsnooze, Unsubscribe, Zoom,
+    SearchInFolder, Send, SendLater, ShowAll, ShowBcc, ShowCc, ShowDrafts, ShowKeyboardShortcuts,
+    ShowMail, ShowOutbox, Snooze, SyncAccount, SyncAll, ToggleCommandPalette, ToggleDensity,
+    ToggleFlag, TogglePrivacyMode, ToggleRead, ToggleSidebar, ToggleTheme, Undo, Unsnooze,
+    Unsubscribe, Zoom,
 };
 use crate::components::text_input;
 use crate::styles::{MenuPlacement, Platform, PlatformStyle};
@@ -314,6 +315,7 @@ impl MenuModel {
                 command("Unsubscribe…", Unsubscribe),
                 MenuModelItem::Separator,
                 command("Send", Send),
+                command("Send Later…", SendLater),
                 command("Save Draft", SaveDraft),
                 command("Discard Draft…", DiscardDraft),
                 command("Attach Files…", AddAttachment),

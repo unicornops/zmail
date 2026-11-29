@@ -8,7 +8,9 @@
 //!   up (deleting it), and `^X` sends it with
 //!   `SyncService::queue_draft_and_send_after`, so the undo-send delay and
 //!   the outbox are the GUI's. Whichever Zmail holds the sync lock sends
-//!   it.
+//!   it. `l` at `^X`'s question sends it later instead (Send Later, #138):
+//!   a preset by number or a typed date and time, through
+//!   `SyncService::schedule_draft`, to wait in the outbox for that time.
 //! - **Replies and forwards** start from [`zmail_actions::reply`], the
 //!   GUI's own logic, on a copy of the message filtered for the terminal:
 //!   quoted text goes through [`sanitize`] before it enters the editor, and
@@ -35,8 +37,10 @@ use zmail_core::{
     DraftAttachment, DraftDetail, DraftState, DraftUpdate, IdentitySummary, MessageHeaders,
     NewDraft, ThreadMessage,
     participants::{InvalidAddresses, Participant, is_valid_address, parse_address_list},
+    send_later::SendLaterPreset,
+    snooze::{CustomTimeError, parse_custom_time},
     text::count_noun,
-    time::format_full_date,
+    time::{Stamp, format_full_date, format_wake_time},
 };
 use zmail_security::{
     attachment_safety::sanitize_filename,
@@ -1954,6 +1958,36 @@ impl App {
     /// delay. Another Zmail that holds the sync lock sends it from the
     /// outbox; with no sync service (the fixture) it only queues.
     pub(crate) fn send(&mut self) {
+        self.send_draft(None);
+    }
+
+    /// The answer to Send Later's question: a preset by number (1 to 3)
+    /// or a date and time, read in the user's time zone. One that cannot
+    /// be read, or has passed, asks again with what was typed.
+    pub(crate) fn send_later(&mut self, input: String) {
+        let now = self.now();
+        let text = input.trim();
+        let at = match text {
+            "1" | "2" | "3" => {
+                let preset = SendLaterPreset::ALL[usize::from(text.as_bytes()[0] - b'1')];
+                preset.send_time(&now).ok_or(CustomTimeError::Skipped)
+            }
+            _ => parse_custom_time(text, &now),
+        };
+        match at {
+            Ok(at) => self.send_draft(Some(at)),
+            Err(error) => {
+                self.status = Some(error.message().to_owned());
+                self.prompt = Some(Prompt::Text {
+                    purpose: crate::app::TextPurpose::SendLater,
+                    input,
+                });
+            }
+        }
+    }
+
+    /// Sends the draft now, or at `send_at` (Send Later).
+    fn send_draft(&mut self, send_at: Option<Stamp>) {
         let Some(compose) = self.compose.as_mut() else {
             return;
         };
@@ -1981,6 +2015,22 @@ impl App {
         let draft_id = compose.draft_id;
         if let Err(error) = self.save_compose() {
             return self.report(error);
+        }
+        if let Some(at) = send_at {
+            let scheduled = match &self.sync {
+                Some(sync) => sync.schedule_draft(draft_id, at),
+                None => self.store.schedule_draft(draft_id, at),
+            };
+            if let Err(error) = scheduled {
+                return self.report(error);
+            }
+            self.close_compose();
+            let wall = zmail_core::time::now().with_time_zone(self.now().time_zone().clone());
+            self.status = Some(format!(
+                "Scheduled for {}. Zmail must be running then to send it (D in the Outbox takes it back)",
+                format_wake_time(at, &wall, self.hour_cycle)
+            ));
+            return;
         }
         let delay = self
             .store

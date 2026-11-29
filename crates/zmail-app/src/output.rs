@@ -254,7 +254,11 @@ pub(crate) fn write_outbox(out: &mut dyn Write, jobs: &[OutboxJobSummary]) -> io
             "#{} draft={} account={} [{}] attempts={}",
             job.id, job.draft_id, job.account_id, job.state, job.attempt_count
         )?;
-        if let Some(next_attempt_at) = job.next_attempt_at.as_deref() {
+        if job.scheduled_for().is_some()
+            && let Some(send_at) = job.send_at.as_deref()
+        {
+            writeln!(out, "  scheduled for: {}", line(send_at))?;
+        } else if let Some(next_attempt_at) = job.next_attempt_at.as_deref() {
             writeln!(out, "  next attempt: {}", line(next_attempt_at))?;
         }
         if let Some(error) = job.last_error_message.as_deref() {

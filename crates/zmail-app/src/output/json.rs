@@ -209,6 +209,7 @@ pub(crate) fn write_outbox(out: &mut dyn Write, jobs: &[OutboxJobSummary]) -> io
             attempt_count: job.attempt_count,
             next_attempt_at: job.next_attempt_at.as_deref(),
             last_error_message: job.last_error_message.as_deref(),
+            send_at: job.scheduled_for().and(job.send_at.as_deref()),
         })
         .collect();
     write(out, &jobs)
@@ -489,6 +490,8 @@ struct OutboxJob<'a> {
     attempt_count: usize,
     next_attempt_at: Option<&'a str>,
     last_error_message: Option<&'a str>,
+    /// When Send Later scheduled it to go, while it waits for that time.
+    send_at: Option<&'a str>,
 }
 
 #[derive(Serialize)]

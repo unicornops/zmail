@@ -293,7 +293,7 @@ impl MessageRow {
                 .map(|draft| draft.identity_name.as_str())
                 .unwrap_or(""),
         );
-        let status = outbox_status(job, now);
+        let status = outbox_status(job, now, hour_cycle);
         let updated_at = draft.map(|draft| draft.updated_at.as_str()).unwrap_or("");
         Self {
             id,
@@ -516,6 +516,7 @@ pub(crate) struct OutboxStatus {
 pub(crate) fn outbox_status(
     job: &OutboxJobSummary,
     now: &zmail_core::time::ZonedDateTime,
+    hour_cycle: HourCycle,
 ) -> OutboxStatus {
     let status = |text: &str, failed, can_retry| OutboxStatus {
         text: text.to_owned(),
@@ -551,6 +552,11 @@ pub(crate) fn outbox_status(
             saved_keys,
             ..status("Can\u{2019}t encrypt to a recipient", true, false)
         },
+        // Send Later: waiting on this device for the time chosen.
+        OutboxJobState::Queued if job.scheduled_for().is_some() => {
+            let at = job.scheduled_for().unwrap_or_else(|| now.into());
+            status(&scheduled_status(at, now, hour_cycle), false, false)
+        }
         OutboxJobState::Queued => status("Waiting to send", false, false),
         OutboxJobState::Sending => status("Sending\u{2026}", false, false),
         OutboxJobState::Sent => status("Sent", false, false),
@@ -587,6 +593,19 @@ pub(crate) fn outbox_status(
             }
         }
     }
+}
+
+/// "Scheduled for Tomorrow, 08:00": when a Send Later message goes, in
+/// the viewer's time zone.
+pub(crate) fn scheduled_status(
+    at: zmail_core::time::Stamp,
+    now: &zmail_core::time::ZonedDateTime,
+    hour_cycle: HourCycle,
+) -> String {
+    format!(
+        "Scheduled for {}",
+        zmail_core::time::format_wake_time(at, now, hour_cycle)
+    )
 }
 
 /// "30 sec", "5 min", "2 h", "3 days": rounded up, so a wait never
@@ -1428,7 +1447,38 @@ mod tests {
             attempt_count: 3,
             next_attempt_at: next_attempt_at.map(str::to_owned),
             last_error_message: Some("421 4.7.0 try again later".to_owned()),
+            send_at: None,
         }
+    }
+
+    #[test]
+    fn a_scheduled_message_says_when_it_goes() {
+        // Wednesday 2 December 2026, 10:00 UTC.
+        let now = zmail_core::time::clock_at("2026-12-02T10:00:00Z").expect("a timestamp");
+        let scheduled = OutboxJobSummary {
+            state: OutboxJobState::Queued,
+            attempt_count: 0,
+            last_error_message: None,
+            next_attempt_at: Some("2026-12-03T08:00:00Z".to_owned()),
+            send_at: Some("2026-12-03T08:00:00Z".to_owned()),
+            ..job(OutboxJobState::Queued, None)
+        };
+        let status = outbox_status(&scheduled, &now, HourCycle::H24);
+        assert_eq!(status.text, "Scheduled for Tomorrow, 08:00");
+        assert!(!status.failed && !status.can_retry);
+        assert_eq!(
+            outbox_status(&scheduled, &now, HourCycle::H12).text,
+            "Scheduled for Tomorrow, 8:00 AM"
+        );
+        // Once it has started sending it reads as any other send.
+        let sending = OutboxJobSummary {
+            state: OutboxJobState::Sending,
+            ..scheduled.clone()
+        };
+        assert_eq!(
+            outbox_status(&sending, &now, HourCycle::H24).text,
+            "Sending\u{2026}"
+        );
     }
 
     #[test]
@@ -1436,7 +1486,8 @@ mod tests {
         let now = zmail_core::time::clock_at("2026-10-18T10:00:00Z")
             .expect("a timestamp")
             .with_time_zone(zmail_core::time::system_zone());
-        let text = |state, next: Option<&str>| outbox_status(&job(state, next), &now).text;
+        let text =
+            |state, next: Option<&str>| outbox_status(&job(state, next), &now, HourCycle::H24).text;
         assert_eq!(text(OutboxJobState::Queued, None), "Waiting to send");
         assert_eq!(text(OutboxJobState::Sending, None), "Sending\u{2026}");
         assert_eq!(
@@ -1475,9 +1526,9 @@ mod tests {
             );
             assert!(!status.contains('\u{2014}'), "{status}");
         }
-        let failed = outbox_status(&job(OutboxJobState::Failed, None), &now);
+        let failed = outbox_status(&job(OutboxJobState::Failed, None), &now, HourCycle::H24);
         assert!(failed.failed && failed.can_retry);
-        let sending = outbox_status(&job(OutboxJobState::Sending, None), &now);
+        let sending = outbox_status(&job(OutboxJobState::Sending, None), &now, HourCycle::H24);
         assert!(!sending.failed && !sending.can_retry);
         assert!(!failed.needs_reauth && !sending.needs_reauth);
     }
@@ -1495,7 +1546,7 @@ mod tests {
             )
             .to_string(),
         );
-        let status = outbox_status(&refused, &now);
+        let status = outbox_status(&refused, &now, HourCycle::H24);
         assert_eq!(status.text, "Sign in again to send");
         assert!(status.failed && status.needs_reauth);
         assert!(!status.can_retry, "retrying the same sign-in cannot help");
@@ -1508,7 +1559,7 @@ mod tests {
             .with_time_zone(zmail_core::time::system_zone());
         let mut interrupted = job(OutboxJobState::Failed, None);
         interrupted.last_error_message = Some(zmail_core::INTERRUPTED_SEND_MESSAGE.to_owned());
-        let status = outbox_status(&interrupted, &now);
+        let status = outbox_status(&interrupted, &now, HourCycle::H24);
         assert_eq!(status.text, "Sending interrupted, check Sent");
         assert!(status.failed && status.can_retry);
         assert!(!status.needs_reauth && status.key_change.is_none());
@@ -1529,14 +1580,17 @@ mod tests {
             PinnedKeyChanged::new("kai@example.test", ["AB".repeat(20)], ["CD".repeat(20)]);
         let mut changed = job(OutboxJobState::Failed, None);
         changed.last_error_message = Some(change.to_string());
-        let status = outbox_status(&changed, &now);
+        let status = outbox_status(&changed, &now, HourCycle::H24);
         assert_eq!(status.text, "A recipient\u{2019}s key changed");
         assert!(status.failed && !status.needs_reauth);
         assert!(!status.can_retry, "retrying would stop again");
         assert_eq!(status.key_change, Some(change));
         // Only a failed job: a retry in progress is not a decision.
         changed.state = OutboxJobState::Retrying;
-        assert_eq!(outbox_status(&changed, &now).key_change, None);
+        assert_eq!(
+            outbox_status(&changed, &now, HourCycle::H24).key_change,
+            None
+        );
     }
 
     #[test]
@@ -1547,14 +1601,17 @@ mod tests {
         let missing = zmail_core::key_change::EncryptionKeyMissing::new("kai@example.test");
         let mut failed = job(OutboxJobState::Failed, None);
         failed.last_error_message = Some(missing.to_string());
-        let status = outbox_status(&failed, &now);
+        let status = outbox_status(&failed, &now, HourCycle::H24);
         assert_eq!(status.text, "Can\u{2019}t encrypt to a recipient");
         assert!(status.failed && !status.needs_reauth);
         assert!(!status.can_retry, "the dialog offers sending again");
         assert_eq!(status.key_change, None);
         assert_eq!(status.saved_keys, Some(missing));
         failed.state = OutboxJobState::Retrying;
-        assert_eq!(outbox_status(&failed, &now).saved_keys, None);
+        assert_eq!(
+            outbox_status(&failed, &now, HourCycle::H24).saved_keys,
+            None
+        );
     }
 
     #[test]

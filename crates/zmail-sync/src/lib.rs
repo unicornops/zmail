@@ -51,9 +51,9 @@ use zmail_store::{LocalStore, SyncLock};
 mod indexer;
 #[cfg(test)]
 mod indexer_tests;
+pub mod power;
 #[cfg(test)]
 mod send_later_tests;
-pub mod power;
 mod server_search;
 pub mod unsubscribe;
 
@@ -1295,20 +1295,56 @@ impl SyncService {
             .draft_detail(draft_id)?
             .with_context(|| format!("draft {draft_id} does not exist"))?;
         let job_id = self.inner.store.queue_draft_after(draft_id, delay)?;
+        self.process_outbox_after(Some(draft.account_id), delay)?;
+        Ok(job_id)
+    }
+
+    /// Send Later: queues a draft to send at `at` and returns its outbox
+    /// job id. It waits in this device's outbox, and whichever Zmail holds
+    /// the sync lock sends it at the first outbox pass after `at` (its
+    /// poll runs every few seconds), or when it next starts if none was
+    /// running then. Until then [`LocalStore::cancel_queued_outbox_job`]
+    /// takes it back, and nothing sends it early: it never takes Send's
+    /// immediate pass.
+    pub fn schedule_draft(&self, draft_id: i64, at: zmail_core::time::Stamp) -> Result<i64> {
+        self.inner.store.schedule_draft(draft_id, at)
+    }
+
+    /// Sends a scheduled message now instead of at its time, once `delay`
+    /// (the undo-send window) has passed, as Send does. Returns `false`
+    /// when it is no longer waiting (it has started sending, or gone).
+    pub fn send_scheduled_now(&self, job_id: i64, delay: Duration) -> Result<bool> {
+        let account_id = self
+            .inner
+            .store
+            .list_unsent_outbox_jobs(None)?
+            .into_iter()
+            .find(|job| job.id == job_id)
+            .map(|job| job.account_id);
+        if !self.inner.store.send_scheduled_now(job_id, delay)? {
+            return Ok(false);
+        }
+        self.process_outbox_after(account_id, delay)?;
+        Ok(true)
+    }
+
+    /// Runs an outbox pass for `account_id` once `delay` has passed, when
+    /// this process syncs; otherwise the syncing process's outbox poll
+    /// sends what is due.
+    fn process_outbox_after(&self, account_id: Option<i64>, delay: Duration) -> Result<()> {
         if !self.runs_sync() {
             // The syncing process's outbox poll sends it once it is due.
         } else if delay.is_zero() {
-            self.process_outbox(Some(draft.account_id))?;
+            self.process_outbox(account_id)?;
         } else {
             let service = self.clone();
-            let account_id = draft.account_id;
             self.inner.handle.spawn(async move {
                 // The store rounds the due time up to the next second.
                 sleep(delay + Duration::from_secs(1)).await;
-                let _ = service.process_due_outbox_jobs(Some(account_id)).await;
+                let _ = service.process_due_outbox_jobs(account_id).await;
             });
         }
-        Ok(job_id)
+        Ok(())
     }
 
     fn sync_accounts<I>(&self, account_ids: I) -> Result<usize>

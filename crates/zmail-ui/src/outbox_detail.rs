@@ -15,19 +15,27 @@
 //! - Delete, which asks first, with Cancel focused, then deletes the
 //!   unsent message and its draft.
 //!
+//! A message scheduled with Send Later says when it goes and that Zmail
+//! has to be open then, and offers Send Now, Change Time… (the Send Later
+//! dialog), Edit and Move to Drafts, which takes it back as Undo Send does
+//! and leaves it in Drafts, besides Delete.
+//!
 //! The shell pushes the state with [`OutboxDetailView::set_state`] and acts
 //! on [`OutboxDetailEvent`]s.
 
 use gpui::{
-    AnyElement, App, Context, EventEmitter, FocusHandle, Focusable, FontWeight, IntoElement,
-    Render, Role, Window, div, prelude::*, rgb,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
+    IntoElement, Render, Role, Subscription, Window, div, prelude::*, rgb,
 };
-use zmail_core::{DraftState, DraftSummary, OutboxJobSummary};
+use zmail_core::{
+    DraftState, DraftSummary, OutboxJobSummary, send_later::RUNNING_NOTE, time::HourCycle,
+};
 
 use crate::a11y::AccessibleExt;
 use crate::components::{Button, Modal, ModalState};
 use crate::message_list::outbox_status;
 use crate::pane::pane_focus_indicator;
+use crate::send_later::{SendLaterEvent, SendLaterPicker, SendLaterPurpose};
 use crate::styles::{TYPE_BODY, TypeStyleExt, UiColors};
 use crate::widgets::{empty_state, status_banner};
 
@@ -61,6 +69,16 @@ pub(crate) enum OutboxDetailEvent {
         draft_id: i64,
         take_back: bool,
     },
+    /// Send Now, for a scheduled message.
+    SendNow { job_id: i64, draft_id: i64 },
+    /// Change Time…: move a scheduled message to `at`.
+    Reschedule {
+        job_id: i64,
+        at: zmail_core::time::Stamp,
+    },
+    /// Move to Drafts: take a scheduled message back, leaving it in
+    /// Drafts.
+    Unschedule { job_id: i64, draft_id: i64 },
 }
 
 /// Which changes a message allows in its current state.
@@ -91,6 +109,9 @@ pub(crate) struct OutboxDetailView {
     /// opens.
     delete_modal: ModalState,
     delete_cancel: FocusHandle,
+    hour_cycle: HourCycle,
+    /// Change Time…'s dialog while it shows, for the job it moves.
+    send_later: Option<(i64, Entity<SendLaterPicker>, Subscription)>,
 }
 
 impl EventEmitter<OutboxDetailEvent> for OutboxDetailView {}
@@ -108,7 +129,45 @@ impl OutboxDetailView {
             state: OutboxDetailState::default(),
             delete_modal: ModalState::new(cx),
             delete_cancel: cx.focus_handle(),
+            hour_cycle: HourCycle::from_env(),
+            send_later: None,
         }
+    }
+
+    /// Change Time…: asks when the scheduled message goes instead.
+    pub(crate) fn request_reschedule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(job_id) = self
+            .state
+            .job
+            .as_ref()
+            .filter(|job| job.scheduled_for().is_some())
+            .map(|job| job.id)
+        else {
+            return;
+        };
+        if self.send_later.is_some() {
+            return;
+        }
+        let hour_cycle = self.hour_cycle;
+        let picker =
+            cx.new(|cx| SendLaterPicker::new(SendLaterPurpose::Reschedule, hour_cycle, window, cx));
+        let subscription = cx.subscribe(&picker, move |this, _, event: &SendLaterEvent, cx| {
+            this.send_later = None;
+            if let SendLaterEvent::Picked(at) = *event {
+                cx.emit(OutboxDetailEvent::Reschedule { job_id, at });
+            }
+            cx.notify();
+        });
+        self.send_later = Some((job_id, picker, subscription));
+        cx.notify();
+    }
+
+    /// Change Time…'s dialog while it shows, for tests.
+    #[cfg(test)]
+    pub(crate) fn send_later_picker(&self) -> Option<Entity<SendLaterPicker>> {
+        self.send_later
+            .as_ref()
+            .map(|(_, picker, _)| picker.clone())
     }
 
     /// Replaces what the pane shows; re-renders only when it changed.
@@ -195,6 +254,11 @@ impl Render for OutboxDetailView {
             )
             .child(self.render_message(&colors, cx))
             .children(self.render_delete_dialog(cx))
+            .children(
+                self.send_later
+                    .as_ref()
+                    .map(|(_, picker, _)| picker.clone().into_any_element()),
+            )
     }
 }
 
@@ -219,12 +283,31 @@ impl OutboxDetailView {
             .map(|draft| draft.recipient_summary.clone())
             .filter(|to| !to.is_empty())
             .unwrap_or_else(|| "No recipients".to_owned());
-        let status = outbox_status(job, &zmail_core::time::now());
+        let status = outbox_status(job, &zmail_core::time::now(), self.hour_cycle);
         let allowed = allowed(job, draft);
         let (job_id, draft_id, account_id) = (job.id, job.draft_id, job.account_id);
+        let scheduled = job.scheduled_for().is_some();
 
         let mut buttons: Vec<AnyElement> = Vec::new();
-        if status.needs_reauth {
+        if scheduled {
+            buttons.push(button(
+                "outbox-detail-send-now",
+                Button::new("outbox-detail-send-now", "Send Now")
+                    .primary()
+                    .icon("send")
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(OutboxDetailEvent::SendNow { job_id, draft_id })
+                    })),
+            ));
+            buttons.push(button(
+                "outbox-detail-reschedule",
+                Button::new("outbox-detail-reschedule", "Change Time\u{2026}")
+                    .icon("clock")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.request_reschedule(window, cx)),
+                    ),
+            ));
+        } else if status.needs_reauth {
             buttons.push(button(
                 "outbox-detail-reauth",
                 Button::new("outbox-detail-reauth", "Re-authenticate")
@@ -258,6 +341,17 @@ impl OutboxDetailView {
                         })
                     })),
             ));
+            if scheduled {
+                buttons.push(button(
+                    "outbox-detail-unschedule",
+                    Button::new("outbox-detail-unschedule", "Move to Drafts")
+                        .icon("file-text")
+                        .tooltip("Don't send it: keep it as a draft")
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(OutboxDetailEvent::Unschedule { job_id, draft_id })
+                        })),
+                ));
+            }
             buttons.push(button(
                 "outbox-detail-delete",
                 Button::new("outbox-detail-delete", "Delete…")
@@ -296,6 +390,23 @@ impl OutboxDetailView {
                             .child(status.text.clone()),
                     ),
             )
+            .when(scheduled, |this| {
+                this.child(
+                    div()
+                        .debug_selector(|| "outbox-detail-running-note".into())
+                        .w_full()
+                        .min_w_0()
+                        .child(status_banner(
+                            "outbox-detail-running-note",
+                            Role::Status,
+                            RUNNING_NOTE,
+                            "info",
+                            colors.info,
+                            colors.info_background,
+                            colors,
+                        )),
+                )
+            })
             .when_some(job.last_error_message.clone(), |this, error| {
                 this.child(
                     div()
