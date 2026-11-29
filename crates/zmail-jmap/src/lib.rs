@@ -1487,11 +1487,10 @@ fn sync_query(account_id: &str, position: i64) -> Query<Email> {
 /// wraps a condition in a `NOT` operator. The store re-checks the non-text clauses locally.
 ///
 /// `folder` scopes the search to mailboxes, by the names the mirror
-/// stores them under (their paths, [`paths`]): the query asks for mail in
-/// any of them (`inMailbox`), so `max_hits` counts the folder's hits, not
-/// the account's newest (#187). With no folder the search covers the
-/// account. A folder the server has none of finds nothing, and the
-/// server is not asked.
+/// stores them under (their paths, [`paths`]); with no folder the search
+/// covers the account. A folder the server has none of finds nothing,
+/// and the server is not asked. See [`folder_search`] for how a folder
+/// is asked about (#187).
 pub async fn search_emails(
     target: &SyncTarget,
     secret: &str,
@@ -1505,22 +1504,197 @@ pub async fn search_emails(
     }
     let client = connect_client(&target.endpoint, &target.username, secret, target.auth).await?;
     let (mailboxes, _) = fetch_mailboxes(&client).await?;
-    let Some(filter) = search_filter(query, &mailboxes, folder, now) else {
+    let Some(filter) = search_filter(query, &mailboxes, now) else {
         return Ok(Vec::new());
     };
-    let response = client
-        .call(search_query(client.account_id(), filter, max_hits))
-        .await
-        .map_err(wording::reported)
-        .context("failed to search JMAP emails")?;
-    Ok(response
-        .ids
+    let per_mailbox = match folder.map(|folder| folder_search(query, &mailboxes, folder, now)) {
+        None | Some(FolderSearch::Account) => Vec::new(),
+        Some(FolderSearch::Nothing) => return Ok(Vec::new()),
+        Some(FolderSearch::PerMailbox(filters)) => filters,
+    };
+    let mut account_wide = per_mailbox.is_empty();
+    let mut ids = Vec::new();
+    for mailbox_filter in per_mailbox {
+        match client
+            .call(search_query(client.account_id(), mailbox_filter, max_hits))
+            .await
+        {
+            Ok(response) => {
+                // An email in two of the folder's mailboxes is one hit.
+                for id in response.ids {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+            // A server that cannot filter by mailbox and text together:
+            // the whole account is searched instead, as before #187, and
+            // the store keeps the folder's hits.
+            Err(jmap_wire::Error::Method(refusal))
+                if refusal.error_type == jmap_wire::MethodErrorType::UnsupportedFilter =>
+            {
+                ids.clear();
+                account_wide = true;
+                break;
+            }
+            Err(error) => {
+                return Err(wording::reported(error)).context("failed to search JMAP emails");
+            }
+        }
+    }
+    if account_wide {
+        ids = client
+            .call(search_query(client.account_id(), filter, max_hits))
+            .await
+            .map_err(wording::reported)
+            .context("failed to search JMAP emails")?
+            .ids;
+    }
+    Ok(ids
         .into_iter()
         .map(|id| zmail_core::ServerHitRef {
             mailbox_name: None,
             remote_id: id,
         })
         .collect())
+}
+
+/// How a search scoped to a folder asks the server ([`folder_search`]).
+#[derive(Debug, Clone, PartialEq)]
+enum FolderSearch {
+    /// One `Email/query` per mailbox of the folder, with these filters.
+    PerMailbox(Vec<Filter<EmailFilterCondition>>),
+    /// The account's `Email/query`; the store keeps the folder's hits.
+    Account,
+    /// Nothing: the server has none of the folder's mailboxes.
+    Nothing,
+}
+
+/// How to ask the server about `query` in `folder` (mailboxes by the
+/// names the mirror stores them under).
+///
+/// RFC 8621 lets `inMailbox` sit anywhere in a filter, but Apache James
+/// answers `unsupportedFilter` to it inside an operator (`AND`, `OR`,
+/// `NOT`), which every query with more than one clause is. So each of the
+/// folder's mailboxes is asked about with one *FilterCondition*: its
+/// `inMailbox` and the query's clauses as the condition's other
+/// properties, which every server that takes `inMailbox` reads. A
+/// mailbox's newest `max_hits` count, as for IMAP's per-mailbox
+/// searches, so the newest hits elsewhere in the account cannot use up
+/// the folder's (#187).
+///
+/// A query that one condition cannot hold (a negated clause, two clauses
+/// setting the same property, such as two words or `is:read is:flagged`,
+/// or an `in:`) searches the whole account, as before, and the store
+/// keeps the folder's hits.
+fn folder_search(
+    query: &zmail_core::search::SearchQuery,
+    mailboxes: &[JmapMailbox],
+    folder: &[String],
+    now: &zmail_core::time::ZonedDateTime,
+) -> FolderSearch {
+    let ids = mailboxes
+        .iter()
+        .filter(|mailbox| folder.contains(&mailbox.name))
+        .map(|mailbox| mailbox.id.clone())
+        .collect::<Vec<_>>();
+    if ids.is_empty() {
+        return FolderSearch::Nothing;
+    }
+    let Some(condition) = one_condition(query, now) else {
+        return FolderSearch::Account;
+    };
+    FolderSearch::PerMailbox(
+        ids.into_iter()
+            .map(|id| Filter::Condition(condition.clone().in_mailbox(id)))
+            .collect(),
+    )
+}
+
+/// The query's clauses as the properties of one *FilterCondition*, or
+/// `None` when they do not fit in one: a negated clause, a property set
+/// twice, or an `in:` (see [`folder_search`]).
+fn one_condition(
+    query: &zmail_core::search::SearchQuery,
+    now: &zmail_core::time::ZonedDateTime,
+) -> Option<EmailFilterCondition> {
+    let today = zmail_core::time::Date::of(now);
+    let mut condition = EmailFilterCondition::new();
+    let mut set = Vec::new();
+    for clause in &query.clauses {
+        match clause_condition(&clause.term, condition.clone(), today, now) {
+            Clause::Skipped => {}
+            Clause::Mailbox => return None,
+            Clause::Set(property, with) => {
+                if clause.negated || set.contains(&property) {
+                    return None;
+                }
+                set.push(property);
+                condition = with;
+            }
+        }
+    }
+    Some(condition)
+}
+
+/// A query clause as part of an `Email/query` filter ([`clause_condition`]).
+enum Clause {
+    /// The clause sets this property of a *FilterCondition*; the
+    /// condition given, with it set.
+    Set(&'static str, EmailFilterCondition),
+    /// The clause asks for nothing the server can filter on (text with
+    /// nothing searchable, a date that does not resolve).
+    Skipped,
+    /// An `in:`, which needs the account's mailboxes.
+    Mailbox,
+}
+
+/// `term` as a property of the `condition` given, at the start of the
+/// day in `now`'s zone for dates.
+fn clause_condition(
+    term: &zmail_core::search::SearchTerm,
+    condition: EmailFilterCondition,
+    today: zmail_core::time::Date,
+    now: &zmail_core::time::ZonedDateTime,
+) -> Clause {
+    use zmail_core::search::{SearchTerm, day_start_unix};
+
+    match term {
+        SearchTerm::Text(text)
+        | SearchTerm::From(text)
+        | SearchTerm::To(text)
+        | SearchTerm::Subject(text) => {
+            if !text.is_searchable() {
+                return Clause::Skipped;
+            }
+            let value = text.value.clone();
+            match term {
+                SearchTerm::Text(_) => Clause::Set("text", condition.text(value)),
+                SearchTerm::From(_) => Clause::Set("from", condition.from(value)),
+                SearchTerm::To(_) => Clause::Set("to", condition.to(value)),
+                _ => Clause::Set("subject", condition.subject(value)),
+            }
+        }
+        SearchTerm::HasAttachment => Clause::Set("hasAttachment", condition.has_attachment(true)),
+        SearchTerm::Unread => Clause::Set("notKeyword", condition.not_keyword("$seen")),
+        SearchTerm::Read => Clause::Set("hasKeyword", condition.has_keyword("$seen")),
+        SearchTerm::Flagged => Clause::Set("hasKeyword", condition.has_keyword("$flagged")),
+        SearchTerm::Mailbox(_) => Clause::Mailbox,
+        SearchTerm::Before(spec) | SearchTerm::After(spec) => {
+            let Some(boundary) = spec
+                .resolve(today)
+                .and_then(|day| day_start_unix(day, now.time_zone()))
+                .and_then(utc_date)
+            else {
+                return Clause::Skipped;
+            };
+            if matches!(term, SearchTerm::Before(_)) {
+                Clause::Set("before", condition.before(boundary))
+            } else {
+                Clause::Set("after", condition.after(boundary))
+            }
+        }
+    }
 }
 
 /// The `Email/query` for the newest `max_hits` emails `filter` matches.
@@ -1535,96 +1709,54 @@ fn search_query(
         .limit(max_hits as u64)
 }
 
-/// Builds the `Email/query` filter for a query in `folder` (see
+/// Builds the `Email/query` filter for a query across the account (see
 /// [`search_emails`]). Returns `None` when the query cannot match
-/// anything (an `in:` naming no mailbox, or a folder the server has none
-/// of).
+/// anything (an `in:` naming no mailbox).
 fn search_filter(
     query: &zmail_core::search::SearchQuery,
     mailboxes: &[JmapMailbox],
-    folder: Option<&[String]>,
     now: &zmail_core::time::ZonedDateTime,
 ) -> Option<Filter<EmailFilterCondition>> {
-    use zmail_core::search::{SearchMailbox, SearchTerm, day_start_unix, mailbox_matches};
+    use zmail_core::search::{SearchMailbox, SearchTerm, mailbox_matches};
 
     let condition = EmailFilterCondition::new;
     let today = zmail_core::time::Date::of(now);
-    let zone = now.time_zone();
     let mut conditions: Vec<Filter<EmailFilterCondition>> = Vec::new();
-    if let Some(folder) = folder {
-        let ids = mailboxes
-            .iter()
-            .filter(|mailbox| folder.contains(&mailbox.name))
-            .map(|mailbox| condition().in_mailbox(mailbox.id.clone()).into())
-            .collect::<Vec<_>>();
-        if ids.is_empty() {
-            return None;
-        }
-        conditions.push(Filter::or(ids));
-    }
     for clause in &query.clauses {
-        let filter: Filter<EmailFilterCondition> = match &clause.term {
-            SearchTerm::Text(text)
-            | SearchTerm::From(text)
-            | SearchTerm::To(text)
-            | SearchTerm::Subject(text) => {
-                if !text.is_searchable() {
-                    continue;
-                }
-                let value = text.value.clone();
-                match &clause.term {
-                    SearchTerm::Text(_) => condition().text(value),
-                    SearchTerm::From(_) => condition().from(value),
-                    SearchTerm::To(_) => condition().to(value),
-                    _ => condition().subject(value),
-                }
-                .into()
-            }
-            SearchTerm::HasAttachment => condition().has_attachment(true).into(),
-            SearchTerm::Unread => condition().not_keyword("$seen").into(),
-            SearchTerm::Read => condition().has_keyword("$seen").into(),
-            SearchTerm::Flagged => condition().has_keyword("$flagged").into(),
-            SearchTerm::Mailbox(value) => {
-                let ids = mailboxes
-                    .iter()
-                    .filter(|mailbox| {
-                        // As the mirror stores it, so the local re-check
-                        // of the server's hits covers the same mailboxes.
-                        mailbox_matches(
-                            value,
-                            &SearchMailbox {
-                                name: &mailbox.name,
-                                parent: mailbox.parent.as_deref(),
-                                delimiter: Some(paths::DELIMITER),
-                                role: mailbox.role.as_deref(),
-                            },
-                        )
-                    })
-                    .map(|mailbox| condition().in_mailbox(mailbox.id.clone()).into())
-                    .collect::<Vec<_>>();
-                if ids.is_empty() {
-                    if clause.negated {
-                        continue;
+        let filter: Filter<EmailFilterCondition> =
+            match clause_condition(&clause.term, condition(), today, now) {
+                Clause::Skipped => continue,
+                Clause::Set(_, with) => with.into(),
+                Clause::Mailbox => {
+                    let SearchTerm::Mailbox(value) = &clause.term else {
+                        unreachable!("only an in: clause needs the mailboxes");
+                    };
+                    let ids = mailboxes
+                        .iter()
+                        .filter(|mailbox| {
+                            // As the mirror stores it, so the local re-check
+                            // of the server's hits covers the same mailboxes.
+                            mailbox_matches(
+                                value,
+                                &SearchMailbox {
+                                    name: &mailbox.name,
+                                    parent: mailbox.parent.as_deref(),
+                                    delimiter: Some(paths::DELIMITER),
+                                    role: mailbox.role.as_deref(),
+                                },
+                            )
+                        })
+                        .map(|mailbox| condition().in_mailbox(mailbox.id.clone()).into())
+                        .collect::<Vec<_>>();
+                    if ids.is_empty() {
+                        if clause.negated {
+                            continue;
+                        }
+                        return None;
                     }
-                    return None;
+                    Filter::or(ids)
                 }
-                Filter::or(ids)
-            }
-            SearchTerm::Before(spec) | SearchTerm::After(spec) => {
-                let Some(boundary) = spec
-                    .resolve(today)
-                    .and_then(|day| day_start_unix(day, zone))
-                    .and_then(utc_date)
-                else {
-                    continue;
-                };
-                if matches!(clause.term, SearchTerm::Before(_)) {
-                    condition().before(boundary).into()
-                } else {
-                    condition().after(boundary).into()
-                }
-            }
-        };
+            };
         conditions.push(if clause.negated {
             Filter::not([filter])
         } else {
@@ -2384,7 +2516,6 @@ mod tests {
             super::search_filter(
                 &zmail_core::search::SearchQuery::parse(query),
                 &mailboxes,
-                None,
                 &now,
             )
             .map(|filter| serde_json::to_value(filter).expect("filters serialise"))
@@ -2442,7 +2573,6 @@ mod tests {
             super::search_filter(
                 &zmail_core::search::SearchQuery::parse(query),
                 &mailboxes,
-                None,
                 &now,
             )
             .map(|filter| serde_json::to_value(filter).expect("filters serialise"))

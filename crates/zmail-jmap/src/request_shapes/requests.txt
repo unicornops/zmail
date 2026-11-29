@@ -52,10 +52,14 @@
 {"methodCalls":[["Email/query",{"accountId":"a1","filter":{"conditions":[{"text":"exact phrase"},{"conditions":[{"text":"budget"}],"operator":"NOT"}],"operator":"AND"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
 # Email/query, the search ""
 {"methodCalls":[["Email/query",{"accountId":"a1","filter":{"conditions":[],"operator":"AND"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
-# Email/query, the search "budget" in the folder ["Inbox"]
-{"methodCalls":[["Email/query",{"accountId":"a1","filter":{"conditions":[{"conditions":[{"inMailbox":"mb-inbox"}],"operator":"OR"},{"text":"budget"}],"operator":"AND"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
-# Email/query, the search "budget -is:read" in the folder ["Inbox", "Bulk"]
-{"methodCalls":[["Email/query",{"accountId":"a1","filter":{"conditions":[{"conditions":[{"inMailbox":"mb-inbox"},{"inMailbox":"mb-junk"}],"operator":"OR"},{"text":"budget"},{"conditions":[{"hasKeyword":"$seen"}],"operator":"NOT"}],"operator":"AND"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
+# Email/query, the search "budget" in the folder ["Inbox"], mailbox 0
+{"methodCalls":[["Email/query",{"accountId":"a1","filter":{"inMailbox":"mb-inbox","text":"budget"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
+# Email/query, the search "from:alice is:read has:attachment after:2026-06-01" in the folder ["Inbox"], mailbox 0
+{"methodCalls":[["Email/query",{"accountId":"a1","filter":{"after":"2026-06-01T00:00:00Z","from":"alice","hasAttachment":true,"hasKeyword":"$seen","inMailbox":"mb-inbox"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
+# Email/query, the search "budget is:unread" in the folder ["Inbox", "Bulk"], mailbox 0
+{"methodCalls":[["Email/query",{"accountId":"a1","filter":{"inMailbox":"mb-inbox","notKeyword":"$seen","text":"budget"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
+# Email/query, the search "budget is:unread" in the folder ["Inbox", "Bulk"], mailbox 1
+{"methodCalls":[["Email/query",{"accountId":"a1","filter":{"inMailbox":"mb-junk","notKeyword":"$seen","text":"budget"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
 # Email/set, setting $seen
 {"methodCalls":[["Email/set",{"accountId":"a1","update":{"e1":{"keywords/$seen":true}}},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
 # Email/set, clearing $seen

@@ -606,9 +606,9 @@ fn server_search_finds_jmap_mail_the_local_index_lacks() -> Result<()> {
     Ok(())
 }
 
-/// A search in one folder asks James for that folder's mail only
-/// (`inMailbox`), so the newest hits elsewhere in the account cannot use
-/// up the hits it takes (#187).
+/// A search in one folder asks James for that folder's mail only (one
+/// filter condition with `inMailbox`), so the newest hits elsewhere in
+/// the account cannot use up the hits it takes (#187).
 #[test]
 #[ignore = "requires docker compose and the Phase 2b live mail harness"]
 fn a_folder_scoped_server_search_asks_jmap_for_the_folders_mail() -> Result<()> {
@@ -697,6 +697,17 @@ fn a_folder_scoped_server_search_asks_jmap_for_the_folders_mail() -> Result<()> 
     let report = runtime
         .handle()
         .block_on(sync_service.search_server_and_wait(account_id, "sandpiperx"))?;
+    assert_eq!(report.hits, 2, "{report:?}");
+    // A query one filter condition cannot hold searches the account, and
+    // James is never sent `inMailbox` inside an operator, which it refuses.
+    let report = runtime
+        .handle()
+        .block_on(sync_service.search_server_in_and_wait(
+            account_id,
+            Some(in_folder(archive)),
+            "sandpiperx -is:flagged",
+        ))?;
+    assert!(report.searched, "{report:?}");
     assert_eq!(report.hits, 2, "{report:?}");
     Ok(())
 }

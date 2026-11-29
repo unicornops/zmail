@@ -19,11 +19,13 @@
 //! full-account syncs.
 //!
 //! A search scoped to a folder ([`SyncService::search_server_in_and_wait`])
-//! asks the server about that folder's mailboxes only: IMAP searches each
-//! of them, and JMAP's `Email/query` asks for mail in any of them
-//! (`inMailbox`), so the newest hits elsewhere in the account cannot use
-//! up the folder's (#187). An `in:` clause in the query names the
-//! mailboxes instead. A search across every
+//! asks the server about that folder's mailboxes only, so the newest hits
+//! elsewhere in the account cannot use up the folder's (#187): IMAP
+//! searches each of them, and JMAP sends an `Email/query` for each
+//! (`inMailbox`) when the query fits one filter condition
+//! ([`zmail_jmap::search_emails`]); a query that does not searches the
+//! account, and the store keeps the folder's hits. An `in:` clause in the
+//! query names the mailboxes instead. A search across every
 //! account runs this once per account; each account's failure is its own.
 //! Should a sync window or partial folder sync ever be added, unknown hits
 //! would need a targeted header fetch (`UID FETCH` / `Email/get` on the
@@ -43,8 +45,8 @@ use zmail_core::{
 
 use crate::SyncService;
 
-/// Most hits taken from the server: per mailbox for IMAP, per search (the
-/// folder's mailboxes, or the account) for JMAP. The newest are kept.
+/// Most hits taken from the server: per mailbox for IMAP and a JMAP
+/// folder search, otherwise per account for JMAP. The newest are kept.
 pub const SERVER_SEARCH_MAX_HITS: usize = 200;
 
 /// Shortest interval between two syncs started by server searches for the
