@@ -31,6 +31,7 @@ mod output;
 mod prompts;
 mod single_instance;
 mod ui_fixture;
+mod wake_events;
 
 const PHASE0_DARK_THEME: &str = zmail_theme::bundled::DARK;
 const PHASE0_LIGHT_THEME: &str = zmail_theme::bundled::LIGHT;

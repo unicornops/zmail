@@ -10435,6 +10435,7 @@ name = "zmail-app"
 version = "0.49.4"
 dependencies = [
  "anyhow",
+ "futures-util",
  "rpassword",
  "rustix",
  "serde",
@@ -10444,6 +10445,7 @@ dependencies = [
  "url",
  "windows-registry 0.100.0",
  "winresource",
+ "zbus",
  "zmail-assets",
  "zmail-auth",
  "zmail-core",

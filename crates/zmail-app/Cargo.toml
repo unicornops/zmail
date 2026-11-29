@@ -68,6 +68,16 @@ zmail-ui = { path = "../zmail-ui" }
 # Core dumps off at start (src/hardening.rs).
 rustix.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Resume and network-up events for the mail watchers (src/wake_events.rs,
+# #171): logind and NetworkManager signals on the system bus. Pure Rust;
+# already in the tree through GPUI's Linux stack (ashpd, accesskit_unix),
+# with the same `async-io` feature, so it adds no crates and changes no
+# features. Zbus 6 folds zvariant and zbus_names in (deny.toml); move with
+# GPUI's stack.
+futures-util.workspace = true
+zbus = { version = "5.19.0", default-features = false, features = ["async-io"] }
+
 [target.'cfg(windows)'.dependencies]
 # Windows Error Reporting's exclusion list at start (src/hardening.rs): a
 # safe registry API, already in the tree through zmail-ui.
