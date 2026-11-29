@@ -18,9 +18,6 @@ use rusqlite::{OptionalExtension as _, params};
 
 use crate::LocalStore;
 
-/// Stubbed until the implementation lands.
-const STUB: bool = true;
-
 pub(crate) const TEMPLATES_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS message_templates (
     id INTEGER PRIMARY KEY,
@@ -75,9 +72,6 @@ impl TemplateFields {
 impl LocalStore {
     /// Every template, by name (without regard to case).
     pub fn list_templates(&self) -> Result<Vec<MessageTemplate>> {
-        if STUB {
-            return Ok(Vec::new());
-        }
         let conn = self.connection()?;
         let mut statement = conn.prepare(
             "SELECT id, name, subject, body FROM message_templates \
@@ -90,9 +84,6 @@ impl LocalStore {
 
     /// The template `template_id`, if it exists.
     pub fn template(&self, template_id: i64) -> Result<Option<MessageTemplate>> {
-        if STUB {
-            return Ok(None);
-        }
         self.connection()?
             .query_row(
                 "SELECT id, name, subject, body FROM message_templates WHERE id = ?1",
@@ -106,9 +97,6 @@ impl LocalStore {
     /// Stores a new template and returns its id. Refuses an empty name and
     /// one another template has.
     pub fn create_template(&self, fields: &TemplateFields) -> Result<i64> {
-        if STUB {
-            bail!("templates are not stored yet");
-        }
         let (name, subject) = fields.normalised();
         let conn = self.connection()?;
         check_name(&conn, &name, None)?;
@@ -124,9 +112,6 @@ impl LocalStore {
     /// body. Refuses an empty name, one another template has, and a
     /// template that no longer exists.
     pub fn update_template(&self, template_id: i64, fields: &TemplateFields) -> Result<()> {
-        if STUB {
-            bail!("templates are not stored yet");
-        }
         let (name, subject) = fields.normalised();
         let conn = self.connection()?;
         check_name(&conn, &name, Some(template_id))?;
@@ -146,9 +131,6 @@ impl LocalStore {
 
     /// Deletes template `template_id`. Returns whether there was one.
     pub fn delete_template(&self, template_id: i64) -> Result<bool> {
-        if STUB {
-            return Ok(false);
-        }
         let deleted = self
             .connection()?
             .execute(

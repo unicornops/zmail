@@ -18,6 +18,7 @@ What is built so far (Zmail is beta, so expect gaps and rough edges):
 - received attachment download and save-as for IMAP and JMAP accounts
 - full-text search with query operators ([Searching mail](./search.md)); IMAP message bodies, and JMAP bodies the disk budget evicted or the server left out, are fetched and indexed in the background, newest first, within the account's disk budget, pausing on battery power (Linux) unless Settings → Mail says to keep going
 - compose, autosave, attachment handling, outbox retry, SMTP submission, and JMAP submission support
+- templates (canned replies) kept on this device in the encrypted store: insert one in a message you are writing, save a message as one, and manage them in Settings → Templates; the terminal UI inserts them too ([Templates](#templates))
 - Zmail as your mail app: a `mailto:` link from a browser or another app, or one in a message (after the link dialog), opens a new message in Zmail, filled from the link; while Zmail is open, the running app takes the link ([Make Zmail your mail app](./install.md#make-zmail-your-mail-app))
 - multiple identities from day one, with JMAP identity discovery and manual identity setup for generic accounts
 - OS keychain-backed credential storage
@@ -125,3 +126,13 @@ The desktop app reads a keymap file of your own, `keymap.json` in the store's fo
 - The keys of Quit, Settings… and the command palette stay theirs; you can add others for them. A key can't be bound to `null`, and a file that takes an action's only key (or its only one with `secondary-`, `ctrl-` or `alt-`) must give it another, so every command keeps a key.
 - The menus and the command palette show your key for an action, and the keyboard shortcut cheat sheet and Settings → Keyboard list it.
 - A file that isn't valid JSON, names an unknown action, context or key, or breaks one of the rules above is ignored as a whole (nothing of it applies): the window says why when it opens, and so does Settings → Keyboard. Zmail always starts.
+
+## Templates
+
+A template is a name, an optional subject and some plain text, the same plain text Zmail composes (#138). Templates are kept in Zmail's encrypted store on this device only: nothing sends them to your mail server, so another computer has its own.
+
+- **Inserting one:** in a message you are writing (new, reply or forward), the Templates button (beside Attach, or the template icon in a compose window's title bar), Message → Insert Template… or Ctrl+Shift+I (Cmd+Shift+I on a Mac) opens a list of them to search by name; Enter or a click inserts one. The command palette also lists each one as "Insert Template: …" while a message in the main window has focus. The text goes in at the cursor, over any selected text, or in place of the message's text when it is empty; the subject is used only when the message has none, so a reply keeps its `Re:` subject. It is one edit, which Undo takes back, and it autosaves like typing.
+- **Saving one:** Message → Save as Template…, or Save as Template… at the bottom of the list, asks for a name and a subject (both start as the message's subject without `Re:` or `Fwd:`) and saves the message's text without the message it quotes or forwards and without your signature.
+- **Managing them:** Settings → Templates lists them with New Template…, Edit… (the name, which renames it, the subject and the text) and Delete…, which asks first. Two templates can't share a name, whatever the case.
+- **No placeholders:** a template's text goes in exactly as written; Zmail fills in nothing, such as the recipient's name.
+- **In the terminal UI,** Ctrl-T in the message text lists them and Enter inserts one the same way ([Terminal UI](./tui.md#writing-mail)). Templates are made and changed in the desktop app only.

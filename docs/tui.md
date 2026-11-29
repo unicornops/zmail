@@ -100,9 +100,11 @@ A message from a mailing list says "Mailing list: example.com (: Unsubscribe)" u
 | `Ctrl-J` or `Ctrl-A` | attach a file: its path, with Tab completion, or `Ctrl-T` to browse. Windows shows `^A` on the command bar, where `Ctrl-J` may arrive as Enter |
 | `Ctrl-R` | insert a file's text into the message |
 | `Ctrl-W` | find text in the message |
-| `Ctrl-T` | your addresses (most used first) in To, Cc and Bcc; the file browser on Attchmnt |
+| `Ctrl-T` | your addresses (most used first) in To, Cc and Bcc; the file browser on Attchmnt; your templates in the message text ([Templates](./features.md#templates)) |
 | `Ctrl-G` | help |
 | `Ctrl-_` | edit the message text in `$VISUAL` or `$EDITOR` (most terminals send the same key for `Ctrl-7` and `Ctrl-/`), only when Setup turns it on |
+
+**Templates** are the desktop app's: `Ctrl-T` in the message text lists them by name, and Enter inserts the one under the cursor as the desktop app does, at the cursor (over any selection), or in place of an empty message, and fills an empty Subject with the template's subject. Names and text are filtered for the terminal before they are drawn or inserted. Making, renaming, editing and deleting templates, and Save as Template, are only in the desktop app (Settings → Templates, and the compose window), since the terminal UI has no editor for such lists; the `:` palette is not open in Compose, where `:` is text, so `Ctrl-T` is the way in.
 
 The external editor is off by default. Setup says what turning it on means: while the editor is open, the draft is unencrypted in a temporary file, in a new folder only you can open (0700 on Unix, the file 0600; on Windows your own temporary folder), and Zmail overwrites every file in that folder and removes it when the editor exits, also when it fails or never starts.
 

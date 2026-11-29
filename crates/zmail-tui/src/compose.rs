@@ -56,9 +56,6 @@ const COMPLETIONS: usize = 8;
 /// Addresses the `^T` address book lists.
 const ADDRESS_BOOK_SIZE: usize = 200;
 
-/// Stubbed until the implementation lands.
-const STUB_TEMPLATES: bool = true;
-
 /// What `^T` in the message text says when there are no templates.
 pub(crate) const NO_TEMPLATES: &str =
     "No templates yet: make them in the Zmail window, in Settings, Templates";
@@ -1507,9 +1504,6 @@ impl App {
 
     /// `^T` in the message text: the templates, by name.
     fn open_templates(&mut self) {
-        if STUB_TEMPLATES {
-            return;
-        }
         let templates = match self.store.list_templates() {
             Ok(templates) => templates,
             Err(error) => return self.report(error),

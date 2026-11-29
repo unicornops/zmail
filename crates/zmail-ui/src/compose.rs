@@ -1139,7 +1139,7 @@ impl ComposeView {
     /// Insert Template: the templates to pick from, in a dialog with focus
     /// in its search field.
     pub(crate) fn open_template_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if STUB_TEMPLATES || self.compose.is_none() || self.template_modal.is_open() {
+        if self.compose.is_none() || self.template_modal.is_open() {
             return;
         }
         let templates = match self.store.list_templates() {
@@ -1448,9 +1448,6 @@ impl ComposeView {
         )
     }
 }
-
-/// Stubbed until the implementation lands.
-const STUB_TEMPLATES: bool = true;
 
 /// Width of Insert Template's dialog.
 const TEMPLATE_PICKER_WIDTH: f32 = 480.0;

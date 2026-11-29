@@ -16,9 +16,6 @@ use std::ops::Range;
 
 use zmail_store::{MessageTemplate, TemplateFields};
 
-/// Stubbed until the implementation lands.
-const STUB: bool = true;
-
 /// A field of the template form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TemplateField {
@@ -73,9 +70,6 @@ pub fn validate(
     editing: Option<i64>,
 ) -> Vec<(TemplateField, String)> {
     let mut errors = Vec::new();
-    if STUB {
-        return errors;
-    }
     let name = fields.name.trim();
     if name.is_empty() {
         errors.push((TemplateField::Name, "Give the template a name.".to_owned()));
@@ -131,13 +125,6 @@ pub fn insertion(
     body: &str,
     selection: Range<usize>,
 ) -> Insertion {
-    if STUB {
-        return Insertion {
-            replace: 0..0,
-            text: String::new(),
-            subject: None,
-        };
-    }
     let replace = if body.trim().is_empty() {
         0..body.len()
     } else {
@@ -169,9 +156,6 @@ fn floor_boundary(text: &str, mut index: usize) -> usize {
 /// `signature` at its end, so inserting the template later does not
 /// repeat them.
 pub fn from_draft(subject: &str, body: &str, signature: &str) -> TemplateFields {
-    if STUB {
-        return TemplateFields::default();
-    }
     let subject = strip_reply_prefixes(subject);
     let mut text = without_started_quote(body).trim_end();
     let signature = signature.trim();
