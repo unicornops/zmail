@@ -1630,6 +1630,88 @@ fn server_search_finds_unindexed_and_unsynced_imap_mail() -> Result<()> {
     Ok(())
 }
 
+/// Non-ASCII search text goes to the server as a `CHARSET UTF-8`
+/// non-synchronizing literal, which needs `LITERAL+` (or `LITERAL-`):
+/// Dovecot advertises it, so the literal path runs against a real server
+/// here (#170).
+#[test]
+#[ignore = "requires docker compose and the Phase 2b live mail harness"]
+fn server_search_finds_non_ascii_text_on_dovecot() -> Result<()> {
+    let _harness_lock = live_harness_lock();
+    let harness = DockerMailHarness::start()?;
+    let store = Arc::new(LocalStore::open_ephemeral()?);
+
+    let mut other_client = RawImap::connect(
+        3243,
+        MAIL_HARNESS_DOVECOT_LOGIN,
+        MAIL_HARNESS_DOVECOT_PASSWORD,
+    )?;
+    ensure!(
+        other_client.has_capability("LITERAL+")?,
+        "Dovecot should advertise LITERAL+, or this test checks nothing"
+    );
+    // UTF-8 in the body as 8-bit text, and in the subject as an RFC 2047
+    // encoded word (`Crème brûlée recipe`).
+    other_client.append(concat!(
+        "From: news@example.test\r\n",
+        "Subject: =?UTF-8?Q?Cr=C3=A8me_br=C3=BBl=C3=A9e_recipe?=\r\n",
+        "To: mailuser@example.test\r\n",
+        "Message-ID: <utf8-search-probe@example.test>\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n",
+        "Content-Transfer-Encoding: 8bit\r\n",
+        "\r\n",
+        "Bring the smørrebrødx to the picnic.\r\n",
+    ))?;
+    other_client.command("LOGOUT")?;
+
+    let account_id = store.insert_account(&dovecot_account())?;
+    let secrets: Arc<dyn SecretStore> = InMemorySecretStore::shared();
+    secrets.set_account_secret(account_id, MAIL_HARNESS_DOVECOT_PASSWORD)?;
+    let runtime = BackgroundRuntime::start(2)?;
+    let sync_service = SyncService::new(runtime.handle().clone(), store.clone(), secrets);
+    sync_service.sync_account_and_wait(account_id)?;
+    let server_search = |query: &str| {
+        runtime
+            .handle()
+            .block_on(sync_service.search_server_and_wait(account_id, query))
+    };
+
+    // Headers only: the local index cannot see the body word.
+    assert!(
+        store
+            .search_threads(account_id, "smørrebrødx", 10)?
+            .is_empty()
+    );
+    let report = server_search("smørrebrødx")?;
+    assert!(report.searched, "{report:?}");
+    assert_eq!((report.hits, report.fetched_by_sync), (1, 0), "{report:?}");
+    let hits = store.search_threads(account_id, "smørrebrødx", 10)?;
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].subject, "Crème brûlée recipe");
+    assert!(hits[0].from_server);
+
+    // The server matched the text rather than everything: a second
+    // non-ASCII word it does not hold leaves no hit.
+    assert_eq!(server_search("smørrebrødx blåbærx")?.hits, 0);
+
+    // A header key with non-ASCII text, through the adapter itself.
+    let target = store
+        .sync_target(account_id)?
+        .context("the sync target should load")?;
+    let hits = runtime.handle().block_on(zmail_imap::search_messages(
+        &target,
+        MAIL_HARNESS_DOVECOT_PASSWORD,
+        &zmail_core::search::SearchQuery::parse("subject:brûlée"),
+        &["INBOX".to_owned()],
+        10,
+    ))?;
+    assert_eq!(hits.len(), 1, "{hits:?}");
+
+    harness.down()?;
+    Ok(())
+}
+
 /// A power monitor for machines on mains power with an unmetered link.
 struct PluggedIn;
 

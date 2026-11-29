@@ -3,6 +3,8 @@
 #[cfg(test)]
 mod connection_tests;
 mod qresync;
+#[cfg(test)]
+mod search_tests;
 mod stall;
 #[cfg(test)]
 mod starttls_tests;

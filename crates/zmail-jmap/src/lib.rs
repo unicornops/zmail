@@ -2940,3 +2940,6 @@ mod unchanged_sync_tests;
 
 #[cfg(test)]
 mod tls_tests;
+
+#[cfg(test)]
+mod body_index_tests;

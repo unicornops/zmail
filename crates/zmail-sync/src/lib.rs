@@ -45,6 +45,8 @@ use zmail_smtp::SubmissionConfig;
 use zmail_store::{LocalStore, SyncLock};
 
 mod indexer;
+#[cfg(test)]
+mod indexer_tests;
 pub mod power;
 mod server_search;
 
