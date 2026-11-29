@@ -63,7 +63,7 @@ fuzz_target!(|data: &[u8]| {
                 assert!(is_one_click(post.as_deref()) && confirmed);
             }
             UnsubscribeMethod::Email { address, draft } => {
-                assert_eq!(draft.to, [address.clone()]);
+                assert_eq!(draft.to, std::slice::from_ref(address));
                 assert!(draft.cc.is_empty() && draft.bcc.is_empty());
                 assert!(address.contains('@') && !address.chars().any(char::is_control));
             }
