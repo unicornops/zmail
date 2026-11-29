@@ -134,6 +134,11 @@ actions!(
         Archive,
         /// Delete the selected conversation.
         Delete,
+        /// Snooze the selected conversation: pick when it comes back to
+        /// the Inbox, unread.
+        Snooze,
+        /// Bring the selected snoozed conversation back to the Inbox now.
+        Unsnooze,
         /// Flag or unflag the selected conversation.
         ToggleFlag,
         /// Mark the selected conversation read or unread.
@@ -301,6 +306,10 @@ pub struct ApplyTemplate {
 #[cfg(test)]
 pub(crate) const ACTIONS_WITHOUT_KEYS: &[(&str, &str)] = &[
     ("zmail::MoveToMailbox", "needs a mailbox argument"),
+    (
+        "zmail::Unsnooze",
+        "a command of the Snoozed view; the menus and the palette reach it",
+    ),
     ("zmail::ReplyToMessage", "needs a message argument"),
     ("zmail::RemoveAttachment", "needs an attachment argument"),
     ("zmail::SelectIdentity", "needs an identity argument"),

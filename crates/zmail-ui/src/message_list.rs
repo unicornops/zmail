@@ -29,7 +29,7 @@ use gpui::{
 use std::sync::Arc;
 use zmail_core::{
     AccountColor, DraftSummary, MailboxRole, MailboxSelection, MailboxSummary, OutboxJobSummary,
-    SearchHit, ThreadFilter, ThreadSummary,
+    SearchHit, ThreadFilter, ThreadSummary, VirtualMailbox,
     key_change::{EncryptionKeyMissing, PinnedKeyChanged, grouped_fingerprint},
     preferences::Density,
     time::HourCycle,
@@ -53,7 +53,7 @@ use crate::styles::{
 };
 use crate::widgets::{empty_state, toolbar_button};
 
-use self::row::{MessageRow, RowAccount, row_content, row_shell};
+use self::row::{MessageRow, RowAccount, row_content, row_shell, snoozed_row};
 
 /// The key context the list sets.
 pub(crate) const KEY_CONTEXT: &str = "MessageList";
@@ -130,6 +130,18 @@ pub(crate) struct MessageListState {
 }
 
 impl MessageListState {
+    /// Whether the list shows snoozed conversations: the Snoozed view
+    /// across accounts or an account's Snoozed folder. Its rows say when
+    /// each comes back, and its menus offer Unsnooze.
+    pub(crate) fn shows_snoozed(&self) -> bool {
+        self.mode == ListMode::Mail
+            && self.mailbox.as_ref().is_some_and(|mailbox| {
+                mailbox.role == Some(MailboxRole::Snoozed)
+                    || mailbox.selection
+                        == MailboxSelection::Virtual(VirtualMailbox::Unified(MailboxRole::Snoozed))
+            })
+    }
+
     /// The account a thread row comes from, shown only in lists that span
     /// accounts (the Unified Inbox, Flagged, Sent).
     pub(crate) fn row_account(&self, account_id: i64) -> Option<&AccountLabel> {
@@ -797,6 +809,11 @@ impl MessageListView {
         let count = self.thread_count();
         let threads = self.thread_rows(range, cx);
         let now = zmail_core::time::now();
+        // In the Snoozed view each row says when it comes back.
+        let wake_times = self.state.shows_snoozed().then(|| {
+            let ids = threads.iter().map(|thread| thread.id).collect::<Vec<_>>();
+            self.store.snooze_wake_times(&ids).unwrap_or_default()
+        });
         let density = self.density_tokens(cx);
         let own_addresses = self
             .state
@@ -829,6 +846,9 @@ impl MessageListView {
                         name: account.name.clone(),
                         color: account.color,
                     });
+                if let Some(wake) = wake_times.as_ref() {
+                    snoozed_row(&mut row, wake.get(&thread_id), &now, self.hour_cycle);
+                }
                 let row = self.hide_unless_selected(row, thread_id);
 
                 // The hovered row shows quick actions for that row; the

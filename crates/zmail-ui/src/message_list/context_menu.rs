@@ -5,7 +5,8 @@
 //! that row first, as a plain click would. Each entry dispatches the same
 //! action as the keyboard shortcut and the bulk bar, so the change goes
 //! through `MailActions` and can be undone. Move to… opens the folder
-//! picker where the menu was.
+//! picker where the menu was; Snooze… opens the snooze dialog, and in the
+//! Snoozed view Unsnooze brings the conversations back now.
 //!
 //! A draft row's menu opens that draft, as a click does, and offers
 //! Discard Draft…, which asks before deleting it, as Delete does there.
@@ -17,7 +18,7 @@ use gpui::{
 
 use super::{MessageListEvent, MessageListView};
 use crate::ListMode;
-use crate::actions::{Archive, Delete, ToggleFlag, ToggleRead};
+use crate::actions::{Archive, Delete, Snooze, ToggleFlag, ToggleRead, Unsnooze};
 use crate::components::{Menu, MenuEntry, overlay_at};
 
 impl MessageListView {
@@ -54,6 +55,7 @@ impl MessageListView {
             (1, flagged, unread)
         };
         let can_move = !self.move_destinations().is_empty();
+        let snoozed = self.state.shows_snoozed();
         let focus_handle = self.focus_handle.clone();
         let list = cx.entity().downgrade();
         let dispatch = |action: Box<dyn gpui::Action>| {
@@ -94,7 +96,22 @@ impl MessageListView {
                             });
                         }),
                 )
-                .separator();
+                .entry(
+                    MenuEntry::new("Snooze…")
+                        .icon("clock")
+                        .shortcut("secondary-shift-h")
+                        .on_select(dispatch(Box::new(Snooze))),
+                );
+            let menu = if snoozed {
+                menu.entry(
+                    MenuEntry::new("Unsnooze")
+                        .icon("inbox")
+                        .on_select(dispatch(Box::new(Unsnooze))),
+                )
+            } else {
+                menu
+            }
+            .separator();
             menu.entry(
                 MenuEntry::new(if flagged { "Unflag" } else { "Flag" })
                     .icon("flag")

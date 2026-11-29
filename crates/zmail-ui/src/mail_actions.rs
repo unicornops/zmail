@@ -111,6 +111,36 @@ impl MailActions {
         self.inner.set_threads_read(thread_ids, read, &mut emit(cx))
     }
 
+    /// Snoozes the threads until `wake_at` (a UTC timestamp): each moves
+    /// to its account's Snoozed folder until then.
+    pub(crate) fn snooze_threads(
+        &mut self,
+        thread_ids: &[i64],
+        wake_at: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.inner
+            .snooze_threads(thread_ids, wake_at, &mut emit(cx))
+    }
+
+    /// Unsnoozes the threads: back in the Inbox now, as they are.
+    pub(crate) fn unsnooze_threads(
+        &mut self,
+        thread_ids: &[i64],
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.inner.unsnooze_threads(thread_ids, &mut emit(cx))
+    }
+
+    /// Why the threads cannot be snoozed now, if they cannot. Changes
+    /// nothing.
+    pub(crate) fn snooze_unavailable(
+        &self,
+        thread_ids: &[i64],
+    ) -> Result<Option<zmail_actions::SnoozeUnavailable>> {
+        self.inner.snooze_unavailable(thread_ids)
+    }
+
     /// Marks a thread read because it stayed open in the reader. Opening a
     /// message is not something to undo, so no entry is recorded.
     pub(crate) fn mark_opened_thread_read(

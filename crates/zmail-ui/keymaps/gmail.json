@@ -5,6 +5,7 @@
       "j": "zmail::SelectNext",
       "k": "zmail::SelectPrevious",
       "e": "zmail::Archive",
+      "b": "zmail::Snooze",
       "#": "zmail::Delete",
       "r": "zmail::Reply",
       "a": "zmail::ReplyAll",

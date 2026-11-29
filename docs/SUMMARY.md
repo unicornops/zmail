@@ -40,6 +40,7 @@
   - [ADR 0008: Zmail's own JMAP client library](./adr/0008-own-jmap-client-library.md)
   - [ADR 0009: One TLS trust policy](./adr/0009-one-tls-trust-policy.md)
   - [ADR 0010: Privacy mode](./adr/0010-privacy-mode.md)
+  - [ADR 0011: Snooze](./adr/0011-snooze.md)
 
 # Project
 

@@ -295,6 +295,14 @@ fn a_conversation_moved_out_of_the_snoozed_folder_is_left_where_it_is() {
         .store
         .move_thread(a, fixture.mailbox("archive"))
         .expect("moves");
+    assert!(
+        fixture
+            .store
+            .snooze_wake_times(&[a])
+            .expect("times")
+            .is_empty(),
+        "outside the Snoozed folder it shows no wake time"
+    );
 
     let woken = fixture
         .store

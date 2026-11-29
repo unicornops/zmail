@@ -33,8 +33,8 @@ use crate::actions::{
     HideOthers, InsertTemplate, Minimize, NewMessage, OpenSettings, Quit, Reply, ReplyAll,
     RetryOutbox, SaveAsTemplate, SaveAttachments, SaveDraft, SearchAllAccounts, SearchInAccount,
     SearchInFolder, Send, ShowAll, ShowBcc, ShowCc, ShowDrafts, ShowKeyboardShortcuts, ShowMail,
-    ShowOutbox, SyncAccount, SyncAll, ToggleCommandPalette, ToggleDensity, ToggleFlag,
-    TogglePrivacyMode, ToggleRead, ToggleSidebar, ToggleTheme, Undo, Unsubscribe, Zoom,
+    ShowOutbox, Snooze, SyncAccount, SyncAll, ToggleCommandPalette, ToggleDensity, ToggleFlag,
+    TogglePrivacyMode, ToggleRead, ToggleSidebar, ToggleTheme, Undo, Unsnooze, Unsubscribe, Zoom,
 };
 use crate::components::text_input;
 use crate::styles::{MenuPlacement, Platform, PlatformStyle};
@@ -304,6 +304,8 @@ impl MenuModel {
                 MenuModelItem::Separator,
                 command("Archive", Archive),
                 command("Delete", Delete),
+                command("Snooze…", Snooze),
+                command("Unsnooze", Unsnooze),
                 MenuModelItem::Separator,
                 command("Flag / Unflag", ToggleFlag),
                 command("Mark Read / Unread", ToggleRead),

@@ -317,9 +317,13 @@ mod tests {
         // first, and the template picker offers Save as Template… too.
         assert_eq!(row("Unsubscribe…").1, None);
         assert_eq!(row("Save as Template…").1, None);
+        // Nor has Unsnooze, a command of the Snoozed view.
+        assert_eq!(row("Unsnooze").1, None);
         assert!(
             rows.iter()
-                .filter(|row| row.0 != "Unsubscribe…" && row.0 != "Save as Template…")
+                .filter(|row| {
+                    row.0 != "Unsubscribe…" && row.0 != "Save as Template…" && row.0 != "Unsnooze"
+                })
                 .all(|row| row.1.is_some()),
             "every other Message command shows a shortcut: {rows:?}"
         );

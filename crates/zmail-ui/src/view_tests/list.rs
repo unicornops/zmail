@@ -786,9 +786,9 @@ fn the_context_menu_acts_on_a_scoped_search_hit_from_another_account(cx: &mut Te
             .map(|entry| entry.label().to_owned())
             .collect::<Vec<_>>()
     });
-    assert_eq!(labels[3], "Flag");
-    // Archive, Delete, Move to…, separator, Flag.
-    menu.update_in(cx, |menu, window, cx| menu.activate(4, window, cx));
+    assert_eq!(labels[4], "Flag");
+    // Archive, Delete, Move to…, Snooze…, separator, Flag.
+    menu.update_in(cx, |menu, window, cx| menu.activate(5, window, cx));
     cx.run_until_parked();
 
     let flagged = harness

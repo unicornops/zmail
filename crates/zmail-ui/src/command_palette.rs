@@ -162,6 +162,18 @@ pub(crate) fn entries(
         "flag",
         all_accounts(),
     ));
+    // With one account its own Snoozed folder is the same list.
+    if several
+        && mailboxes
+            .iter()
+            .any(|mailbox| mailbox.role == Some(MailboxRole::Snoozed))
+    {
+        entries.push(virtual_entry(
+            VirtualMailbox::Unified(MailboxRole::Snoozed),
+            "clock",
+            all_accounts(),
+        ));
+    }
     // With one account its own Sent folder is the same list.
     if several {
         entries.push(virtual_entry(

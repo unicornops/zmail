@@ -60,9 +60,10 @@ impl LocalStore {
     }
 
     /// When each of `thread_ids` that is snoozed here comes back, as the
-    /// stored UTC timestamp. Conversations not snoozed, or snoozed on
-    /// another device (in a Snoozed folder with no time recorded here),
-    /// are left out.
+    /// stored UTC timestamp. Conversations outside the Snoozed folder
+    /// (the Sent copy of a snoozed conversation, say), and those snoozed
+    /// on another device (in the folder with no time recorded here), are
+    /// left out.
     pub fn snooze_wake_times(&self, thread_ids: &[i64]) -> Result<HashMap<i64, String>> {
         let conn = self.connection()?;
         let mut statement = conn.prepare_cached(
@@ -72,13 +73,15 @@ impl LocalStore {
             JOIN mailboxes ON mailboxes.id = threads.mailbox_id
             JOIN snoozes ON snoozes.account_id = mailboxes.account_id
                         AND snoozes.remote_thread_id = threads.remote_thread_id
-            WHERE threads.id = ?1
+            WHERE threads.id = ?1 AND lower(mailboxes.role) = ?2
             "#,
         )?;
         let mut times = HashMap::new();
         for &thread_id in thread_ids {
             let wake_at = statement
-                .query_row(params![thread_id], |row| row.get::<_, String>(0))
+                .query_row(params![thread_id, SNOOZED_ROLE], |row| {
+                    row.get::<_, String>(0)
+                })
                 .optional()
                 .context("failed to load a snooze time")?;
             if let Some(wake_at) = wake_at {

@@ -59,6 +59,7 @@ mod search;
 mod send_checks;
 mod settings;
 mod silent_failures;
+mod snooze;
 mod store_unlock;
 mod templates;
 mod text_scale;
@@ -1187,7 +1188,14 @@ fn the_context_menu_acts_on_the_clicked_row(cx: &mut TestAppContext) {
     let labels = right_click_row(&view, 2, cx);
     assert_eq!(
         labels,
-        ["Archive", "Delete", "Move to…", "Flag", "Mark as Read"]
+        [
+            "Archive",
+            "Delete",
+            "Move to…",
+            "Snooze…",
+            "Flag",
+            "Mark as Read"
+        ]
     );
     assert_eq!(
         selected_thread(&view, cx),

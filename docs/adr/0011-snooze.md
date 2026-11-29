@@ -1,0 +1,80 @@
+# ADR 0011: Snooze
+
+## Status
+
+Proposed on November 29, 2026 (#138). The first slice is built: snooze, wake and unsnooze for IMAP and JMAP accounts in the desktop app. The terminal UI and Proton accounts are follow-ups. Where #138 left a choice open the conservative one was taken; those choices are listed under "Questions for Rob".
+
+## Context
+
+Snoozing hides a conversation until a time the user picks, then puts it back in the Inbox, unread. #138 asks for the snooze to be stored on the server, so it carries across devices, with a local timer.
+
+There is no standard for it. RFC 9979 (2026) registers a `\Snoozed` mailbox attribute for IMAP, which JMAP uses as the `snoozed` mailbox role (RFC 8621's roles come from the same registry), and a `$new` keyword "typically set by servers when a previously snoozed message awakens". It says nothing of where the wake time is kept or who wakes the message: on a server that snoozes (Fastmail, on Cyrus) the server moves the message back itself, at a time it keeps in a property of its own (`snoozed` in Cyrus's JMAP extension, an annotation over IMAP). Gmail's snooze is not reachable over IMAP. Other clients keep the time on the device.
+
+Whatever Zmail does, the mail must stay safe: putting a conversation in a Snoozed folder must never lose it, waking it must put it back in the Inbox unread, and someone who opens the account in another client must still find the mail.
+
+## Decision
+
+### On the server: a Snoozed folder
+
+A snoozed conversation is moved to its account's Snoozed folder, and woken by moving it back to the Inbox. Both are ordinary moves through the write-back queue (IMAP `UID MOVE`, or `UID COPY` then `\Deleted` without an expunge; JMAP's `mailboxIds` patch), the same as Archive, so the mail is on the server in one folder or the other at every step and nothing is ever deleted. Any other client shows the folder and the mail in it.
+
+The Snoozed folder is the mailbox with `\Snoozed` (IMAP) or the `snoozed` role (JMAP). Failing that, it is a folder named "Snoozed" (any case): at the top for JMAP, and for IMAP at the top or directly under INBOX. A folder the user happens to call "Snoozed" does not compete with a server's own `\Snoozed` mailbox, as with the other roles.
+
+An account with no such folder gets one the first time the user snoozes in it: `Snoozed` at the top, or `INBOX.Snoozed` on IMAP servers that keep their folders under INBOX, subscribed on IMAP; JMAP's `Mailbox/set` names it without asking for a role, which not every server lets a client set. Making it needs a connection, so that first snooze fails offline with a message; later ones work offline like any other change.
+
+### The wake time: on this device
+
+The wake time has no portable place on the server, so it is kept in the local store only (`snoozes`, migration 0042), by the conversation's account and remote thread id, which stay the same when the conversation moves between folders and is synced again.
+
+The options weighed:
+
+- **A keyword holding the time** (`$zmail-wake-20261203T0800Z`): it would carry across Zmail installs, but IMAP servers keep every keyword ever used in a mailbox's `PERMANENTFLAGS` for good, many limit how many there can be or keep none (Exchange), and other clients show unknown keywords as tags. Rejected.
+- **Per-message annotations** (IMAP ANNOTATE, RFC 5257): almost no server has them. Rejected.
+- **A settings message on the server** holding the times as JSON: workable, but every device would have to merge edits to one message, and a message in a mailbox that other clients show. Not now.
+- **The server's own snooze** (Cyrus's `snoozed` property over JMAP, where the server wakes the message even with Zmail closed): the best where it exists, and a later step for servers that advertise it. Not in this slice.
+
+So on a second device the conversation is in the Snoozed folder with no wake time known there. Zmail there lists it in the Snoozed view as "Snoozed on another device" and never wakes it itself; the device that snoozed it wakes it when it is due, and the move reaches every device with the next sync. Either device can unsnooze it by hand. A conversation the user moves out of the Snoozed folder (by hand, in any client) is left where it is when its time comes, and its snooze is forgotten.
+
+### Waking
+
+The process that holds the store's sync lock (ADR 0007) wakes the conversations that are due:
+
+- at the start of each account's sync, before its queued changes are written back, so the wake reaches the server in the same sync;
+- on a timer of its own while it runs, which sleeps until the next wake time but never longer than a minute, and looks again at once when the machine wakes from sleep (the wake signal of `zmail-sync`'s clock watchdog and the operating system's wake events, #171);
+- a snooze that came due while Zmail was closed wakes at the first look after it starts.
+
+Waking marks the conversation's newest message unread, then moves it to the Inbox, both queued for the server; the read change is addressed where the server has the message, before the move. It does not set `$new`: RFC 9979 asks clients that honour `$new` to clear it when the user interacts with the message, which Zmail does not do yet, and leaving one set would be worse than not setting it.
+
+### Undo and unsnooze
+
+Snooze and Unsnooze are changes of `zmail-actions`, with Undo like Archive: undoing a snooze puts the conversation back where it was (cancelling the queued move if it had not synced) and forgets the time; undoing an unsnooze snoozes it again until the same time. Unsnooze moves the conversation to the Inbox as it is, read or not. Waking is not a change of the user's and is not on the undo stack.
+
+### Proton
+
+Proton Mail has a snooze of its own, which Proton Mail Bridge and go-proton-api do not reach, and moving mail into Proton's Snoozed label without its time would leave it there. Proton accounts say "Snooze isn't available for Proton Mail accounts yet." until that is ported.
+
+## Consequences
+
+- Snoozed mail is always on the server and visible to every client; only the wake time is local.
+- A conversation wakes only while the Zmail that snoozed it runs (or at its next start). A device that is never opened again leaves its snoozed conversations in the Snoozed folder for the user to find.
+- Two Zmail installs do not know each other's wake times.
+- A new message in a snoozed conversation arrives in the Inbox as a conversation of its own; the snoozed part still waits for its time.
+
+## Questions for Rob
+
+- Should a reply that arrives in a snoozed conversation wake it early, as Gmail does?
+- Should a server's own snooze (Cyrus's `snoozed`, Fastmail) be used where it is offered, so the server wakes mail with Zmail closed?
+- Should Zmail set `$new` on waking, and clear it when the conversation is opened?
+- The presets: "Later today" is the next whole hour at least three hours on, while it is still today; "Tomorrow morning" and "Next week" are 08:00; "This weekend" is Saturday 09:00, offered Monday to Friday. Are those the right times?
+- The keys: Secondary+Shift+H for Snooze in the default keymap and `b` in the Gmail keymap; Unsnooze has none.
+- The Snoozed view in the sidebar shows only once an account has a Snoozed folder. Should it always show?
+
+## Tests
+
+- `zmail-core`: the presets and a typed time in the user's time zone, a daylight-saving gap, and how a wake time is written (`snooze.rs`, `time.rs`).
+- `zmail-store`: snoozing, waking before and after the move synced, a conversation moved out by hand, snoozed on another device, unsnoozing, restoring for undo, one account at a time, and removing the account (`snoozes_tests.rs`).
+- `zmail-actions`: snooze and unsnooze with their events and undo, snoozing again, and when an account cannot snooze (`tests.rs`).
+- `zmail-imap` and `zmail-jmap`: finding the folder by attribute, role or name, where a new one goes, and the `Mailbox/set` that makes it (pinned in `request_shapes/requests.txt`).
+- `zmail-sync`: the timer's delay, a stored folder found without the server, Proton refused (`snooze.rs`).
+- `zmail-ui`: the dialog, the Snoozed view's rows, Unsnooze and Undo (`view_tests/snooze.rs`, `message_list/row.rs`).
+- The live harness (CI): snooze into a folder Zmail makes and wake back to the Inbox unread on Dovecot (`live_mail_harness.rs`) and James (`live_jmap_harness.rs`).

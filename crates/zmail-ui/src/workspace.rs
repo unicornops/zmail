@@ -174,6 +174,7 @@ impl WorkspaceView {
             cx.observe_self(|this, cx| this.sync_panes(cx)),
         ];
 
+        let snooze_dialog = crate::snooze_dialog::SnoozeDialog::new(window, cx);
         let bootstrap_themes = (bootstrap.theme.clone(), bootstrap.alternate_theme.clone());
         let mut view = Self {
             bootstrap,
@@ -209,6 +210,7 @@ impl WorkspaceView {
             palette_modal: components::ModalState::new(cx),
             shortcuts_modal: components::ModalState::new(cx),
             delete_confirm: crate::delete_confirm::DeleteConfirm::new(cx),
+            snooze_dialog,
             shortcut_groups: Vec::new(),
             search_results: Vec::new(),
             announcer: Default::default(),
@@ -475,6 +477,20 @@ impl WorkspaceView {
                 }
             }
             InitialView::Outbox => view.show_outbox(&ShowOutbox, window, cx),
+            InitialView::SnoozePicker(thread_id) => {
+                if let Ok(Some(thread)) = view.store.thread_view(thread_id) {
+                    view.select_mailbox(thread.mailbox_id, cx);
+                    view.show_thread(thread_id, thread.mailbox_id, cx);
+                    view.refresh_from_store(cx);
+                    // Once the main window is up.
+                    cx.defer_in(window, |view, window, cx| {
+                        view.snooze(&crate::actions::Snooze, window, cx);
+                    });
+                }
+            }
+            InitialView::Snoozed => {
+                view.select_virtual_mailbox(VirtualMailbox::Unified(MailboxRole::Snoozed), cx);
+            }
             InitialView::DeleteForGood(thread_id) => {
                 if let Ok(Some(thread)) = view.store.thread_view(thread_id) {
                     view.select_mailbox(thread.mailbox_id, cx);
@@ -1034,7 +1050,7 @@ impl WorkspaceView {
 
     /// Whether the conversation commands have conversations to act on: the
     /// list shows mail or search results, and the reader is beside it.
-    fn shows_conversations(&self) -> bool {
+    pub(crate) fn shows_conversations(&self) -> bool {
         matches!(self.list_mode, ListMode::Mail | ListMode::Search)
             && matches!(self.detail_mode, DetailMode::Reader)
     }
@@ -2549,7 +2565,7 @@ impl WorkspaceView {
 
     /// The conversations the commands act on: the selected conversation,
     /// while the reader shows it.
-    fn command_thread_ids(&self) -> Vec<i64> {
+    pub(crate) fn command_thread_ids(&self) -> Vec<i64> {
         if self.list_selection.is_multiple() && self.shows_conversations() {
             return self.list_selection.thread_ids.clone();
         }
@@ -2611,7 +2627,7 @@ impl WorkspaceView {
     /// on. The resulting [`MailEvent`]s refresh the panes. When the change
     /// takes the selected conversation out of the list, the row that takes
     /// its place is selected.
-    fn change_threads(
+    pub(crate) fn change_threads(
         &mut self,
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut MailActions, &[i64], &mut Context<MailActions>) -> Result<()>,
@@ -3859,6 +3875,8 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::reply_all))
             .on_action(cx.listener(Self::forward))
             .on_action(cx.listener(Self::archive))
+            .on_action(cx.listener(Self::snooze))
+            .on_action(cx.listener(Self::unsnooze))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::toggle_flag))
             .on_action(cx.listener(Self::toggle_read))
@@ -3947,6 +3965,7 @@ impl Render for WorkspaceView {
             .children(self.announcer.render("workspace-announcement"))
             .children(self.render_keyboard_shortcuts(cx))
             .children(self.render_delete_confirm(cx))
+            .children(self.render_snooze_dialog(cx))
             .child(self.toasts.clone());
         // The Linux client-side decoration frame (nothing elsewhere); it
         // also paints the window background.

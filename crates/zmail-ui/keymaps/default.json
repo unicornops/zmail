@@ -95,6 +95,7 @@
       "secondary-shift-r": "zmail::ReplyAll",
       "secondary-shift-f": "zmail::Forward",
       "secondary-e": "zmail::Archive",
+      "secondary-shift-h": "zmail::Snooze",
       "secondary-backspace": "zmail::Delete",
       "delete": "zmail::Delete",
       "backspace": "zmail::Delete",

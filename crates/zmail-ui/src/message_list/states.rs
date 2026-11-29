@@ -59,6 +59,18 @@ impl MessageListView {
         let is_inbox = mailbox.role == Some(MailboxRole::Inbox)
             || mailbox.selection
                 == MailboxSelection::Virtual(VirtualMailbox::Unified(MailboxRole::Inbox));
+        if self.state.shows_snoozed() {
+            return tagged(
+                "list-empty-snoozed",
+                empty_state(
+                    "Nothing snoozed",
+                    "Snooze a conversation to have it come back to the Inbox later.",
+                    "clock",
+                    None,
+                    colors,
+                ),
+            );
+        }
         if is_inbox {
             tagged(
                 "list-empty-inbox",

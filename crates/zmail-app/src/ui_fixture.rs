@@ -115,6 +115,12 @@ pub(crate) enum FixtureView {
     /// A conversation in the Trash, with the question before deleting it
     /// for good.
     DeleteForGood,
+    /// The newest conversation open with Snooze… asking when it comes
+    /// back (#138).
+    SnoozePicker,
+    /// The Snoozed view: two conversations with the times they come back,
+    /// and one snoozed on another device.
+    Snoozed,
     /// The `accounts` view with a search across the Unified Inbox, so the
     /// scope control and account chips show.
     Search,
@@ -298,6 +304,8 @@ impl FixtureView {
             "multi-select" => Self::MultiSelect,
             "privacy-mode" => Self::PrivacyMode,
             "delete-for-good" => Self::DeleteForGood,
+            "snooze-picker" => Self::SnoozePicker,
+            "snoozed" => Self::Snoozed,
             "search" => Self::Search,
             "search-filters" => Self::SearchFilters,
             "reader-safety-info" => Self::ReaderSafetyInfo,
@@ -603,6 +611,14 @@ pub(crate) fn seed(store: &LocalStore, view: FixtureView, now: u64) -> Result<In
             store.delete_thread(thread)?;
             InitialView::DeleteForGood(thread)
         }
+        FixtureView::SnoozePicker => {
+            seed_snoozed(store, account_id, now, false)?;
+            InitialView::SnoozePicker(thread_id(store, account_id, "inbox", "Q4 roadmap review")?)
+        }
+        FixtureView::Snoozed => {
+            seed_snoozed(store, account_id, now, true)?;
+            InitialView::Snoozed
+        }
         FixtureView::Reader => {
             InitialView::Thread(thread_id(store, account_id, "inbox", "Q4 roadmap review")?)
         }
@@ -873,6 +889,53 @@ fn seed_allowed_senders(store: &LocalStore, work_id: i64, now: u64) -> Result<()
             .with_context(|| format!("the fixture thread {subject:?} is missing"))?;
         store.set_remote_content_for_message_sender(thread.messages[0].id, true)?;
     }
+    Ok(())
+}
+
+/// Gives the account a Snoozed folder, as its first snooze makes, and
+/// with `conversations` snoozes two of its conversations (until tomorrow
+/// morning and next week) and puts a third there as another device
+/// would, with no time known here.
+fn seed_snoozed(store: &LocalStore, account_id: i64, now: u64, conversations: bool) -> Result<()> {
+    store
+        .merge_account_snapshot(
+            account_id,
+            &AccountSyncSnapshot {
+                checkpoint: "fixture".to_owned(),
+                detail: "fixture".to_owned(),
+                identities: None,
+                mailboxes: vec![MailboxSnapshot {
+                    name: "Snoozed".to_owned(),
+                    role: Some("snoozed".to_owned()),
+                    ..MailboxSnapshot::default()
+                }],
+            },
+        )
+        .context("failed to seed the Snoozed folder")?;
+    if !conversations {
+        return Ok(());
+    }
+    let at = |days: u64, hour: u64| {
+        // `now` is 10:00 today; the times are whole hours on later days.
+        zmail_core::time::utc_timestamp(now + days * 86_400 + hour * 3_600 - 10 * 3_600)
+    };
+    for (subject, wake_at) in [
+        ("Team lunch on Friday?", at(1, 8)),
+        ("Contract renewal signed", at(6, 8)),
+    ] {
+        let thread = thread_id(store, account_id, "inbox", subject)?;
+        store.thread_batch(|batch| batch.snooze_thread(thread, &wake_at))??;
+    }
+    let snoozed = store
+        .snoozed_mailbox_id(account_id)?
+        .context("the Snoozed folder is missing")?;
+    let elsewhere = thread_id(
+        store,
+        account_id,
+        "inbox",
+        "Invoice INV-20431 for September",
+    )?;
+    store.move_thread(elsewhere, snoozed)?;
     Ok(())
 }
 
@@ -2058,6 +2121,8 @@ mod tests {
             "multi-select",
             "privacy-mode",
             "delete-for-good",
+            "snooze-picker",
+            "snoozed",
             "search",
             "search-filters",
             "reader-safety-info",
