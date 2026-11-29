@@ -89,6 +89,9 @@ pub(crate) enum FixtureView {
     /// A message from a help desk identity with a reply-to, shown under
     /// From.
     ComposeReplyTo,
+    /// A message to more people than fit on one line: the To chips wrap,
+    /// with the label and the Cc and Bcc toggles beside the first line.
+    ComposeRecipients,
     /// A reply just sent, with the Undo Send toast showing.
     UndoSend,
     /// The Add Account window, opened over the seeded inbox.
@@ -242,6 +245,7 @@ impl FixtureView {
             "compose-invalid-send" => Self::ComposeInvalidSend,
             "compose-no-subject" => Self::ComposeNoSubject,
             "compose-reply-to" => Self::ComposeReplyTo,
+            "compose-recipients" => Self::ComposeRecipients,
             "undo-send" => Self::UndoSend,
             "account-setup" => Self::AccountSetup,
             "onboarding-provider" => Self::Onboarding(OnboardingStep::Provider),
@@ -698,6 +702,34 @@ pub(crate) fn seed(store: &LocalStore, view: FixtureView, now: u64) -> Result<In
                 subject: "Your support request".to_owned(),
                 body: "Hi Priya,\n\nWe've had a look at the sync error and have a fix \
                        ready for the next release.\n\n"
+                    .to_owned(),
+                threading: Default::default(),
+            })?;
+            InitialView::Draft(draft_id)
+        }
+        FixtureView::ComposeRecipients => {
+            let identity = store
+                .list_identities(account_id)?
+                .into_iter()
+                .next()
+                .context("the fixture account has no identity")?;
+            let draft_id = store.create_draft(&NewDraft {
+                account_id,
+                identity_id: identity.id,
+                to: [
+                    "Priya Raman <priya.raman@example.org>",
+                    "Marcus Chen <marcus.chen@example.net>",
+                    "Tomás Ortega <tomas.ortega@example.org>",
+                    "Aisha Bello <aisha.bello@example.com>",
+                    "Lena Fischer <lena.fischer@example.net>",
+                    "Kai Santos <kai.santos@example.com>",
+                ]
+                .map(str::to_owned)
+                .to_vec(),
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject: "Team offsite".to_owned(),
+                body: "Hi all,\n\nThe offsite is booked for the first week of March.\n\nSam"
                     .to_owned(),
                 threading: Default::default(),
             })?;
@@ -1784,6 +1816,7 @@ mod tests {
             "compose-invalid-send",
             "compose-no-subject",
             "compose-reply-to",
+            "compose-recipients",
             "undo-send",
             "account-setup",
             "sidebar",

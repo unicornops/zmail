@@ -40,7 +40,8 @@ HARNESS_STARTED=0
 # The matrix: NAME VIEW THEME WIDTH HEIGHT [POINTER_X POINTER_Y]. 1440x920
 # is the app's default window size. With a pointer position (in window
 # coordinates) the mouse rests there before the capture, to show a hover
-# state such as a message row's quick actions. The inbox and reader are also captured at each layout
+# state such as a message row's quick actions, or the reader's overlay
+# scrollbar, which hides while idle. The inbox and reader are also captured at each layout
 # breakpoint: 720 (one pane at a time), 900 (sidebar as an overlay) and
 # 1920 (wide); `sidebar` is the overlay open at 900. `reader-bottom` is the
 # reader below the message list, at 1440 and at 900. `accounts` is three
@@ -76,6 +77,8 @@ MATRIX=(
   "reader-bottom-light reader-bottom light 1440 920"
   "reader-expanded-dark reader-expanded dark 1440 920"
   "reader-expanded-light reader-expanded light 1440 920"
+  "reader-scrollbar-dark reader-expanded dark 1440 920 1434 500"
+  "reader-scrollbar-light reader-expanded light 1440 920 1434 500"
   "reader-long-dark reader-long dark 1440 920"
   "reader-long-light reader-long light 1440 920"
   "reader-selection-dark reader-selection dark 1440 920"
@@ -94,6 +97,8 @@ MATRIX=(
   "compose-no-subject-dark compose-no-subject dark 760 680"
   "compose-reply-to-dark compose-reply-to dark 760 680"
   "compose-reply-to-light compose-reply-to light 760 680"
+  "compose-recipients-dark compose-recipients dark 760 680"
+  "compose-recipients-light compose-recipients light 760 680"
   "undo-send-dark undo-send dark 1440 920"
   "undo-send-light undo-send light 1440 920"
   "account-setup-dark account-setup dark 640 780"
@@ -267,6 +272,7 @@ window_title_for() {
     compose-invalid-send) echo "Offline search demo" ;;
     compose-no-subject) echo "New Message" ;;
     compose-reply-to) echo "Your support request" ;;
+    compose-recipients) echo "Team offsite" ;;
     account-setup) echo "Add Account" ;;
     settings-*) echo "Settings" ;;
     *) echo "${WINDOW_TITLE}" ;;
