@@ -87,14 +87,18 @@ impl SnoozePreset {
 }
 
 /// The presets that make sense at `now`, each with its wake time, in
-/// picker order. Two presets that come to the same time (on a Friday,
-/// "Tomorrow morning" is not "This weekend": 08:00 and 09:00) are both
-/// kept, as the user reads them by name.
+/// picker order. A preset that comes to the same time as one before it
+/// is left out: on a Sunday "Next week" is "Tomorrow morning".
 pub fn presets(now: &ZonedDateTime) -> Vec<(SnoozePreset, Stamp)> {
-    SnoozePreset::ALL
-        .into_iter()
-        .filter_map(|preset| preset.wake_time(now).map(|wake| (preset, wake)))
-        .collect()
+    let mut offered: Vec<(SnoozePreset, Stamp)> = Vec::new();
+    for preset in SnoozePreset::ALL {
+        if let Some(wake) = preset.wake_time(now)
+            && !offered.iter().any(|(_, earlier)| *earlier == wake)
+        {
+            offered.push((preset, wake));
+        }
+    }
+    offered
 }
 
 /// Why a typed snooze time was not taken.
@@ -264,6 +268,15 @@ mod tests {
             [SnoozePreset::TomorrowMorning, SnoozePreset::NextWeek]
         );
         assert_eq!(presets(&at("2026-12-02T09:00:00+00:00")).len(), 4);
+        let sunday = at("2026-12-06T10:00:00+00:00");
+        assert_eq!(
+            presets(&sunday)
+                .into_iter()
+                .map(|(preset, _)| preset)
+                .collect::<Vec<_>>(),
+            [SnoozePreset::LaterToday, SnoozePreset::TomorrowMorning],
+            "next week is tomorrow morning on a Sunday, so it is offered once"
+        );
     }
 
     #[test]

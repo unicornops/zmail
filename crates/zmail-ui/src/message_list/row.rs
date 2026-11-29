@@ -102,8 +102,8 @@ pub(super) struct MessageRow {
 }
 
 /// A row of the Snoozed view: its date says when it comes back, from
-/// `wake_at` (the stored UTC timestamp), and one snoozed on another
-/// device, with no time here, is labelled so.
+/// `wake_at` (the stored UTC timestamp), or, for one snoozed on another
+/// device with no time here, that the other device has it.
 pub(super) fn snoozed_row(
     row: &mut MessageRow,
     wake_at: Option<&String>,
@@ -118,7 +118,11 @@ pub(super) fn snoozed_row(
                 format_full_date(&wake.format_utc(), now.time_zone(), hour_cycle)
             );
         }
-        None => row.label = Some("Snoozed on another device".to_owned()),
+        None => {
+            row.date = "Other device".to_owned();
+            row.date_tooltip =
+                "Snoozed on another device, which brings it back when its time comes".to_owned();
+        }
     }
 }
 
@@ -1174,13 +1178,14 @@ mod tests {
         assert_eq!(here.label, None);
 
         let mut elsewhere = row(&thread(1, ""));
-        let date = elsewhere.date.clone();
         snoozed_row(&mut elsewhere, None, &now, HourCycle::H24);
-        assert_eq!(elsewhere.date, date, "its own date stays");
-        assert_eq!(
-            elsewhere.label.as_deref(),
-            Some("Snoozed on another device")
+        assert_eq!(elsewhere.date, "Other device");
+        assert!(
+            elsewhere
+                .date_tooltip
+                .starts_with("Snoozed on another device")
         );
+        assert_eq!(elsewhere.label, None);
     }
 
     #[test]

@@ -33,7 +33,7 @@ The options weighed:
 - **A settings message on the server** holding the times as JSON: workable, but every device would have to merge edits to one message, and a message in a mailbox that other clients show. Not now.
 - **The server's own snooze** (Cyrus's `snoozed` property over JMAP, where the server wakes the message even with Zmail closed): the best where it exists, and a later step for servers that advertise it. Not in this slice.
 
-So on a second device the conversation is in the Snoozed folder with no wake time known there. Zmail there lists it in the Snoozed view as "Snoozed on another device" and never wakes it itself; the device that snoozed it wakes it when it is due, and the move reaches every device with the next sync. Either device can unsnooze it by hand. A conversation the user moves out of the Snoozed folder (by hand, in any client) is left where it is when its time comes, and its snooze is forgotten.
+So on a second device the conversation is in the Snoozed folder with no wake time known there. Zmail there lists it in the Snoozed view as on another device ("Other device" where the time would be) and never wakes it itself; the device that snoozed it wakes it when it is due, and the move reaches every device with the next sync. Either device can unsnooze it by hand. A conversation the user moves out of the Snoozed folder (by hand, in any client) is left where it is when its time comes, and its snooze is forgotten.
 
 ### Waking
 

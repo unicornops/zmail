@@ -921,7 +921,7 @@ fn seed_snoozed(store: &LocalStore, account_id: i64, now: u64, conversations: bo
     };
     for (subject, wake_at) in [
         ("Team lunch on Friday?", at(1, 8)),
-        ("Contract renewal signed", at(6, 8)),
+        ("Your talk proposal was accepted", at(6, 8)),
     ] {
         let thread = thread_id(store, account_id, "inbox", subject)?;
         store.thread_batch(|batch| batch.snooze_thread(thread, &wake_at))??;
@@ -2810,6 +2810,28 @@ mod tests {
             store.thread_state(thread)?.map(|thread| thread.mailbox_id),
             trash
         );
+        Ok(())
+    }
+
+    #[test]
+    fn snoozed_puts_three_conversations_in_the_snoozed_folder() -> Result<()> {
+        let (store, initial_view) = seeded(FixtureView::Snoozed)?;
+        assert_eq!(initial_view, InitialView::Snoozed);
+        let account_id = store.list_accounts()?[0].id;
+        let snoozed = store
+            .snoozed_mailbox_id(account_id)?
+            .context("a Snoozed folder")?;
+        let threads = store.list_threads(snoozed, 0..10)?;
+        assert_eq!(threads.len(), 3);
+        let ids = threads.iter().map(|thread| thread.id).collect::<Vec<_>>();
+        assert_eq!(
+            store.snooze_wake_times(&ids)?.len(),
+            2,
+            "one is snoozed on another device"
+        );
+        let (store, initial_view) = seeded(FixtureView::SnoozePicker)?;
+        assert!(matches!(initial_view, InitialView::SnoozePicker(_)));
+        assert!(store.snoozed_mailbox_id(account_id)?.is_some());
         Ok(())
     }
 
