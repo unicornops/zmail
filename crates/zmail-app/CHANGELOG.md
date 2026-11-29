@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.48.1](https://github.com/unicornops/zmail/compare/v0.48.0...v0.48.1) (2026-11-29)
+
+
+### Performance Improvements
+
+* **store:** seek deep list pages from cached anchors ([#586](https://github.com/unicornops/zmail/issues/586)) ([54b0e92](https://github.com/unicornops/zmail/commit/54b0e9208539c7a1d4a3f75332d7832505958622))
+
 ## [0.48.0](https://github.com/unicornops/zmail/compare/v0.47.1...v0.48.0) (2026-11-29)
 
 
