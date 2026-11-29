@@ -427,6 +427,12 @@ fn a_deep_page_follows_a_thread_added_at_the_top_by_another_connection() {
     let rows = total(&fixture.store, &inbox, ThreadFilter::All);
     let start = rows.saturating_sub(10);
     let before = listed_page(&fixture.store, &inbox, ThreadFilter::All, start, 5);
+    {
+        // The read found anchors and left them with the connection it
+        // returned, which is the one the next read takes.
+        let mut reader = fixture.store.connection().expect("connection");
+        assert!(reader.with_anchors().1.anchor_count() > 0);
+    }
     assert_eq!(
         before,
         offset_page(&other, &inbox, ThreadFilter::All, start, 5)

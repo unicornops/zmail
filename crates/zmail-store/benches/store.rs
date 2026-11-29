@@ -230,6 +230,39 @@ fn large_mailbox_page(bencher: Bencher, depth: usize) {
     });
 }
 
+/// The pages a scrollbar drag reads, as `performance_budgets` drags it:
+/// each lands 7,919 rows on from the last, wrapping at the end, so the
+/// rows it joins are rarely in the page cache.
+#[divan::bench]
+fn large_mailbox_page_jump(bencher: Bencher) {
+    let large = large_store();
+    let rows = LARGE_MAILBOX + reader_stress_threads().len();
+    let step = std::cell::Cell::new(0_usize);
+    bencher.bench_local(|| {
+        let row = (step.get() * 7_919) % rows;
+        step.set(step.get() + 1);
+        let start = row.saturating_sub(50);
+        large
+            .store
+            .list_threads(large.inbox, start..row + 60)
+            .expect("threads should load")
+    });
+}
+
+/// The first deep page after a change: its anchor is found again, by
+/// walking from the top to it, and the page read from there.
+#[divan::bench(args = [50_000, 99_850])]
+fn large_mailbox_page_first(bencher: Bencher, depth: usize) {
+    let large = large_store();
+    bencher.bench(|| {
+        large.store.forget_list_anchors();
+        large
+            .store
+            .list_threads(large.inbox, depth..depth + 112)
+            .expect("threads should load")
+    });
+}
+
 /// The counts every store refresh reads after a change (archive, flag,
 /// mark read): the store totals, every mailbox with its counts, and the
 /// Flagged virtual mailbox's unread count.

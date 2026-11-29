@@ -39,6 +39,7 @@ mod connection;
 mod encryption;
 mod identities;
 mod key_trust;
+mod list_anchors;
 #[cfg(test)]
 mod list_page_tests;
 mod lock;
@@ -1950,16 +1951,45 @@ impl LocalStore {
 
         let (filter, mut values) = selection_filter(selection);
         let filter = format!("{filter}{}", thread_filter_clause(thread_filter));
+        let mut conn = self.connection()?;
+        let (conn, anchors) = conn.with_anchors();
+        // A deep page seeks to the list anchor at or before its row and
+        // walks on from there (`list_anchors`). The anchors are checked
+        // and found, and the page read, in one read transaction, so they
+        // see the same snapshot of the database.
+        let transaction = if range.start >= list_anchors::STRIDE && conn.is_autocommit() {
+            Some(
+                conn.unchecked_transaction()
+                    .context("failed to begin reading a thread range")?,
+            )
+        } else {
+            None
+        };
+        let (seek, offset) = match &transaction {
+            Some(transaction) => match anchors.seek(
+                transaction,
+                selection,
+                thread_filter,
+                &filter,
+                &values,
+                range.start,
+            )? {
+                Some(seek) => {
+                    values.extend(seek.values);
+                    (seek.clause, seek.offset)
+                }
+                None => (String::new(), range.start),
+            },
+            None => (String::new(), range.start),
+        };
         let next = values.len() + 1;
         values.push(limit.into());
-        values.push((range.start as i64).into());
-        let conn = self.connection()?;
+        values.push((offset as i64).into());
         // The page's threads are picked from `threads` alone, so skipping
         // the rows before it walks the mailbox's order index instead of
-        // joining every skipped row: a page deep in a large mailbox costs
-        // little more than the first. (Every thread has its mailbox and
+        // joining every skipped row. (Every thread has its mailbox and
         // latest message, so the joins drop no rows.)
-        let mut statement = conn.prepare(&format!(
+        let mut statement = conn.prepare_cached(&format!(
             r#"
             SELECT
                 threads.id,
@@ -1977,7 +2007,7 @@ impl LocalStore {
             FROM (
                 SELECT threads.id
                 FROM threads
-                WHERE {filter}
+                WHERE {filter}{seek}
                 ORDER BY threads.latest_message_at DESC, threads.id DESC
                 LIMIT ?{next} OFFSET ?{}
             ) AS page
@@ -2006,8 +2036,24 @@ impl LocalStore {
             })
         })?;
 
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .context("failed to load a thread range")
+        let rows = rows
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("failed to load a thread range")?;
+        drop(statement);
+        if let Some(transaction) = transaction {
+            transaction
+                .commit()
+                .context("failed to finish reading a thread range")?;
+        }
+        Ok(rows)
+    }
+
+    /// Drops the thread list's anchors this thread's connections hold
+    /// (`list_anchors`), so the next deep page finds them again: for the
+    /// benchmarks, which time that first read.
+    #[doc(hidden)]
+    pub fn forget_list_anchors(&self) {
+        connection::forget_list_anchors(&self.token);
     }
 
     /// The messages of `thread_ids`, newest first, without their bodies.

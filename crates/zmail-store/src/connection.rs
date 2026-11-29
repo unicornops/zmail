@@ -8,7 +8,10 @@
 //! A connection is only kept when it is back in autocommit mode, so no
 //! transaction outlives the call that began it. Each connection's page
 //! cache is 16 MiB rather than SQLite's 2 MiB, so walking a 100k-thread
-//! mailbox's indexes stays in decrypted pages.
+//! mailbox's indexes stays in decrypted pages. A kept connection also
+//! keeps the thread list's anchors it found ([`ListAnchors`], #242), and a
+//! thread reuses the connection it returned last, so the list's next page
+//! finds them.
 //!
 //! No connection is opened before SQLCipher has finished setting itself up
 //! ([`sqlcipher_ready`]), and no key reaches SQLCipher unless it is a full
@@ -31,6 +34,8 @@ use rusqlite::{Connection, ErrorCode};
 use zeroize::Zeroizing;
 use zmail_security::vault::StoreKey;
 
+use crate::list_anchors::ListAnchors;
+
 /// Connections a thread keeps per store: the UI thread nests at most one
 /// read inside another, so two covers it.
 const KEPT_PER_STORE: usize = 2;
@@ -41,12 +46,20 @@ const KEPT_PER_STORE: usize = 2;
 pub(crate) type StoreToken = Arc<()>;
 
 thread_local! {
-    static KEPT: RefCell<Vec<(Weak<()>, Connection)>> = const { RefCell::new(Vec::new()) };
+    static KEPT: RefCell<Vec<Kept>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A connection a thread keeps for a store, with the list anchors it found.
+struct Kept {
+    store: Weak<()>,
+    conn: Connection,
+    anchors: ListAnchors,
 }
 
 /// A connection to a store, returned to its thread's cache when dropped.
 pub(crate) struct StoreConnection {
     conn: Option<Connection>,
+    anchors: ListAnchors,
     owner: Weak<()>,
 }
 
@@ -58,22 +71,35 @@ impl StoreConnection {
         let kept = KEPT
             .try_with(|kept| {
                 let mut kept = kept.borrow_mut();
-                kept.retain(|(store, _)| store.strong_count() > 0);
+                kept.retain(|kept| kept.store.strong_count() > 0);
+                // The connection returned last: its page cache is the
+                // warmest, and it holds the anchors the list found last.
                 let index = kept
                     .iter()
-                    .position(|(store, _)| Weak::ptr_eq(store, &owner))?;
-                Some(kept.swap_remove(index).1)
+                    .rposition(|kept| Weak::ptr_eq(&kept.store, &owner))?;
+                Some(kept.remove(index))
             })
             .ok()
             .flatten();
-        let conn = match kept {
-            Some(conn) => conn,
-            None => open_keyed(path, key)?,
+        let (conn, anchors) = match kept {
+            Some(kept) => (kept.conn, kept.anchors),
+            None => (open_keyed(path, key)?, ListAnchors::default()),
         };
         Ok(Self {
             conn: Some(conn),
+            anchors,
             owner,
         })
+    }
+
+    /// The connection and the list anchors it keeps.
+    pub(crate) fn with_anchors(&mut self) -> (&Connection, &mut ListAnchors) {
+        (
+            self.conn
+                .as_ref()
+                .expect("the connection is present until drop"),
+            &mut self.anchors,
+        )
     }
 }
 
@@ -104,6 +130,7 @@ impl Drop for StoreConnection {
             return;
         }
         let owner = self.owner.clone();
+        let anchors = std::mem::take(&mut self.anchors);
         // During thread teardown the cache may be gone; the connection then
         // just closes.
         let _ = KEPT.try_with(move |kept| {
@@ -112,10 +139,14 @@ impl Drop for StoreConnection {
             };
             let count = kept
                 .iter()
-                .filter(|(store, _)| Weak::ptr_eq(store, &owner))
+                .filter(|kept| Weak::ptr_eq(&kept.store, &owner))
                 .count();
             if count < KEPT_PER_STORE {
-                kept.push((owner, conn));
+                kept.push(Kept {
+                    store: owner,
+                    conn,
+                    anchors,
+                });
             }
         });
     }
@@ -126,7 +157,23 @@ impl Drop for StoreConnection {
 pub(crate) fn close_dropped_store_connections() {
     let _ = KEPT.try_with(|kept| {
         if let Ok(mut kept) = kept.try_borrow_mut() {
-            kept.retain(|(store, _)| store.strong_count() > 0);
+            kept.retain(|kept| kept.store.strong_count() > 0);
+        }
+    });
+}
+
+/// Drops the list anchors this thread's kept connections of the store
+/// `token` identifies hold, for the benchmarks' first deep read.
+pub(crate) fn forget_list_anchors(token: &StoreToken) {
+    let owner = Arc::downgrade(token);
+    let _ = KEPT.try_with(|kept| {
+        if let Ok(mut kept) = kept.try_borrow_mut() {
+            for entry in kept
+                .iter_mut()
+                .filter(|entry| Weak::ptr_eq(&entry.store, &owner))
+            {
+                entry.anchors.clear();
+            }
         }
     });
 }
