@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.49.4](https://github.com/unicornops/zmail/compare/v0.49.3...v0.49.4) (2026-11-29)
+
+
+### Bug Fixes
+
+* **jmap:** send in: searches to James as single-condition queries ([#597](https://github.com/unicornops/zmail/issues/597)) ([4a21100](https://github.com/unicornops/zmail/commit/4a2110035b48e06bdaf87824ac4be50e36d81f08))
+
 ## [0.49.3](https://github.com/unicornops/zmail/compare/v0.49.2...v0.49.3) (2026-11-29)
 
 
