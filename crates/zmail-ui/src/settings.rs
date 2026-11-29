@@ -7,7 +7,7 @@
 //!
 //! | Module | Section |
 //! |--------|---------|
-//! | `accounts` | each account's status, identities (edit, add, remove, make primary), colour, cache budget, Re-authenticate and Remove; Add Account |
+//! | `accounts` | each account's status, identities (edit, add, remove, make primary), automatic replies, colour, cache budget, Re-authenticate and Remove; Add Account |
 //! | `appearance` | theme mode, imported Zed theme, row density, reading pane |
 //! | `mail` | HTML mail as plain text, new-mail notifications, background indexing |
 //! | `keyboard` | Standard or Gmail shortcuts, and the shortcut list with search |
@@ -286,6 +286,19 @@ pub(crate) fn open_template(template_id: Option<i64>, cx: &mut App) {
         let _ = handle.update(cx, |root, window, cx| {
             root.templates.update(cx, |templates, cx| {
                 templates.open_editor(template_id, window, cx)
+            });
+        });
+    }
+}
+
+/// Opens Settings → Accounts on `account_id` with its automatic reply
+/// dialog open: for the UI fixture's screenshots.
+pub(crate) fn open_auto_reply(account_id: i64, cx: &mut App) {
+    open_account(account_id, cx);
+    if let Some(handle) = window(cx) {
+        let _ = handle.update(cx, |root, window, cx| {
+            root.accounts.update(cx, |accounts, cx| {
+                accounts.open_auto_reply_editor(account_id, window, cx)
             });
         });
     }

@@ -5,6 +5,7 @@
   New password :    (Enter saves it)
   Cache budget : < No limit >
   Edit server settings (Enter)
+  Automatic replies : not for this account (Enter says why)
 
   The cache budget caps the downloaded bodies and attachments kept for this
   account; the oldest go first and download again when opened.
@@ -14,7 +15,6 @@
   Help desk <help@fast.example>  (same as the server)
 
   Ret/E: Edit   D: Remove   *: Make primary   A: Add Identity
-
 
 
 

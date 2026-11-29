@@ -222,6 +222,7 @@ impl WorkspaceView {
             virtual_mailbox: None,
             virtual_counts: Default::default(),
             flagged_unread: 0,
+            auto_reply_notices: Default::default(),
             sidebar_tree: Default::default(),
             selected_thread_id: None,
             list_selection: ListSelection::default(),
@@ -369,6 +370,7 @@ impl WorkspaceView {
                 | InitialView::SettingsAccount(_)
                 | InitialView::SettingsIdentity { .. }
                 | InitialView::SettingsTemplate(_)
+                | InitialView::SettingsAutoReply(_)
         ) {
             view.restore_last_mailbox(cx);
         }
@@ -501,6 +503,9 @@ impl WorkspaceView {
             InitialView::SettingsTemplate(template_id) => cx.defer_in(window, move |_, _, cx| {
                 crate::settings::open_template(template_id, cx);
             }),
+            InitialView::SettingsAutoReply(account_id) => cx.defer_in(window, move |_, _, cx| {
+                crate::settings::open_auto_reply(account_id, cx);
+            }),
             InitialView::Search(query) => {
                 view.search_query
                     .update(cx, |input, cx| input.set_text(query, cx));
@@ -614,6 +619,7 @@ impl WorkspaceView {
             },
             tree: self.sidebar_tree.clone(),
             density: self.density,
+            auto_replies: self.auto_reply_notices.clone(),
         };
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.set_state(sidebar_state, cx));
@@ -729,6 +735,22 @@ impl WorkspaceView {
                 self.store_error = Some(error.to_string());
             }
         }
+
+        let now = zmail_core::time::now();
+        self.auto_reply_notices = self
+            .store
+            .auto_replies()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(account_id, _)| {
+                self.accounts.iter().any(|account| {
+                    account.id == *account_id && account.protocol == zmail_core::ProtocolKind::Jmap
+                })
+            })
+            .filter_map(|(account_id, reply)| {
+                zmail_setup::auto_reply::notice(&reply, &now).map(|notice| (account_id, notice))
+            })
+            .collect();
 
         self.all_mailboxes = match self.store.list_all_mailboxes() {
             Ok(mailboxes) => mailboxes,

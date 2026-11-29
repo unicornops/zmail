@@ -123,7 +123,10 @@ fn set_answers_say_what_became_of_the_singleton() {
     };
     let done: SetResponse<VacationResponseRecord> =
         serde_json::from_value(done.arguments.clone()).expect("decodes");
-    assert!(done.outcome_of_update(VacationResponse::SINGLETON).is_done());
+    assert!(
+        done.outcome_of_update(VacationResponse::SINGLETON)
+            .is_done()
+    );
     // Creating or destroying the singleton is refused (section 8.2).
     assert_eq!(
         done.outcome_of_create("k0")
@@ -144,7 +147,10 @@ fn set_answers_say_what_became_of_the_singleton() {
         panic!("refused");
     };
     assert_eq!(error.error_type, SetErrorType::InvalidProperties);
-    assert_eq!(error.description.as_deref(), Some("toDate is before fromDate"));
+    assert_eq!(
+        error.description.as_deref(),
+        Some("toDate is before fromDate")
+    );
 }
 
 #[test]

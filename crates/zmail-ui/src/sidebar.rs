@@ -68,6 +68,9 @@ pub(crate) struct SidebarState {
     pub(crate) tree: SidebarTree,
     /// Row density.
     pub(crate) density: Density,
+    /// The quiet notice of each account whose automatic replies are on
+    /// or will be (#138), by account id.
+    pub(crate) auto_replies: HashMap<i64, String>,
 }
 
 /// Outbox counts for the Outbox row.
@@ -936,6 +939,7 @@ impl SidebarView {
             Some(error) if failing => format!("{status_label}: {error}"),
             _ => status_label.to_owned(),
         };
+        let auto_reply = self.state.auto_replies.get(&account_id).cloned();
         self.row_frame(
             account_row_id(account_id),
             &item,
@@ -944,7 +948,13 @@ impl SidebarView {
                 expanded: Some(expanded),
                 ..row
             },
-            format!("{} account, {status_tooltip}", account.display_name),
+            match &auto_reply {
+                Some(notice) => format!(
+                    "{} account, {notice}, {status_tooltip}",
+                    account.display_name
+                ),
+                None => format!("{} account, {status_tooltip}", account.display_name),
+            },
             colors,
             cx,
         )
@@ -957,6 +967,18 @@ impl SidebarView {
         ))
         .child(account_dot(account.color()))
         .child(Self::label(account.display_name.clone()).font_weight(FontWeight::SEMIBOLD))
+        .when_some(auto_reply, |this, notice| {
+            this.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "account-auto-reply-{account_id}"
+                    )))
+                    .debug_selector(move || format!("account-auto-reply-{account_id}"))
+                    .flex_none()
+                    .tooltip(text_tooltip(notice, *colors))
+                    .child(icon("reply", ICON_SIZE_SM, colors.muted)),
+            )
+        })
         .child(
             div()
                 .id(SharedString::from(format!("account-status-{account_id}")))

@@ -189,12 +189,18 @@ fn a_change_holds_only_what_the_user_changed() {
 fn what_each_account_says() {
     let now = clock_at("2026-11-29T10:00:00+01:00").expect("a clock");
     let jmap = |stored| availability(ProtocolKind::Jmap, stored);
-    assert_eq!(status(&jmap(Some(away())), &now), "From 20 Dec to 4 Jan 2027");
+    assert_eq!(
+        status(&jmap(Some(away())), &now),
+        "From 20 Dec to 4 Jan 2027"
+    );
     let on_now = AutoReply {
         from_date: None,
         ..away()
     };
-    assert_eq!(status(&jmap(Some(on_now.clone())), &now), "On until 4 Jan 2027");
+    assert_eq!(
+        status(&jmap(Some(on_now.clone())), &now),
+        "On until 4 Jan 2027"
+    );
     let open = AutoReply {
         to_date: None,
         from_date: None,

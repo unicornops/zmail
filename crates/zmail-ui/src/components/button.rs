@@ -488,7 +488,9 @@ fn button_base(
         .map(|this| match (selected, role) {
             (true, _) => this.aria_toggled(gpui::Toggled::True),
             // A radio button says it is off, too.
-            (false, Role::RadioButton) => this.aria_toggled(gpui::Toggled::False),
+            (false, Role::RadioButton | Role::CheckBox | Role::Switch) => {
+                this.aria_toggled(gpui::Toggled::False)
+            }
             (false, _) => this,
         })
         .when_some(shortcut.as_ref(), |this, shortcut| {

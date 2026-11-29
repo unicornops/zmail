@@ -19,6 +19,7 @@ says: `mailbox-get`, `mailbox-changes`, `mailbox-query`, `thread-get`,
 `email-get`, `email-query`, `email-changes`, `email-querychanges`,
 `email-set`, `email-import`, `email-copy`, `mailbox-set`,
 `identity-get`, `identity-set`, `emailsubmission-set`,
+`vacationresponse-get`, `vacationresponse-set`,
 `method-error` (an `error` response), or `chained` (several calls, any
 first). The part of the name after the first `.` says which case it is
 and is not interpreted. Records are also written back as JSON and
@@ -57,7 +58,11 @@ incremental sync is replayed too.
   variants) have every outcome of RFC 8620 section 5.3 and RFC 8621
   sections 2.5, 4.6 and 4.8: records done, each SetError type with the
   properties it carries, a type from no RFC, and `null` where a map or a
-  list may be. The push shapes are a StateChange with `null`, an
+  list may be. `vacationresponse-get.json` and
+  `vacationresponse-set.json` are the singleton of RFC 8621 section 8:
+  read with `null`s, a formatted reply and a property from no RFC, then
+  with values of other types; updated, refused as created or destroyed
+  (`singleton`), and refused for its dates. The push shapes are a StateChange with `null`, an
   unknown data type and a vendor property, WebSocket messages without
   an `@type`, and an event stream (`eventsource.stream.txt`) with a
   comment, pings, ids, a `retry`, an event without a type, data on two

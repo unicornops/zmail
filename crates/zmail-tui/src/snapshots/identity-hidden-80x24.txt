@@ -5,6 +5,7 @@
   New password :    (Enter saves it)
   Cache budget : < No limit >
   Edit server settings (Enter)
+  Automatic replies : not for this account (Enter says why)
 
   The cache budget caps the downloaded bodies and attachments kept for this
   account; the oldest go first and download again when opened.
@@ -18,7 +19,6 @@
   Hidden identities
   Removed from Zmail only: the server still has them, and syncs leave them out.
   Help desk <help@fast.example>
-  Ret/B: Bring back
                      [Removed help@fast.example from Zmail]
 B BringBack  N NextRow
 P PrevRow    Esc Accounts

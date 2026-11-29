@@ -14,6 +14,7 @@
 //! | [`accounts`] | storing an account and its secret, the first sync, removing, signing in again |
 //! | [`servers`] | editing a stored account's server settings: the form filled from it, the test, saving |
 //! | [`identities`] | how a JMAP identity that differs from the server is worded, and its choices |
+//! | [`auto_reply`] | automatic replies: which accounts can have them, the form, validation, the change sent and the wording |
 //! | [`identity_editor`] | editing, adding, removing and choosing the primary identity: fields, validation, each account kind's rules, wording |
 //! | `proton` | the Proton sign-in's state machine (`proton` feature) |
 //!

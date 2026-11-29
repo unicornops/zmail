@@ -35,6 +35,9 @@
 //!   toast.
 //! - **Identities** also lists every identity, with Edit…, Add Identity…,
 //!   Remove… and Make primary (`identities`, #366).
+//! - **Automatic replies** says whether the account's server sends them
+//!   now, and from or until when, with Change… for an account whose
+//!   server offers them (`auto_reply`, #138); other accounts say why not.
 //!
 //! The sidebar's Fix… on a failing account opens this section on that
 //! account ([`AccountsSettings::focus_account`]), as does Re-authenticate
@@ -66,8 +69,10 @@ use zmail_setup::{
 };
 use zmail_store::AccountRemovalImpact;
 
+mod auto_reply;
 mod identities;
 
+use self::auto_reply::AutoReplyDialogs;
 use self::identities::IdentityDialogs;
 use super::{
     SettingsEvent, SettingsHost, dotted_label, section_heading, setting_row, setting_text,
@@ -130,6 +135,8 @@ struct AccountCard {
     all_identities: AccountIdentities,
     /// Why Server Settings… is disabled, if it is.
     servers_blocker: Option<String>,
+    /// Whether the account can have automatic replies, and its server's.
+    auto_reply: zmail_setup::auto_reply::Availability,
     _subscriptions: [Subscription; 2],
 }
 
@@ -163,6 +170,8 @@ pub(crate) struct AccountsSettings {
     identity_busy: Option<i64>,
     /// The identity editor and its remove confirmation.
     identity_dialogs: IdentityDialogs,
+    /// The automatic reply dialog.
+    auto_reply_dialogs: AutoReplyDialogs,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -197,6 +206,7 @@ impl AccountsSettings {
             remove_cancel: cx.focus_handle(),
             identity_busy: None,
             identity_dialogs: IdentityDialogs::new(window, cx),
+            auto_reply_dialogs: AutoReplyDialogs::new(window, cx),
             _subscriptions: subscriptions,
         };
         this.refresh(cx);
@@ -293,6 +303,10 @@ impl AccountsSettings {
                 .cloned()
                 .collect();
             card.servers_blocker = zmail_setup::servers::edit_blocker(&store, account.id);
+            card.auto_reply = zmail_setup::auto_reply::availability(
+                account.protocol,
+                store.auto_reply(account.id).ok().flatten(),
+            );
             card.account = account;
             card.auth = auth;
             card.google_oauth = google_oauth;
@@ -340,6 +354,7 @@ impl AccountsSettings {
                 hidden: Vec::new(),
             },
             servers_blocker: None,
+            auto_reply: zmail_setup::auto_reply::Availability::NotOffered,
             _subscriptions: [color_subscription, budget_subscription],
         }
     }
@@ -886,6 +901,7 @@ impl AccountsSettings {
         self.reauth_account = None;
         self.removal = None;
         self.close_identity_dialogs(window, cx);
+        self.close_auto_reply_dialog(window, cx);
         cx.notify();
     }
 
@@ -1054,6 +1070,7 @@ impl AccountsSettings {
                     .collect::<Vec<_>>(),
             )
             .child(self.render_identities(card, colors, cx))
+            .child(self.render_auto_reply(card, colors, cx))
             .child(setting_row(
                 "Colour",
                 Some("Marks this account's mail and folders.".into()),
@@ -1355,5 +1372,6 @@ impl Render for AccountsSettings {
             .children(self.render_remove_dialog(&colors, cx))
             .children(self.render_identity_dialog(&colors, cx))
             .children(self.render_identity_remove_dialog(&colors, cx))
+            .children(self.render_auto_reply_dialog(&colors, cx))
     }
 }

@@ -1421,6 +1421,8 @@ fn re_authenticate_on_a_proton_account_is_never_silent(cx: &mut TestAppContext) 
         })
         .expect("stored");
     let (root, mut window_cx) = settings_window(cx);
+    // Tall enough for the Proton card's buttons, below the IMAP card.
+    window_cx.simulate_resize(size(px(820.0), px(2400.0)));
     let accounts = root.read_with(&window_cx, |root, _| root.accounts().clone());
     accounts.update(&mut window_cx, |accounts, cx| accounts.refresh(cx));
     window_cx.run_until_parked();
@@ -1703,6 +1705,8 @@ fn re_authenticate_on_a_healthy_proton_account_signs_in_again_keeping_its_mail(
     let accounts_before = harness.store.list_accounts().expect("accounts").len();
 
     let (root, mut window_cx) = settings_window(cx);
+    // Tall enough for the Proton card's buttons, below the IMAP card.
+    window_cx.simulate_resize(size(px(820.0), px(2400.0)));
     let accounts = root.read_with(&window_cx, |root, _| root.accounts().clone());
     accounts.update(&mut window_cx, |accounts, cx| accounts.refresh(cx));
     window_cx.run_until_parked();

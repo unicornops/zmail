@@ -25,6 +25,7 @@ use zmail_core::{
 use zmail_security::{sender_safety::SafetyTier, terminal::sanitize_line};
 
 mod accounts;
+mod auto_reply;
 mod compose;
 mod identities;
 
@@ -248,6 +249,14 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
         Screen::AddAccount => accounts::draw_add(app, frame, theme, body),
         Screen::EditAccount if app.edit.as_ref().is_some_and(|edit| edit.form.is_some()) => {
             identities::draw_identity_form(app, frame, theme, body)
+        }
+        Screen::EditAccount
+            if app
+                .edit
+                .as_ref()
+                .is_some_and(|edit| edit.auto_reply_form.is_some()) =>
+        {
+            auto_reply::draw_auto_reply_form(app, frame, theme, body)
         }
         Screen::EditAccount => accounts::draw_edit(app, frame, theme, body),
     }
@@ -512,6 +521,13 @@ fn draw_title(app: &App, frame: &mut Frame, theme: Theme, area: Rect) {
                 "ADD IDENTITY"
             }
             Some(_) => "CHANGE IDENTITY",
+            None if app
+                .edit
+                .as_ref()
+                .is_some_and(|edit| edit.auto_reply_form.is_some()) =>
+            {
+                "AUTOMATIC REPLIES"
+            }
             None => "CHANGE ACCOUNT",
         },
     };

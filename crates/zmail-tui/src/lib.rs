@@ -28,6 +28,7 @@
 mod accounts;
 mod app;
 mod attachments;
+mod auto_reply;
 mod clipboard;
 mod compose;
 mod data;

@@ -105,7 +105,10 @@ fn days_are_found_in_a_zone_and_labelled_briefly() {
     assert_eq!(stamp.date_in(&tokyo).to_string(), "2027-01-01");
 
     let day = Date::new(2026, 12, 31).expect("a day");
-    assert_eq!(day.next_day().map(|day| day.to_string()).as_deref(), Some("2027-01-01"));
+    assert_eq!(
+        day.next_day().map(|day| day.to_string()).as_deref(),
+        Some("2027-01-01")
+    );
     assert_eq!(
         Date::new(2028, 2, 28)
             .and_then(Date::next_day)
@@ -115,5 +118,8 @@ fn days_are_found_in_a_zone_and_labelled_briefly() {
     );
     let today = Date::new(2026, 11, 29).expect("a day");
     assert_eq!(day.label(today), "31 Dec");
-    assert_eq!(Date::new(2027, 1, 5).expect("a day").label(today), "5 Jan 2027");
+    assert_eq!(
+        Date::new(2027, 1, 5).expect("a day").label(today),
+        "5 Jan 2027"
+    );
 }

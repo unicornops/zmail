@@ -220,6 +220,9 @@ pub enum InitialView {
     /// The inbox, with Settings → Templates open and its editor open on
     /// this template, or to add one when it is `None`.
     SettingsTemplate(Option<i64>),
+    /// The inbox, with Settings → Accounts open on this account and its
+    /// automatic reply dialog open (#138).
+    SettingsAutoReply(i64),
 }
 
 /// Runs the native Phase 4 shell on an open store.
@@ -677,6 +680,9 @@ struct WorkspaceView {
     /// store state.
     virtual_counts: ThreadCounts,
     /// Unread conversations in Flagged, for the sidebar.
+    /// The quiet notice of each account whose automatic replies are on
+    /// or will be, for the sidebar (#138).
+    auto_reply_notices: std::collections::HashMap<i64, String>,
     flagged_unread: usize,
     /// Collapsed accounts and folders in the sidebar (persisted).
     sidebar_tree: zmail_core::preferences::SidebarTree,

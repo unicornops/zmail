@@ -74,6 +74,7 @@ use zmail_setup::{
 };
 
 use crate::app::{App, CommandEntry, Effect, Notice, Prompt, Screen, entry};
+use crate::auto_reply::AutoReplyEditor;
 use crate::identities::{IdentityEditor, ServerChange};
 
 /// How to sign in, as the method step offers it.
@@ -271,6 +272,16 @@ pub enum SetupEvent {
         /// Why it failed, if it did.
         error: Option<String>,
     },
+    /// Sending an account's automatic replies to its server finished
+    /// (Change).
+    AutoReplySaved {
+        /// The account.
+        account_id: i64,
+        /// Its name.
+        name: String,
+        /// What the server now holds, or why it didn't take them.
+        result: Result<zmail_core::auto_reply::AutoReply, String>,
+    },
     /// A Proton step answered.
     #[cfg(feature = "proton")]
     Proton {
@@ -303,6 +314,7 @@ impl std::fmt::Debug for SetupEvent {
             Self::Authorized { .. } => "Authorized",
             Self::Reauthorized { .. } => "Reauthorized",
             Self::IdentityOnServer { .. } => "IdentityOnServer",
+            Self::AutoReplySaved { .. } => "AutoReplySaved",
             #[cfg(feature = "proton")]
             Self::Proton { .. } => "Proton",
             #[cfg(feature = "proton")]
@@ -707,14 +719,21 @@ pub struct EditAccount {
     pub form: Option<IdentityEditor>,
     /// Why the server settings can't be changed, if they can't.
     pub servers_blocker: Option<String>,
+    /// Whether the account can have automatic replies, and its server's.
+    pub auto_reply: zmail_setup::auto_reply::Availability,
+    /// The automatic reply form, while it is open.
+    pub auto_reply_form: Option<AutoReplyEditor>,
 }
 
 /// The fixed rows of Change, before the identities: the sign-in, the
-/// cache budget and the server settings.
-pub const EDIT_ROWS: usize = 3;
+/// cache budget, the server settings and the automatic replies.
+pub const EDIT_ROWS: usize = 4;
 
 /// Change's server settings row.
 pub const SERVERS_ROW: usize = 2;
+
+/// Change's automatic replies row.
+pub const AUTO_REPLY_ROW: usize = 3;
 
 impl EditAccount {
     /// How many rows Change has.
@@ -812,6 +831,10 @@ impl App {
             .list_hidden_identities(account.id)
             .unwrap_or_default();
         let servers_blocker = servers::edit_blocker(&self.store, account.id);
+        let auto_reply = zmail_setup::auto_reply::availability(
+            account.protocol,
+            self.store.auto_reply(account.id).ok().flatten(),
+        );
         self.edit = Some(EditAccount {
             account,
             auth,
@@ -825,6 +848,8 @@ impl App {
             identity_busy: false,
             form: None,
             servers_blocker,
+            auto_reply,
+            auto_reply_form: None,
         });
         self.goto(Screen::EditAccount);
     }
@@ -1045,6 +1070,13 @@ impl App {
     pub(crate) fn edit_paste(&mut self, pasted: &str) {
         if self.edit.as_ref().is_some_and(|edit| edit.form.is_some()) {
             return self.identity_form_paste(pasted);
+        }
+        if self
+            .edit
+            .as_ref()
+            .is_some_and(|edit| edit.auto_reply_form.is_some())
+        {
+            return self.auto_reply_form_paste(pasted);
         }
         if let Some(edit) = self.edit.as_mut()
             && edit.cursor == 0
@@ -1623,6 +1655,14 @@ impl App {
         {
             return self.identity_on_server_done(&email, change, error);
         }
+        if let SetupEvent::AutoReplySaved {
+            account_id,
+            name,
+            result,
+        } = event
+        {
+            return self.auto_reply_saved(account_id, &name, result);
+        }
         let Some(add) = self.add.as_mut() else {
             return;
         };
@@ -1635,7 +1675,9 @@ impl App {
             SetupEvent::Proton { generation, .. } | SetupEvent::ProtonStored { generation, .. } => {
                 *generation
             }
-            SetupEvent::Reauthorized { .. } | SetupEvent::IdentityOnServer { .. } => return,
+            SetupEvent::Reauthorized { .. }
+            | SetupEvent::IdentityOnServer { .. }
+            | SetupEvent::AutoReplySaved { .. } => return,
         };
         if generation != add.generation {
             return;
@@ -1738,7 +1780,9 @@ impl App {
                 result,
                 ..
             } => self.proton_stored(account_id, name, result),
-            SetupEvent::Reauthorized { .. } | SetupEvent::IdentityOnServer { .. } => {}
+            SetupEvent::Reauthorized { .. }
+            | SetupEvent::IdentityOnServer { .. }
+            | SetupEvent::AutoReplySaved { .. } => {}
         }
     }
 
@@ -1753,6 +1797,9 @@ impl App {
         };
         if edit.form.is_some() {
             return self.identity_form_key(key);
+        }
+        if edit.auto_reply_form.is_some() {
+            return self.auto_reply_form_key(key);
         }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let typing = edit.cursor == 0 && edit.auth == AuthKind::Password;
@@ -1788,6 +1835,7 @@ impl App {
             }
             KeyCode::Enter if edit.cursor == 0 => self.sign_in_again(),
             KeyCode::Enter if edit.cursor == SERVERS_ROW => self.edit_servers(),
+            KeyCode::Enter if edit.cursor == AUTO_REPLY_ROW => self.open_auto_reply_form(),
             KeyCode::Enter | KeyCode::Right | KeyCode::Char(' ' | '>' | '.')
                 if edit.cursor == 1 =>
             {
@@ -2132,7 +2180,11 @@ impl App {
             ],
             Screen::EditAccount => {
                 let key = |ch| Press(KeyCode::Char(ch), false);
-                if self.edit.as_ref().is_some_and(|edit| edit.form.is_some()) {
+                if self
+                    .edit
+                    .as_ref()
+                    .is_some_and(|edit| edit.form.is_some() || edit.auto_reply_form.is_some())
+                {
                     return vec![
                         entry("^X", "Save", Press(KeyCode::Char('x'), true)),
                         entry("^C", "Cancel", Press(KeyCode::Char('c'), true)),

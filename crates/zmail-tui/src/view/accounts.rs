@@ -195,6 +195,17 @@ pub(super) fn draw_accounts(app: &mut App, frame: &mut Frame, theme: Theme, body
     }
     if let Some(account) = app.accounts.get(app.accounts_cursor) {
         sync_details(&mut out, app, account);
+        // The quiet notice of automatic replies that are on (#138).
+        let notice = app
+            .store
+            .auto_reply(account.id)
+            .ok()
+            .flatten()
+            .filter(|_| account.protocol == ProtocolKind::Jmap)
+            .and_then(|reply| zmail_setup::auto_reply::notice(&reply, &app.now()));
+        if let Some(notice) = notice {
+            out.line(&notice, theme.bold());
+        }
     }
     let cursor = (!app.accounts.is_empty()).then_some(header + app.accounts_cursor);
     draw_pane(app, frame, PaneId::Accounts, body, out.lines, cursor);
@@ -292,6 +303,7 @@ fn protocol_label(protocol: ProtocolKind) -> &'static str {
 
 pub(super) fn draw_edit(app: &mut App, frame: &mut Frame, theme: Theme, body: Rect) {
     let over_ssh = app.env.over_ssh;
+    let now = app.now();
     let Some(edit) = app.edit.as_ref() else {
         return;
     };
@@ -320,10 +332,23 @@ pub(super) fn draw_edit(app: &mut App, frame: &mut Frame, theme: Theme, body: Re
             zmail_setup::servers::ACTION
         ),
     };
+    let auto_reply = zmail_setup::auto_reply::status(&edit.auto_reply, &now);
+    let auto_reply = if edit.auto_reply.can_change() {
+        format!(
+            "{} : {auto_reply} (Enter changes them)",
+            zmail_setup::auto_reply::HEADING
+        )
+    } else {
+        format!(
+            "{} : not for this account (Enter says why)",
+            zmail_setup::auto_reply::HEADING
+        )
+    };
     let rows = [
         sign_in,
         format!("Cache budget : < {} >", budget_label(edit.budget)),
         servers,
+        auto_reply,
     ];
     for (index, text) in rows.iter().enumerate().take(EDIT_ROWS) {
         let style = if index == edit.cursor {

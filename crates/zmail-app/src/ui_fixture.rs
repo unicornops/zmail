@@ -178,6 +178,11 @@ pub(crate) enum FixtureView {
     /// Settings → Accounts on a JMAP account with a server identity
     /// removed from Zmail only, in the Hidden identities list.
     SettingsIdentityHidden,
+    /// Settings → Accounts on a JMAP account whose automatic replies are
+    /// on for the next ten days (#138), marked in the sidebar too.
+    SettingsAutoReply,
+    /// The same, with the automatic reply dialog open.
+    SettingsAutoReplyEdit,
     /// The Settings window on Appearance.
     SettingsAppearance,
     /// The Settings window on Mail.
@@ -312,6 +317,8 @@ impl FixtureView {
             "settings-identity-add" => Self::SettingsIdentityAdd,
             "settings-identity-remove" => Self::SettingsIdentityRemove,
             "settings-identity-hidden" => Self::SettingsIdentityHidden,
+            "settings-auto-reply" => Self::SettingsAutoReply,
+            "settings-auto-reply-edit" => Self::SettingsAutoReplyEdit,
             "settings-appearance" => Self::SettingsAppearance,
             "settings-mail" => Self::SettingsMail,
             "settings-keyboard" => Self::SettingsKeyboard,
@@ -522,6 +529,10 @@ pub(crate) fn seed(store: &LocalStore, view: FixtureView, now: u64) -> Result<In
             let (account_id, help) = seed_identity_editor(store)?;
             store.remove_identity(help)?;
             InitialView::SettingsAccount(account_id)
+        }
+        FixtureView::SettingsAutoReply => InitialView::SettingsAccount(seed_auto_reply(store)?),
+        FixtureView::SettingsAutoReplyEdit => {
+            InitialView::SettingsAutoReply(seed_auto_reply(store)?)
         }
         FixtureView::SettingsIdentityEdit
         | FixtureView::SettingsIdentityAdd
@@ -1263,6 +1274,44 @@ fn seed_jmap_identities(store: &LocalStore) -> Result<i64> {
 /// A JMAP account whose identities are in step with the server: the
 /// user's, a help desk the user may delete on the server, and an alias
 /// added in Zmail only. Returns the account and the help desk's id.
+/// A JMAP account, Fastmail, whose automatic replies are on until the end
+/// of the tenth day from today, with a subject and a two-paragraph
+/// message; returns its id.
+fn seed_auto_reply(store: &LocalStore) -> Result<i64> {
+    let account_id = store.insert_account(&NewAccount {
+        display_name: "Fastmail".to_owned(),
+        protocol: ProtocolKind::Jmap,
+        endpoint: "https://api.fastmail.example/jmap/session".to_owned(),
+        outgoing: Some(OutgoingConfig::jmap_default()),
+        ..fixture_account()
+    })?;
+    let now = zmail_core::time::now();
+    let mut end = zmail_core::time::Date::of(&now);
+    for _ in 0..11 {
+        end = end.next_day().context("a day after today")?;
+    }
+    let to_date = end
+        .start_in(now.time_zone())
+        .and_then(zmail_core::time::Stamp::from_seconds)
+        .map(zmail_core::time::Stamp::format_utc)
+        .context("the end of the fixture's automatic replies")?;
+    store.record_auto_reply(
+        account_id,
+        Some(&zmail_core::auto_reply::AutoReply {
+            enabled: true,
+            from_date: None,
+            to_date: Some(to_date),
+            subject: Some("Out of the office".to_owned()),
+            text_body: Some(format!(
+                "Thanks for your message. I'm away with little access to email, and will \
+                 reply when I'm back.\n\nFor anything urgent, write to help@example.com.\n\n{OWN_NAME}"
+            )),
+            html_body: None,
+        }),
+    )?;
+    Ok(account_id)
+}
+
 fn seed_identity_editor(store: &LocalStore) -> Result<(i64, i64)> {
     use zmail_core::identity_sync::{IdentityValues, ServerIdentity};
     let account_id = store.insert_account(&NewAccount {
@@ -2028,6 +2077,8 @@ mod tests {
             "settings-identity-add",
             "settings-identity-remove",
             "settings-identity-hidden",
+            "settings-auto-reply",
+            "settings-auto-reply-edit",
             "onboarding-google-guide",
             "onboarding-google-guide-invalid",
             "onboarding-sign-in-refused",
@@ -2158,6 +2209,22 @@ mod tests {
                 assert!(help.may_delete_on_server);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn settings_auto_reply_has_replies_on_for_a_jmap_account() -> Result<()> {
+        let (store, initial_view) = seeded(FixtureView::SettingsAutoReply)?;
+        let InitialView::SettingsAccount(account_id) = initial_view else {
+            bail!("expected Settings on an account, got {initial_view:?}");
+        };
+        let reply = store.auto_reply(account_id)?.context("a reply")?;
+        assert_eq!(
+            reply.phase_at(zmail_core::time::Stamp::now()),
+            zmail_core::auto_reply::AutoReplyPhase::On
+        );
+        let (_, initial_view) = seeded(FixtureView::SettingsAutoReplyEdit)?;
+        assert!(matches!(initial_view, InitialView::SettingsAutoReply(_)));
         Ok(())
     }
 

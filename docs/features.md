@@ -21,6 +21,7 @@ What is built so far (Zmail is beta, so expect gaps and rough edges):
 - templates (canned replies) kept on this device in the encrypted store: insert one in a message you are writing, save a message as one, and manage them in Settings → Templates; the terminal UI inserts them too ([Templates](#templates))
 - Zmail as your mail app: a `mailto:` link from a browser or another app, or one in a message (after the link dialog), opens a new message in Zmail, filled from the link; while Zmail is open, the running app takes the link ([Make Zmail your mail app](./install.md#make-zmail-your-mail-app))
 - multiple identities from day one, with JMAP identity discovery and manual identity setup for generic accounts
+- automatic replies ("out of office") for JMAP accounts whose server offers them, set in Settings → Accounts or the terminal UI's Change and sent by the server whether Zmail runs or not; the sidebar marks an account whose replies are on (see [below](#automatic-replies))
 - OS keychain-backed credential storage
 - an account's servers, port, security and user name changed in place (Settings → Accounts → Server Settings…, or Change in the terminal UI), tested before they are saved; a new port keeps the account's mail, a new server or user name downloads it again; Proton and OAuth accounts keep their servers
 - per-account cache policy persisted with each configured account
@@ -46,6 +47,21 @@ The desktop app's Settings window has a Mail section. Each choice is saved and a
 - **Background indexing:** downloads the messages you have not opened, newest first and within each account's cache budget, so [search](./search.md) can find words in them (IMAP accounts, and the JMAP messages whose bodies the cache budget evicted or the server left out; JMAP and Proton accounts otherwise download whole messages as they sync). Turning it off stops after the current batch; turning it on resumes after the next sync.
   - **On battery power:** Pause (the default) or Keep Indexing. Zmail can tell it runs on battery only on Linux so far; elsewhere indexing never pauses for this.
   - **On metered connections:** Pause (the default) or Keep Indexing. Zmail cannot tell yet when a connection is metered, so for now this changes nothing.
+
+## Automatic replies
+
+Each account in Settings → Accounts has an **Automatic replies** line: Off, On, On until a day, or From one day (to another) when they are scheduled. While they are on, or scheduled, a small reply icon beside the account's name in the sidebar says so, with the dates in its tooltip.
+
+**Change…** opens a dialog with:
+
+- **Send automatic replies**, the switch;
+- **First day** and **Last day**, both optional, as `YYYY-MM-DD` in your time zone: replies start at the beginning of the first day and stop at the end of the last. Leave them empty to start now and carry on until you switch them off;
+- **Subject**, optional: without one the server uses its own;
+- **Message**, plain text.
+
+Save sends only what you changed to the account's server and shows what the server then holds; a form with no changes sends nothing. The server does the replying, so replies go out whether Zmail is running or not, and each sync picks up changes made in another app. Zmail writes plain text only: when the reply also has a formatted version set in another app, the dialog says so, and a new message replaces that version.
+
+Automatic replies are a JMAP account's `VacationResponse` (RFC 8621 section 8), and only accounts whose server offers it have them so far. The line says plainly when an account can't: IMAP accounts (that needs a Sieve script on the server, through ManageSieve, which Zmail doesn't write yet) and Proton accounts (Proton keeps its own, set in Proton's apps for now). The terminal UI has the same form under Setup → Accounts → Change ([Terminal UI](./tui.md#accounts)).
 
 ## Privacy mode
 

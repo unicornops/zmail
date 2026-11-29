@@ -1,5 +1,6 @@
 //! Background runtime bootstrap and sync supervision for Phase 3.
 
+mod auto_reply;
 #[cfg(test)]
 mod auto_reply_tests;
 mod backoff;
@@ -1521,6 +1522,20 @@ impl SyncService {
                             if let Some(note) = identities::sync_note(&report) {
                                 snapshot.detail = format!("{} \u{2022} {note}", snapshot.detail);
                             }
+                        }
+                        // The automatic reply as the server holds it, or
+                        // none when it offers none; one that couldn't be
+                        // read leaves the stored one.
+                        match &sync.auto_reply {
+                            Some(zmail_jmap::ServerAutoReply::Read(reply)) => {
+                                self.inner
+                                    .store
+                                    .record_auto_reply(account_id, Some(reply))?;
+                            }
+                            Some(zmail_jmap::ServerAutoReply::NotOffered) => {
+                                self.inner.store.record_auto_reply(account_id, None)?;
+                            }
+                            None => {}
                         }
                         // Mailboxes whose paths changed are renamed in
                         // place first, so they keep their rows and queued

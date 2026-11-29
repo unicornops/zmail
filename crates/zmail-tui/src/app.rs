@@ -1334,7 +1334,11 @@ impl App {
     fn form_page_key(&mut self, key: KeyEvent) -> bool {
         let pane = if self.screen == Screen::AddAccount {
             PaneId::AddAccount
-        } else if self.edit.as_ref().is_some_and(|edit| edit.form.is_none()) {
+        } else if self
+            .edit
+            .as_ref()
+            .is_some_and(|edit| edit.form.is_none() && edit.auto_reply_form.is_none())
+        {
             PaneId::EditAccount
         } else {
             // The identity form has its own text area.

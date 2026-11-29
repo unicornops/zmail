@@ -2081,20 +2081,20 @@ fn automatic_replies_are_read_and_set_on_james() -> Result<()> {
         serde_json::json!({"update": {"singleton": {"subject": "Changed in webmail"}}}),
     )?;
     sync_service.sync_account_and_wait(account_id)?;
-    let resynced = store
-        .auto_reply(account_id)?
-        .context("still stored")?;
+    let resynced = store.auto_reply(account_id)?.context("still stored")?;
     assert_eq!(resynced.subject.as_deref(), Some("Changed in webmail"));
     assert!(resynced.enabled);
 
     // Switched off from Zmail: only the switch is sent, the rest stays.
-    let off = runtime.handle().block_on(sync_service.set_auto_reply_and_wait(
-        account_id,
-        AutoReplyChange {
-            enabled: Some(false),
-            ..AutoReplyChange::default()
-        },
-    ))?;
+    let off = runtime
+        .handle()
+        .block_on(sync_service.set_auto_reply_and_wait(
+            account_id,
+            AutoReplyChange {
+                enabled: Some(false),
+                ..AutoReplyChange::default()
+            },
+        ))?;
     assert!(!off.enabled);
     assert_eq!(off.subject.as_deref(), Some("Changed in webmail"));
     assert_eq!(off.text_body.as_deref(), Some("Back soon.\nThe harness"));
@@ -2225,8 +2225,9 @@ fn the_identity_editor_edits_adds_and_removes_identities_on_james() -> Result<()
         network: None,
     });
 
-    // Setup → Accounts → Change, down past the sign-in, the cache budget
-    // and the server settings to the alias's identity, and edit it.
+    // Setup → Accounts → Change, down past the sign-in, the cache budget,
+    // the server settings and the automatic replies to the alias's
+    // identity, and edit it.
     tui_type(&mut app, "sa");
     tui_type(&mut app, "c");
     for _ in 0..zmail_tui::CHANGE_FIXED_ROWS + index {

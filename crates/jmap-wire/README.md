@@ -199,13 +199,14 @@ A session lists the accounts a user can reach and names a primary one per capabi
 | Splitting a long id list by `maxObjectsInGet`, halving on `requestTooLarge` (`IdBatches`, `Client::get_in_batches`) | done |
 | `Identity/get`, `Identity/set` | done |
 | `EmailSubmission/get`, `EmailSubmission/set` with `onSuccessUpdateEmail` and `onSuccessDestroyEmail` | done |
+| `VacationResponse/get`, `VacationResponse/set` of the account's singleton, with a typed patch | done |
 | `Email/set`: creating (every settable property, body parts by blob or inline value), keyword and mailbox changes with a typed patch, destroying, `ifInState` | done |
 | `Email/import`, `Email/copy` (`/copy` for any data type), `Mailbox/set` | done |
 | What a `/set`, `/copy` or import answer says of each record, with the `SetError`s and what they carry | done |
 | Blob upload and download, whole bodies with their own size limit and timeout; download piece by piece over a transport that can stream | done |
 | `StateChange`, and the event source (RFC 8620 section 7.3): `types`, `closeafter`, `ping`, `Last-Event-ID`, a server-sent events parser, and a stream that fails when the pings stop | done |
 | JMAP over WebSocket (RFC 8887): requests and responses matched by id, enabling and disabling push, state changes, request-level errors as problem details | done |
-| `Email/parse`, `Blob/copy`, `SearchSnippet`, `VacationResponse`, `PushSubscription` | by name only (`Request::call_raw`) |
+| `Email/parse`, `Blob/copy`, `SearchSnippet`, `PushSubscription` | by name only (`Request::call_raw`) |
 
 It has been run against Apache James 3.9 (through Zmail's live tests: reading, writing and both push transports), and its decoding is tested against answers recorded from James and the examples of the RFCs (`tests/fixtures`). It has not been run against Fastmail, Stalwart or Cyrus: recorded answers from those are wanted, one directory each, and no server's push has been recorded yet.
 

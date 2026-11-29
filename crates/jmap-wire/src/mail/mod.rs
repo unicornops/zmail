@@ -12,9 +12,12 @@
 //! - [`Identity`] (section 6): `Identity/get` and `Identity/set`;
 //! - [`EmailSubmission`] (section 7): `EmailSubmission/get` and
 //!   `EmailSubmission/set`, with `onSuccessUpdateEmail` and
-//!   `onSuccessDestroyEmail`.
+//!   `onSuccessDestroyEmail`;
+//! - [`VacationResponse`] (section 8): `VacationResponse/get` and
+//!   `VacationResponse/set` of the account's one, with
+//!   [`VacationResponseUpdate`].
 //!
-//! `Email/parse`, `SearchSnippet` and `VacationResponse` are to come;
+//! `Email/parse` and `SearchSnippet` are to come;
 //! until then, call them by name with
 //! [`Request::call_raw`](crate::Request::call_raw). The messages and
 //! attachments themselves travel as blobs:
@@ -39,6 +42,7 @@ mod identity;
 mod mailbox;
 mod submission;
 mod thread;
+mod vacation;
 
 pub use email::{
     Email, EmailAddress, EmailAddressGroup, EmailBodyPart, EmailBodyValue, EmailFilterCondition,
@@ -61,6 +65,9 @@ pub use submission::{
     Envelope, NewEmailSubmission, UndoStatus,
 };
 pub use thread::{Thread, ThreadRecord};
+pub use vacation::{
+    NotCreatable, VacationResponse, VacationResponseRecord, VacationResponseUpdate,
+};
 
 use serde::{Deserialize, Serialize};
 

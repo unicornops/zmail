@@ -196,6 +196,17 @@ impl Stamp {
         self.nanos >= 1_000_000_000
     }
 
+    /// The day this instant falls on in `zone`.
+    pub fn date_in(self, zone: &TimeZone) -> Date {
+        let local = self.fields_in(zone);
+        Date {
+            // The calendar's years all fit (see [`Date`]).
+            year: i32::try_from(local.year).unwrap_or(i32::MAX),
+            month: local.month,
+            day: local.day,
+        }
+    }
+
     /// The date and time of day `offset` seconds east of UTC.
     fn fields(self, offset: i64) -> Fields {
         Fields::of(self.seconds + offset, self.is_leap_second())
@@ -296,6 +307,27 @@ impl Date {
     /// day; `None` when they skip it (a daylight-saving jump).
     pub fn time_in(self, hour: u8, zone: &TimeZone) -> Option<i64> {
         local_instant(zone, self.day_number() * DAY + i64::from(hour) * 3_600)
+    }
+
+    /// The day after this one, when the calendar reaches that far.
+    pub fn next_day(self) -> Option<Self> {
+        let days = self.day_number() + 1;
+        if days > MAX_SECONDS / DAY {
+            return None;
+        }
+        let (year, month, day) = civil_from_days(days);
+        Self::new(i32::try_from(year).ok()?, month, day)
+    }
+
+    /// The day as a short label, `12 Dec`, with the year when it is not
+    /// `today`'s: `12 Dec 2027`.
+    pub fn label(self, today: Self) -> String {
+        let month = calendar::MONTHS[usize::from(self.month) - 1];
+        if self.year == today.year {
+            format!("{} {month}", self.day)
+        } else {
+            format!("{} {month} {}", self.day, year_text(i64::from(self.year)))
+        }
     }
 
     /// Days from 1 January 1970 to this day.

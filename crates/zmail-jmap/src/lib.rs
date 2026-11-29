@@ -30,6 +30,7 @@ use zmail_core::{
 use zmail_security::sanitize_html_for_display;
 use zmail_smtp::render_rfc822_message;
 
+pub use auto_reply::{ServerAutoReply, update_auto_reply};
 pub use body_index::{BodyIndexSession, IndexedBodies};
 pub use identities::{create_server_identity, destroy_server_identity, update_server_identity};
 pub use push::{
@@ -74,6 +75,10 @@ pub struct JmapSync {
     /// (`LocalStore::apply_mail_delta`) before the snapshot is written,
     /// so each keeps its conversations and queued changes.
     pub renamed: Vec<MailboxRename>,
+    /// The account's automatic reply (`VacationResponse/get`, #138), for
+    /// `LocalStore::record_auto_reply`; `None` when it could not be read,
+    /// which leaves the stored one as it is.
+    pub auto_reply: Option<ServerAutoReply>,
 }
 
 /// Connects to a live JMAP account and returns the mailbox snapshot written
@@ -96,6 +101,8 @@ pub async fn discover_and_sync(
     // A server that won't list its identities (no submission capability,
     // say) still syncs mail; the local identities stay as they are.
     let server_identities = identities::fetch_server_identities(&client).await.ok();
+    // Nor does one whose automatic reply can't be read.
+    let server_auto_reply = auto_reply::fetch_auto_reply(&client).await.ok();
     // Mail without a sender identity is filed under the local primary.
     let identities = target
         .identities
@@ -119,6 +126,7 @@ pub async fn discover_and_sync(
         snapshot,
         identities: server_identities.clone(),
         renamed: renamed.clone(),
+        auto_reply: server_auto_reply.clone(),
     };
 
     // Incremental path: once a sync has recorded the Email state, only the

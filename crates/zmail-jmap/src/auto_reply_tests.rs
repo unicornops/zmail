@@ -51,7 +51,12 @@ impl FakeServer {
             .lock()
             .expect("the lock")
             .iter()
-            .flat_map(|request| request["methodCalls"].as_array().cloned().unwrap_or_default())
+            .flat_map(|request| {
+                request["methodCalls"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            })
             .collect()
     }
 }
@@ -116,7 +121,11 @@ fn serve(
         let request: Value = serde_json::from_slice(&body).expect("a JSON request");
         requests.lock().expect("the lock").push(request.clone());
         let mut responses = Vec::new();
-        for call in request["methodCalls"].as_array().cloned().unwrap_or_default() {
+        for call in request["methodCalls"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+        {
             let mut reply = reply.lock().expect("the lock");
             let response = match call[0].as_str() {
                 Some("VacationResponse/get") => json!(["VacationResponse/get",
@@ -219,7 +228,10 @@ async fn the_auto_reply_is_read_changed_and_read_back() {
     let requests = server.requests.lock().expect("the lock").clone();
     assert!(
         requests.iter().all(|request| request["using"]
-            == json!(["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:vacationresponse"])),
+            == json!([
+                "urn:ietf:params:jmap:core",
+                "urn:ietf:params:jmap:vacationresponse"
+            ])),
         "{requests:?}"
     );
 

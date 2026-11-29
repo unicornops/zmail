@@ -10,6 +10,12 @@
 {"methodCalls":[["Identity/set",{"accountId":"a1","create":{"k0":{"email":"help@example.com","name":"Rob","replyTo":null,"textSignature":"-- Rob"}}},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:submission"]}
 # Identity/set destroy
 {"methodCalls":[["Identity/set",{"accountId":"a1","destroy":["i1"]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:submission"]}
+# VacationResponse/get
+{"methodCalls":[["VacationResponse/get",{"accountId":"a1","ids":["singleton"]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:vacationresponse"]}
+# VacationResponse/set then /get, every property
+{"methodCalls":[["VacationResponse/set",{"accountId":"a1","update":{"singleton":{"fromDate":"2026-12-19T23:00:00Z","htmlBody":null,"isEnabled":true,"subject":"Away","textBody":"Back on 5 January.","toDate":null}}},"c0"],["VacationResponse/get",{"accountId":"a1","ids":["singleton"]},"c1"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:vacationresponse"]}
+# VacationResponse/set then /get, switched off
+{"methodCalls":[["VacationResponse/set",{"accountId":"a1","update":{"singleton":{"isEnabled":false}}},"c0"],["VacationResponse/get",{"accountId":"a1","ids":["singleton"]},"c1"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:vacationresponse"]}
 # Email/import of the Sent copy
 {"methodCalls":[["Email/import",{"accountId":"a1","emails":{"k0":{"blobId":"b1","keywords":{"$submitpending":true},"mailboxIds":{"m-sent":true}}}},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
 # EmailSubmission/set

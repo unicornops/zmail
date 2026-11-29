@@ -471,4 +471,7 @@ JmapSync {
     },
     identities: None,
     renamed: [],
+    auto_reply: Some(
+        NotOffered,
+    ),
 }

@@ -1,0 +1,24 @@
+  ZMAIL 0.0.0-test               CHANGE ACCOUNT           Folder: Unified Inbox
+  Change Fastmail
+  Up and Down choose a row; Enter changes it.
+
+  New password :    (Enter saves it)
+  Cache budget : < No limit >
+  Edit server settings (Enter)
+  Automatic replies : On until 31 Oct (Enter changes them)
+
+  The cache budget caps the downloaded bodies and attachments kept for this
+  account; the oldest go first and download again when opened.
+
+  Identities
+  Me <me@fast.example>  (primary)
+
+  Ret/E: Edit   D: Remove   *: Make primary   A: Add Identity
+
+
+
+
+
+
+Ret [Change] ^U Clear
+Tab NextRow  Esc Accounts

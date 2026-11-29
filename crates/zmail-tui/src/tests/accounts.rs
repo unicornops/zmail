@@ -456,6 +456,7 @@ fn change_lists_identities_and_offers_both_directions_for_a_differing_one() {
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Down);
     for (width, height) in [(80, 24), (160, 48)] {
         let text = screen(&mut app, width, height);
         assert!(
@@ -528,6 +529,7 @@ fn the_identity_form_edits_an_identity_and_new_mail_uses_it() {
     let work = app.accounts[0].id;
     keys(&mut app, "sa");
     keys(&mut app, "c");
+    key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Down);
@@ -658,6 +660,7 @@ fn a_jmap_identity_keeps_its_address_and_the_server_is_offered_each_change() {
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Down);
     keys(&mut app, "c");
+    key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Down);
@@ -845,6 +848,7 @@ fn a_jmap_identity_keeps_its_address_and_the_server_is_offered_each_change() {
         "{:?}",
         app.status
     );
+    key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Enter);
@@ -1964,7 +1968,9 @@ fn change_shows_automatic_replies_and_their_form_checks_them() {
     key(&mut app, KeyCode::Enter);
     assert_eq!(
         app.status.as_deref(),
-        Some("Not available for this account yet: Zmail sets automatic replies on JMAP accounts only")
+        Some(
+            "Not available for this account yet: Zmail sets automatic replies on JMAP accounts only"
+        )
     );
     assert!(
         app.edit
@@ -2060,4 +2066,10 @@ fn change_shows_automatic_replies_and_their_form_checks_them() {
             .expect("reads")
             .is_some_and(|reply| reply.enabled)
     );
+
+    // The Accounts list says so under the account.
+    control(&mut app, 'c');
+    key(&mut app, KeyCode::Esc);
+    let text = screen(&mut app, 80, 24);
+    assert!(text.contains("Automatic replies on until 31 Oct"), "{text}");
 }

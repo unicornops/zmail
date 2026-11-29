@@ -5,6 +5,7 @@
   New password :    (Enter saves it)
   Cache budget : < No limit >
   Edit server settings (Enter)
+  Automatic replies : not for this account (Enter says why)
 
   The cache budget caps the downloaded bodies and attachments kept for this
   account; the oldest go first and download again when opened.
@@ -18,7 +19,6 @@
   newer. Update the server to keep Zmail's, or use the server's to replace it
   here.
     name: Zmail has “Work”, the server “Work Server”
-  U: Update the server   S: Use the server's
 
 Ret [Edit]   D Remove     U UpdServer  P PrevRow    Esc Accounts
 A Add        * MkPrimary  S UseServer  N NextRow

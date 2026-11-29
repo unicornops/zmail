@@ -35,6 +35,7 @@ pub use zmail_security::vault::{
 
 mod account_secrets;
 mod address_history;
+mod auto_replies;
 #[cfg(test)]
 mod auto_replies_tests;
 mod connection;
@@ -275,6 +276,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         MESSAGE_LIST_UNSUBSCRIBE_SCHEMA,
     ),
     ("0040_message_templates", templates::TEMPLATES_SCHEMA),
+    (
+        "0041_account_auto_replies",
+        auto_replies::AUTO_REPLIES_SCHEMA,
+    ),
 ];
 
 /// Failed background body fetches after which a message is skipped by the
