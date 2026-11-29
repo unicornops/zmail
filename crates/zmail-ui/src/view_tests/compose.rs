@@ -897,6 +897,105 @@ fn reply_opens_inline_below_the_conversation(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_inline_reply_folds_the_quoted_message(cx: &mut TestAppContext) {
+    // Issue #205: the inline reply showed the whole quoted message.
+    let (view, cx, harness) = open_workspace(cx, Setup::Mail);
+    click("reader-footer-reply", cx);
+    let reply = inline_reply(&view, cx).expect("an inline reply");
+    let (draft_id, _, body) = inputs(&reply, cx);
+    let started = stored_body(&harness, draft_id);
+    assert!(
+        started.contains(" wrote:\n> "),
+        "the draft quotes the message: {started:?}"
+    );
+
+    // Only the space to write shows; the quote folds behind a toggle.
+    assert!(
+        !text(&body, cx).contains("wrote:"),
+        "the quote is folded: {:?}",
+        text(&body, cx)
+    );
+    assert_eq!(cursor(&body, cx), 0);
+    assert!(cx.debug_bounds("compose-show-quote").is_some());
+
+    // What is saved (and sent) is the text with the quote below it, as
+    // it would be with the quote showing.
+    cx.simulate_input("Thanks Kai");
+    wait(AUTOSAVE_DELAY, cx);
+    let expected = format!("Thanks Kai{started}");
+    assert_eq!(stored_body(&harness, draft_id), expected);
+
+    // Show Quoted Text puts the quote in the editor, cursor where it was.
+    click("compose-show-quote", cx);
+    assert_eq!(text(&body, cx), expected);
+    assert_eq!(cursor(&body, cx), "Thanks Kai".len());
+    assert!(cx.debug_bounds("compose-show-quote").is_none());
+    wait(AUTOSAVE_DELAY, cx);
+    assert_eq!(stored_body(&harness, draft_id), expected);
+}
+
+#[gpui::test]
+fn a_folded_reply_sends_its_quote(cx: &mut TestAppContext) {
+    let (view, cx, harness) = open_workspace(cx, Setup::Mail);
+    click("reader-footer-reply", cx);
+    let reply = inline_reply(&view, cx).expect("an inline reply");
+    let draft_id = inputs(&reply, cx).0;
+    let started = stored_body(&harness, draft_id);
+    // Sent before the autosave runs: Send saves the folded quote too.
+    cx.simulate_input("Sounds good");
+    keys("secondary-enter", cx);
+    assert!(inline_reply(&view, cx).is_none());
+    assert_eq!(
+        draft_state(&harness, draft_id),
+        zmail_core::DraftState::Queued
+    );
+    assert_eq!(
+        stored_body(&harness, draft_id),
+        format!("Sounds good{started}")
+    );
+}
+
+#[gpui::test]
+fn compose_labels_line_up_with_the_first_line_of_wrapped_chips(cx: &mut TestAppContext) {
+    // Issue #205: with the recipient chips on two lines, the To label and
+    // the Cc and Bcc toggles sat centred on both lines.
+    let (_view, _cx, compose, mut w, _harness) = new_draft(Setup::Account, cx);
+    let cx = &mut w;
+    let to = state(&compose, cx, |compose, _| compose.to.clone());
+    for name in [
+        "anna.lindqvist",
+        "bartholomew.okafor",
+        "carmen.delacroix",
+        "dmitri.volkov",
+        "eleanor.whitfield",
+        "fernando.alvarez",
+        "giulia.marchetti",
+        "hiroshi.tanaka",
+    ] {
+        cx.simulate_input(&format!("{name}@example.com,"));
+    }
+    assert_eq!(chips(&to, cx).len(), 8);
+    let centre_y = |selector: &'static str, cx: &mut VisualTestContext| {
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is drawn"));
+        bounds.center().y
+    };
+    let first_line = centre_y("recipient-To-0", cx);
+    assert!(
+        centre_y("recipient-To-7", cx) > first_line + px(10.0),
+        "the chips wrap onto a second line"
+    );
+    for selector in ["compose-show-cc", "compose-show-bcc", "compose-label-To"] {
+        let offset = (centre_y(selector, cx) - first_line).abs();
+        assert!(
+            offset <= px(1.5),
+            "{selector} is {offset:?} off the first line of chips"
+        );
+    }
+}
+
+#[gpui::test]
 fn the_pop_out_button_moves_the_reply_into_a_window(cx: &mut TestAppContext) {
     let (view, cx, _harness) = open_workspace(cx, Setup::Mail);
     keys("secondary-r", cx);

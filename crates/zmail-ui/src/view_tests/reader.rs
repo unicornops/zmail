@@ -393,6 +393,54 @@ fn paragraph(selector: &'static str, cx: &mut VisualTestContext) -> Bounds<Pixel
 fn selected(reader: &Entity<ReaderView>, cx: &mut VisualTestContext) -> Option<String> {
     cx.read_entity(reader, |reader, _| reader.selected_text())
 }
+#[gpui::test]
+fn the_conversation_has_an_overlay_scrollbar(cx: &mut TestAppContext) {
+    // Issue #205: the reader's conversation list had no scrollbar.
+    let long = "A paragraph long enough to wrap over a few lines of the reader, \
+                so that a dozen messages run well past the bottom of the pane.\n\n"
+        .repeat(6);
+    let messages = (0..12)
+        .map(|index| {
+            message(
+                "Priya Raman <priya@example.test>",
+                &format!("2026-03-24T{:02}:00:00Z", 8 + index),
+                false,
+                &long,
+            )
+        })
+        .collect();
+    let (view, cx, _harness) = open_workspace_with(
+        cx,
+        Setup::Account,
+        |_| InitialView::Inbox,
+        |store| store_conversation(store, messages),
+    );
+    let reader = cx.read_entity(&view, |view, _| view.reader.clone());
+    let top = |cx: &mut VisualTestContext| cx.read_entity(&reader, |reader, _| reader.top_item());
+    assert_eq!(top(cx), 0);
+
+    // The scrollbar runs down the right edge of the reader, the window's
+    // last pane. Hovering shows it where it hides while idle; a press low
+    // on its track scrolls the conversation there.
+    let size = cx.update(|window, _| window.viewport_size());
+    let on_track = point(size.width - px(4.), size.height * 0.75);
+    cx.simulate_mouse_move(on_track, None, Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_mouse_down(on_track, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_mouse_up(on_track, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    let scrolled = top(cx);
+    assert!(
+        scrolled > 0,
+        "the press on the track scrolls the conversation"
+    );
+
+    // Dragging the thumb back to the top scrolls back to the start.
+    let near_top = point(on_track.x, px(0.));
+    drag(on_track, near_top, cx);
+    assert_eq!(top(cx), 0, "dragging the thumb up scrolls back");
+}
 
 /// Presses at `from`, drags to `to` and releases.
 fn drag(from: Point<Pixels>, to: Point<Pixels>, cx: &mut VisualTestContext) {

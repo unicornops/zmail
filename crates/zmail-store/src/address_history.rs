@@ -1143,6 +1143,233 @@ mod tests {
         assert_eq!(carol[0].name.as_deref(), Some("Lee, Carol"));
     }
 
+    /// Sends a message to Dana from the outbox and returns the Message-ID
+    /// it went with.
+    fn send_to_dana(store: &LocalStore, account_id: i64) -> String {
+        let identity_id = store.list_identities(account_id).expect("identities load")[0].id;
+        let draft_id = store
+            .create_draft(&NewDraft {
+                account_id,
+                identity_id,
+                to: vec!["Dana Scully <dana@example.gov>".to_owned()],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject: "Files".to_owned(),
+                body: "Attached.".to_owned(),
+                threading: Default::default(),
+            })
+            .expect("draft should be created");
+        store.queue_draft(draft_id).expect("draft should queue");
+        store
+            .claim_due_outbox_job(Some(account_id))
+            .expect("claim works")
+            .expect("the job is due");
+        store
+            .connection()
+            .expect("connection opens")
+            .query_row(
+                "SELECT message_id_header FROM drafts WHERE id = ?1",
+                [draft_id],
+                |row| row.get(0),
+            )
+            .expect("the claim gives the draft its Message-ID")
+    }
+
+    /// Records the delivery of the account's claimed outbox job.
+    fn record_sent(store: &LocalStore, account_id: i64) {
+        let job_id: i64 = store
+            .connection()
+            .expect("connection opens")
+            .query_row(
+                "SELECT outbox_jobs.id FROM outbox_jobs \
+                 JOIN drafts ON drafts.id = outbox_jobs.draft_id \
+                 WHERE drafts.account_id = ?1 AND outbox_jobs.state = 'sending'",
+                [account_id],
+                |row| row.get(0),
+            )
+            .expect("a job is sending");
+        store
+            .record_outbox_sent(job_id)
+            .expect("the send is recorded");
+    }
+
+    /// The Sent copy of the message to Dana, as the server has it.
+    fn sent_copy(remote_id: &str, me: &str, message_id: &str, at: &str) -> MailboxSnapshot {
+        let mut copy = message(
+            remote_id,
+            &format!("Me <{me}>"),
+            "Dana Scully <dana@example.gov>",
+            at,
+        );
+        copy.headers.captured = true;
+        copy.headers.message_id = Some(message_id.to_owned());
+        mailbox("Sent", "sent", vec![thread("sent-dana", vec![copy])])
+    }
+
+    /// How many times Dana has been written to, mirror and outbox counts
+    /// together.
+    fn sends_to_dana(store: &LocalStore) -> i64 {
+        store
+            .connection()
+            .expect("connection opens")
+            .query_row(
+                "SELECT COALESCE(SUM(sent_count + outbox_sent_count), 0) FROM address_history \
+                 WHERE address = 'dana@example.gov'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("the history reads")
+    }
+
+    #[test]
+    fn a_sent_copy_synced_back_counts_once() {
+        // Issue #205: the send counted at once, then again when its Sent
+        // copy synced back.
+        let (store, account_id, me) = store_with_mail();
+        let message_id = send_to_dana(&store, account_id);
+        record_sent(&store, account_id);
+        assert_eq!(sends_to_dana(&store), 1, "counted when it was sent");
+
+        // A full sync brings the Sent copy back.
+        store
+            .replace_account_snapshot(
+                account_id,
+                &snapshot(vec![sent_copy(
+                    "sent-1",
+                    &me,
+                    &message_id,
+                    "2026-03-06T09:00:00Z",
+                )]),
+            )
+            .expect("snapshot should apply");
+        assert_eq!(sends_to_dana(&store), 1, "the Sent copy is the same send");
+
+        // A copy that is not the one sent from here still counts.
+        let mut other = sent_copy(
+            "sent-2",
+            &me,
+            "elsewhere@example.com",
+            "2026-03-07T09:00:00Z",
+        );
+        other.threads[0].remote_thread_id = "sent-elsewhere".to_owned();
+        store
+            .replace_account_snapshot(
+                account_id,
+                &snapshot(vec![
+                    sent_copy("sent-1", &me, &message_id, "2026-03-06T09:00:00Z"),
+                    other,
+                ]),
+            )
+            .expect("snapshot should apply");
+        assert_eq!(sends_to_dana(&store), 2);
+    }
+
+    #[test]
+    fn a_sent_copy_merged_in_by_a_partial_sync_counts_once() {
+        let (store, account_id, me) = store_with_mail();
+        let message_id = send_to_dana(&store, account_id);
+        record_sent(&store, account_id);
+        let rebuilds = super::REBUILDS.with(std::cell::Cell::get);
+        // Whole UTC seconds, so the partial write adds the row itself
+        // rather than rebuilding.
+        store
+            .merge_account_snapshot(
+                account_id,
+                &snapshot(vec![sent_copy(
+                    "sent-1",
+                    &me,
+                    &message_id,
+                    "2026-03-06T09:00:00+00:00",
+                )]),
+            )
+            .expect("the merge applies");
+        assert_eq!(
+            super::REBUILDS.with(std::cell::Cell::get),
+            rebuilds,
+            "added without a rebuild"
+        );
+        assert_eq!(sends_to_dana(&store), 1);
+    }
+
+    #[test]
+    fn a_sent_copy_that_syncs_while_sending_counts_once() {
+        // The copy can come back before the outbox has settled the send
+        // (a JMAP server keeps it in Sent before submitting): it waits for
+        // the outbox to count the send.
+        let (store, account_id, me) = store_with_mail();
+        let message_id = send_to_dana(&store, account_id);
+        let sent = snapshot(vec![sent_copy(
+            "sent-1",
+            &me,
+            &message_id,
+            "2026-03-06T09:00:00+00:00",
+        )]);
+        store
+            .merge_account_snapshot(account_id, &sent)
+            .expect("the merge applies");
+        assert_eq!(sends_to_dana(&store), 0, "not counted while sending");
+        record_sent(&store, account_id);
+        assert_eq!(sends_to_dana(&store), 1, "counted once sent");
+        store
+            .replace_account_snapshot(account_id, &sent)
+            .expect("snapshot should apply");
+        assert_eq!(sends_to_dana(&store), 1, "and still once after a rebuild");
+    }
+
+    #[test]
+    fn the_copy_of_a_send_that_failed_counts_as_mail() {
+        let (store, account_id, me) = store_with_mail();
+        let message_id = send_to_dana(&store, account_id);
+        store
+            .merge_account_snapshot(
+                account_id,
+                &snapshot(vec![sent_copy(
+                    "sent-1",
+                    &me,
+                    &message_id,
+                    "2026-03-06T09:00:00+00:00",
+                )]),
+            )
+            .expect("the merge applies");
+        let job_id: i64 = store
+            .connection()
+            .expect("connection opens")
+            .query_row(
+                "SELECT id FROM outbox_jobs WHERE state = 'sending'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("a job is sending");
+        store
+            .record_outbox_failure(job_id, "refused")
+            .expect("the failure is recorded");
+        // The history is stale: the next sync that changes mail counts the
+        // copy that stayed in Sent, as the rebuild would.
+        assert!(
+            super::is_stale(&store.connection().expect("connection opens"), account_id)
+                .expect("staleness reads")
+        );
+        store
+            .merge_account_snapshot(
+                account_id,
+                &snapshot(vec![mailbox(
+                    "INBOX",
+                    "inbox",
+                    vec![thread(
+                        "t9",
+                        vec![message(
+                            "9",
+                            "bob@example.org",
+                            &me,
+                            "2026-03-07T09:00:00+00:00",
+                        )],
+                    )],
+                )]),
+            )
+            .expect("the merge applies");
+        assert_eq!(sends_to_dana(&store), 1);
+    }
+
     #[test]
     fn opening_a_store_builds_the_history_from_existing_mail_once() {
         let (store, account_id, _) = store_with_mail();

@@ -314,6 +314,60 @@ mod tests {
         );
     }
 
+    /// The hue of `color` in degrees (0 red, 120 green, 240 blue).
+    fn hue(color: u32) -> f32 {
+        let [r, g, b] = [16, 8, 0].map(|shift| ((color >> shift) & 0xFF) as f32 / 255.0);
+        let max = r.max(g).max(b);
+        let chroma = max - r.min(g).min(b);
+        if chroma == 0.0 {
+            return 0.0;
+        }
+        let sector = if max == r {
+            ((g - b) / chroma).rem_euclid(6.0)
+        } else if max == g {
+            (b - r) / chroma + 2.0
+        } else {
+            (r - g) / chroma + 4.0
+        };
+        sector * 60.0
+    }
+
+    #[test]
+    fn the_bundled_dark_caution_banner_is_amber_and_readable() {
+        // Issue #205: the dark theme's caution fill was a blue-grey, so
+        // only the amber icon and title carried the tier.
+        let themed = UiColors::from_theme(&bundled(zmail_theme::bundled::DARK));
+        // The palette drawn before the theme loads agrees with the theme.
+        let fallback = UiColors::fallback();
+        for c in [themed, fallback] {
+            let fill = c.warning_background;
+            let fill_hue = hue(fill);
+            assert!(
+                (30.0..=50.0).contains(&fill_hue),
+                "the caution fill #{fill:06X} is amber, not hue {fill_hue:.0}"
+            );
+            assert!(
+                (25.0..=50.0).contains(&hue(c.warning)),
+                "the caution colour stays amber"
+            );
+            for (what, text) in [
+                ("body text", c.foreground),
+                ("muted text", c.muted),
+                ("the amber title", c.warning),
+            ] {
+                let ratio = contrast_ratio(text, fill);
+                assert!(
+                    ratio >= MIN_TEXT_CONTRAST,
+                    "{what} #{text:06X} on #{fill:06X} is {ratio:.2}:1"
+                );
+            }
+            // Still a fill: it stands apart from the pane without
+            // competing with the text.
+            assert!(contrast_ratio(fill, c.background) < 1.6);
+            assert_ne!(fill, c.background);
+        }
+    }
+
     #[test]
     fn neutral_pills_keep_their_fill_on_a_hovered_row() {
         // The thread-count pill is a neutral badge (`button_background`)
