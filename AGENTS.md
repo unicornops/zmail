@@ -116,7 +116,11 @@ CA made on every `up`; clients trust that CA only through `zmail-proton-api`'s
 test-only `test-harness` feature, never in release builds. The image is built
 locally from the pinned go-proton-api commit (CI builds it in the quality job);
 where Docker is unavailable, `PROTON_HARNESS_MODE=native` builds and runs the
-same pin with a local Go 1.26 toolchain. See `docker/proton-harness/README.md`.
+same pin with a local Go 1.26 toolchain. A front in the same binary adds a
+control API on `http://127.0.0.1:18081` (`ProtonHarness::create_user`,
+`sent`, `arm_fault`): users with TOTP, two-password mode or human
+verification, the packages each send carried, and injected errors or dropped
+connections. See `docker/proton-harness/README.md`.
 
 Harness image pulls: the script pre-pulls the three Docker Hub images with
 retries, and logs in with `DOCKERHUB_USERNAME`/`DOCKERHUB_TOKEN` when those

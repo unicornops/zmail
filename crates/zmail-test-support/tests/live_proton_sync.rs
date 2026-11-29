@@ -17,7 +17,8 @@ use zmail_security::{InMemorySecretStore, SecretSlot, SecretStore, Zeroizing};
 use zmail_store::LocalStore;
 use zmail_sync::{BackgroundRuntime, SyncService};
 use zmail_test_support::{
-    PROTON_HARNESS_ALIAS_ADDRESS, PROTON_HARNESS_PRIMARY_ADDRESS, ProtonHarness, live_harness_lock,
+    PROTON_HARNESS_ALIAS_ADDRESS, PROTON_HARNESS_PRIMARY_ADDRESS, ProtonHarness,
+    ProtonHarnessPackage, ProtonHarnessUser, live_harness_lock,
 };
 
 fn harness_config(harness: &ProtonHarness) -> Result<ClientConfig> {
@@ -1898,6 +1899,477 @@ fn onboarding_signs_in_step_by_step_and_the_session_syncs() -> Result<()> {
         .sync_account_and_wait(account_id)
         .with_context(|| format!("sync failed; server log:\n{}", harness.logs()))?;
     ensure!(subjects(&store, account_id, "INBOX")?.contains(&"Welcome to the harness".to_owned()));
+    Ok(())
+}
+
+/// Runs one step of a Proton sign-in on the sync service's runtime, as
+/// onboarding does.
+fn sign_in_step<F>(
+    runtime: &BackgroundRuntime,
+    sync_service: &SyncService,
+    step: F,
+) -> Result<SignInStep>
+where
+    F: std::future::Future<Output = Result<SignInStep>> + Send + 'static,
+{
+    runtime.handle().block_on(sync_service.run_proton(step))?
+}
+
+/// Stores a finished sign-in as onboarding does and syncs the account,
+/// checking that the session works and the user's address became an
+/// identity. The account is named after the address's local part, the
+/// user's name. Returns the stored key password.
+fn store_and_sync(
+    harness: &ProtonHarness,
+    runtime: &BackgroundRuntime,
+    sync_service: &SyncService,
+    store: &LocalStore,
+    secrets: &dyn SecretStore,
+    sign_in: &zmail_proton::ProtonSignIn,
+    email: &str,
+) -> Result<Zeroizing<String>> {
+    let username = email.split('@').next().unwrap_or(email);
+    let account_id = store.insert_account(&proton_account(username))?;
+    runtime
+        .handle()
+        .block_on(sign_in.store(secrets, account_id))?;
+    sync_service
+        .sync_account_and_wait(account_id)
+        .with_context(|| format!("sync failed; server log:\n{}", harness.logs()))?;
+    ensure!(
+        store
+            .list_identities(account_id)?
+            .iter()
+            .any(|identity| identity.email_address == email),
+        "no identity for {email}"
+    );
+    secrets.get_account_secret_from_slot(account_id, SecretSlot::ProtonKeyPass)
+}
+
+/// A six-digit code that is not `code`.
+fn another_code(code: &str) -> Result<String> {
+    Ok(format!(
+        "{:06}",
+        (code.parse::<u32>()? + 500_000) % 1_000_000
+    ))
+}
+
+#[test]
+#[ignore = "requires docker (or PROTON_HARNESS_MODE=native and Go) and the Proton harness"]
+fn onboarding_asks_for_a_totp_code_and_signs_in_with_it() -> Result<()> {
+    let _harness_lock = live_harness_lock();
+    let harness = ProtonHarness::start()?;
+    let user =
+        harness.create_user(&ProtonHarnessUser::new("zmail-totp", "totp-password").with_totp())?;
+
+    let store = Arc::new(LocalStore::open_ephemeral()?);
+    let secrets: Arc<dyn SecretStore> = InMemorySecretStore::shared();
+    let runtime = BackgroundRuntime::start(2)?;
+    let sync_service = SyncService::new(runtime.handle().clone(), store.clone(), secrets.clone());
+    sync_service.configure_proton(harness_config(&harness)?)?;
+
+    // The password is right, and the account asks for its second factor.
+    harness.clear_requests()?;
+    let sign_in = sync_service.begin_proton_sign_in("zmail-totp", "totp-password")?;
+    let step = sign_in_step(&runtime, &sync_service, {
+        let sign_in = sign_in.clone();
+        async move { sign_in.login().await }
+    })
+    .with_context(|| format!("login; server log:\n{}", harness.logs()))?;
+    ensure!(
+        step == SignInStep::Totp,
+        "expected the TOTP step, got {step:?}"
+    );
+    // Nothing else is asked of Proton before the code (the harness refuses
+    // a session without its second factor anything but /auth/v4/2fa).
+    let early: Vec<_> = harness
+        .requests()?
+        .into_iter()
+        .filter(|request| !request.path.starts_with("/auth/v4"))
+        .collect();
+    ensure!(
+        early.is_empty(),
+        "called before the second factor: {early:?}"
+    );
+
+    // A wrong code can be tried again.
+    let wrong = another_code(&harness.totp_code("zmail-totp")?)?;
+    let error = sign_in_step(&runtime, &sync_service, {
+        let sign_in = sign_in.clone();
+        async move { sign_in.submit_totp(&wrong).await }
+    })
+    .err()
+    .context("a wrong TOTP code signed in")?;
+    ensure!(
+        error
+            .to_string()
+            .contains("Proton did not accept that code"),
+        "a wrong code is worded as such: {error:#}"
+    );
+
+    let code = harness.totp_code("zmail-totp")?;
+    let step = sign_in_step(&runtime, &sync_service, {
+        let sign_in = sign_in.clone();
+        async move { sign_in.submit_totp(&code).await }
+    })
+    .with_context(|| format!("2FA; server log:\n{}", harness.logs()))?;
+    let SignInStep::SignedIn(account) = step else {
+        anyhow::bail!("expected to be signed in, got {step:?}");
+    };
+    ensure!(account.email == user.email, "{account:?}");
+
+    let key_pass = store_and_sync(
+        &harness,
+        &runtime,
+        &sync_service,
+        &store,
+        secrets.as_ref(),
+        &sign_in,
+        &user.email,
+    )?;
+    ensure!(!key_pass.is_empty() && key_pass.as_str() != "totp-password");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires docker (or PROTON_HARNESS_MODE=native and Go) and the Proton harness"]
+fn onboarding_unlocks_a_two_password_account_with_its_mailbox_password() -> Result<()> {
+    let _harness_lock = live_harness_lock();
+    let harness = ProtonHarness::start()?;
+    // Two-password mode with TOTP: the code comes first, then the mailbox
+    // password (Bridge's `LoginFull` order).
+    let user = harness.create_user(
+        &ProtonHarnessUser::new("zmail-two", "login-password")
+            .with_mailbox_password("mailbox-password")
+            .with_totp(),
+    )?;
+
+    let store = Arc::new(LocalStore::open_ephemeral()?);
+    let secrets: Arc<dyn SecretStore> = InMemorySecretStore::shared();
+    let runtime = BackgroundRuntime::start(2)?;
+    let sync_service = SyncService::new(runtime.handle().clone(), store.clone(), secrets.clone());
+    sync_service.configure_proton(harness_config(&harness)?)?;
+
+    // The mailbox password is not the login password.
+    let wrong = sync_service.begin_proton_sign_in("zmail-two", "mailbox-password")?;
+    ensure!(
+        sign_in_step(&runtime, &sync_service, async move { wrong.login().await }).is_err(),
+        "the mailbox password signed in"
+    );
+
+    let sign_in = sync_service.begin_proton_sign_in("zmail-two", "login-password")?;
+    let step = sign_in_step(&runtime, &sync_service, {
+        let sign_in = sign_in.clone();
+        async move { sign_in.login().await }
+    })
+    .with_context(|| format!("login; server log:\n{}", harness.logs()))?;
+    ensure!(
+        step == SignInStep::Totp,
+        "expected the TOTP step, got {step:?}"
+    );
+    let early = sign_in_step(&runtime, &sync_service, {
+        let sign_in = sign_in.clone();
+        async move { sign_in.submit_mailbox_password("mailbox-password").await }
+    })
+    .err()
+    .context("the mailbox password was taken before the code")?;
+    ensure!(
+        early
+            .to_string()
+            .contains("enter the two-factor code first"),
+        "{early:#}"
+    );
+
+    let code = harness.totp_code("zmail-two")?;
+    let step = sign_in_step(&runtime, &sync_service, {
+        let sign_in = sign_in.clone();
+        async move { sign_in.submit_totp(&code).await }
+    })
+    .with_context(|| format!("2FA; server log:\n{}", harness.logs()))?;
+    ensure!(
+        step == SignInStep::MailboxPassword,
+        "expected the mailbox password step, got {step:?}"
+    );
+
+    // The login password does not unlock the keys; it can be tried again.
+    let error = sign_in_step(&runtime, &sync_service, {
+        let sign_in = sign_in.clone();
+        async move { sign_in.submit_mailbox_password("login-password").await }
+    })
+    .err()
+    .context("the login password unlocked the keys")?;
+    ensure!(
+        error.to_string().contains("that mailbox password is wrong"),
+        "{error:#}"
+    );
+    let step = sign_in_step(&runtime, &sync_service, {
+        let sign_in = sign_in.clone();
+        async move { sign_in.submit_mailbox_password("mailbox-password").await }
+    })
+    .with_context(|| format!("mailbox password; server log:\n{}", harness.logs()))?;
+    let SignInStep::SignedIn(account) = step else {
+        anyhow::bail!("expected to be signed in, got {step:?}");
+    };
+    ensure!(account.email == user.email, "{account:?}");
+
+    // The stored key password is the salted mailbox password: the sync
+    // unlocks the address keys with it.
+    let key_pass = store_and_sync(
+        &harness,
+        &runtime,
+        &sync_service,
+        &store,
+        secrets.as_ref(),
+        &sign_in,
+        &user.email,
+    )?;
+    ensure!(
+        !key_pass.is_empty()
+            && key_pass.as_str() != "mailbox-password"
+            && key_pass.as_str() != "login-password"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires docker (or PROTON_HARNESS_MODE=native and Go) and the Proton harness"]
+fn onboarding_waits_for_human_verification_and_signs_in_with_its_token() -> Result<()> {
+    let _harness_lock = live_harness_lock();
+    let harness = ProtonHarness::start()?;
+    let user = harness.create_user(
+        &ProtonHarnessUser::new("zmail-hv", "hv-password").with_human_verification(),
+    )?;
+
+    let store = Arc::new(LocalStore::open_ephemeral()?);
+    let secrets: Arc<dyn SecretStore> = InMemorySecretStore::shared();
+    let runtime = BackgroundRuntime::start(2)?;
+    let sync_service = SyncService::new(runtime.handle().clone(), store.clone(), secrets.clone());
+    sync_service.configure_proton(harness_config(&harness)?)?;
+    let sign_in = sync_service.begin_proton_sign_in("zmail-hv", "hv-password")?;
+    let login = || {
+        sign_in_step(&runtime, &sync_service, {
+            let sign_in = sign_in.clone();
+            async move { sign_in.login().await }
+        })
+        .with_context(|| format!("login; server log:\n{}", harness.logs()))
+    };
+
+    // Proton answers 9001: the user is sent to verify.proton.me.
+    let step = login()?;
+    let SignInStep::HumanVerification { url } = step else {
+        anyhow::bail!("expected human verification, got {step:?}");
+    };
+    let token = url
+        .strip_prefix("https://verify.proton.me/?methods=captcha&token=")
+        .with_context(|| format!("unexpected verification URL {url}"))?
+        .to_owned();
+
+    // Until the user has finished there, signing in asks again, for the
+    // same verification.
+    let step = login()?;
+    ensure!(
+        step == SignInStep::HumanVerification { url: url.clone() },
+        "expected the same verification again, got {step:?}"
+    );
+
+    // Once the check is done, the same sign-in carries the token and
+    // goes through.
+    harness.complete_human_verification(&token)?;
+    let step = login()?;
+    let SignInStep::SignedIn(account) = step else {
+        anyhow::bail!("expected to be signed in, got {step:?}");
+    };
+    ensure!(account.email == user.email, "{account:?}");
+    store_and_sync(
+        &harness,
+        &runtime,
+        &sync_service,
+        &store,
+        secrets.as_ref(),
+        &sign_in,
+        &user.email,
+    )?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires docker (or PROTON_HARNESS_MODE=native and Go) and the Proton harness"]
+fn sent_mail_carries_reply_to_and_threading_and_never_bcc() -> Result<()> {
+    let _harness_lock = live_harness_lock();
+    let harness = ProtonHarness::start()?;
+    let welcome_id = harness
+        .state()
+        .messages
+        .iter()
+        .find(|message| message.file == "welcome.eml")
+        .context("no welcome fixture")?
+        .id
+        .clone();
+
+    let store = Arc::new(LocalStore::open_ephemeral()?);
+    let account_id = store.insert_account(&proton_account(harness.username()))?;
+    let secrets: Arc<dyn SecretStore> = InMemorySecretStore::shared();
+    sign_in(&harness, secrets.as_ref(), account_id)?;
+    let runtime = BackgroundRuntime::start(2)?;
+    let sync_service = SyncService::new(runtime.handle().clone(), store.clone(), secrets);
+    sync_service.configure_proton(harness_config(&harness)?)?;
+    sync_service
+        .sync_account_and_wait(account_id)
+        .with_context(|| format!("sync failed; server log:\n{}", harness.logs()))?;
+    let identity = store
+        .list_identities(account_id)?
+        .into_iter()
+        .find(|identity| identity.email_address == PROTON_HARNESS_PRIMARY_ADDRESS)
+        .context("no identity for the primary address")?;
+    store.update_identity(
+        identity.id,
+        &zmail_core::identity_sync::IdentityValues {
+            name: identity.display_name.clone(),
+            reply_to: "Help Desk <desk@example.com>".to_owned(),
+            signature: String::new(),
+        },
+    )?;
+
+    // A reply to the seeded welcome message, to a Proton address (an
+    // internal package), a signed contact (clear MIME), and in Bcc a plain
+    // outside address (clear) and a PGP/MIME contact. The fake server keeps
+    // no ExternalID for imported mail, so the welcome message's Message-ID
+    // is Bridge's internal one, as hydration gives it.
+    let parent = format!("{welcome_id}@protonmail.internalid");
+    let subject = "Re: Welcome to the harness";
+    let draft_id = store.create_draft(&NewDraft {
+        account_id,
+        identity_id: identity.id,
+        to: vec![PROTON_HARNESS_ALIAS_ADDRESS.to_owned()],
+        cc: vec!["signed@example.com".to_owned()],
+        bcc: vec![
+            "someone@example.com".to_owned(),
+            "pgp-mime@example.com".to_owned(),
+        ],
+        subject: subject.to_owned(),
+        body: "Thanks for the welcome.".to_owned(),
+        threading: zmail_core::DraftThreading {
+            action: Some(zmail_core::ReplyAction::Reply),
+            in_reply_to: Some(parent.clone()),
+            references: vec![parent.clone()],
+            ..Default::default()
+        },
+    })?;
+    store.queue_draft(draft_id)?;
+    sync_service.process_outbox_and_wait(Some(account_id))?;
+    let job = store
+        .list_outbox_jobs(Some(account_id))?
+        .into_iter()
+        .find(|job| job.draft_id == draft_id)
+        .context("no outbox job")?;
+    ensure!(
+        job.state == OutboxJobState::Sent,
+        "job {job:?}; server log:\n{}",
+        harness.logs()
+    );
+    let message_id = store
+        .draft_detail(draft_id)?
+        .context("the draft")?
+        .message_id
+        .context("the sent draft keeps its Message-ID")?;
+
+    let sent = harness
+        .sent()?
+        .into_iter()
+        .find(|sent| {
+            sent.draft
+                .as_ref()
+                .is_some_and(|draft| draft.subject == subject)
+        })
+        .context("the harness saw no send of the reply")?;
+    ensure!(sent.status == 200, "{sent:?}");
+
+    // The draft: threaded under the welcome message as a reply, with the
+    // Bcc recipients (Proton delivers to them) and, as Bridge creates
+    // drafts, no ReplyTos.
+    let draft = sent.draft.as_ref().context("the draft")?;
+    ensure!(
+        draft.parent_id == welcome_id && draft.action == Some(0),
+        "{draft:?}"
+    );
+    ensure!(draft.external_id == message_id, "{draft:?}");
+    ensure!(
+        draft.bcc == ["someone@example.com", "pgp-mime@example.com"] && draft.reply_tos.is_empty(),
+        "{draft:?}"
+    );
+
+    // Each recipient gets the package its address calls for.
+    for (email, scheme) in [
+        (PROTON_HARNESS_ALIAS_ADDRESS, ProtonHarnessPackage::INTERNAL),
+        ("signed@example.com", ProtonHarnessPackage::CLEAR_MIME),
+        ("someone@example.com", ProtonHarnessPackage::CLEAR),
+        ("pgp-mime@example.com", ProtonHarnessPackage::PGP_MIME),
+    ] {
+        ensure!(
+            sent.scheme_for(email) == Some(scheme),
+            "{email} is sent with {:?}, not {scheme}: {sent:?}",
+            sent.scheme_for(email)
+        );
+    }
+
+    // The clear MIME package is the MIME Zmail built: Reply-To and the
+    // threading headers are there, Bcc is not.
+    let mime = sent
+        .package_for("signed@example.com")
+        .context("no clear MIME package")?;
+    ensure!(mime.body_error.is_none(), "{mime:?}");
+    let headers = mime
+        .body
+        .split("\r\n\r\n")
+        .next()
+        .context("no MIME header")?;
+    let header = |name: &str| {
+        headers
+            .split("\r\n")
+            .find(|line| {
+                line.split_once(':')
+                    .is_some_and(|(field, _)| field.eq_ignore_ascii_case(name))
+            })
+            .map(str::to_owned)
+    };
+    ensure!(
+        header("Reply-To").is_some_and(|line| line.contains("<desk@example.com>")),
+        "Reply-To: {headers}"
+    );
+    ensure!(
+        header("In-Reply-To") == Some(format!("In-Reply-To: <{parent}>")),
+        "In-Reply-To: {headers}"
+    );
+    ensure!(
+        header("References") == Some(format!("References: <{parent}>")),
+        "References: {headers}"
+    );
+    ensure!(
+        header("Message-ID").as_deref() == Some(format!("Message-ID: <{message_id}>").as_str()),
+        "Message-ID: {headers}"
+    );
+    ensure!(header("Bcc").is_none(), "a Bcc header: {headers}");
+
+    // No package reveals the Bcc recipients, and every body that can be
+    // read holds the text.
+    for package in &sent.packages {
+        for hidden in ["someone@example.com", "pgp-mime@example.com"] {
+            ensure!(
+                !package.body.contains(hidden),
+                "a {} package names {hidden}: {}",
+                package.package_type,
+                package.body
+            );
+        }
+        if package.recipients.values().any(|scheme| {
+            *scheme == ProtonHarnessPackage::CLEAR || *scheme == ProtonHarnessPackage::CLEAR_MIME
+        }) {
+            ensure!(
+                package.body.contains("Thanks for the welcome."),
+                "{package:?}"
+            );
+        }
+    }
     Ok(())
 }
 

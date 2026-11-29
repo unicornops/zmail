@@ -84,6 +84,8 @@ pub struct ProtonHarnessMessage {
 pub struct ProtonHarnessState {
     /// Base URL of the API.
     pub base_url: String,
+    /// Base URL of zmail's control API (`crate::proton_control`).
+    pub control_url: String,
     /// The throwaway CA that signed the API's certificate.
     pub ca_pem_path: PathBuf,
     /// The `x-pm-appversion` value the script used.
@@ -146,6 +148,7 @@ impl ProtonHarnessState {
 
         Ok(Self {
             base_url: string(&value, "base_url")?,
+            control_url: string(&value, "control_url")?,
             ca_pem_path: PathBuf::from(string(&value, "ca_pem")?),
             app_version: string(&value, "app_version")?,
             username: string(&value, "username")?,
@@ -329,14 +332,16 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        PROTON_HARNESS_ALIAS_ADDRESS, PROTON_HARNESS_PASSWORD, PROTON_HARNESS_PRIMARY_ADDRESS,
-        PROTON_HARNESS_URL, PROTON_HARNESS_USERNAME, ProtonHarnessLabelKind, ProtonHarnessState,
+        super::PROTON_HARNESS_CONTROL_URL, PROTON_HARNESS_ALIAS_ADDRESS, PROTON_HARNESS_PASSWORD,
+        PROTON_HARNESS_PRIMARY_ADDRESS, PROTON_HARNESS_URL, PROTON_HARNESS_USERNAME,
+        ProtonHarnessLabelKind, ProtonHarnessState,
     };
 
     #[test]
     fn parses_the_state_the_harness_script_writes() {
         let json = r#"{
           "base_url": "https://127.0.0.1:18443",
+          "control_url": "http://127.0.0.1:18081",
           "ca_pem": "/repo/target/proton-harness/ca.pem",
           "app_version": "linux-bridge@3.27.1",
           "username": "zmail",
@@ -358,6 +363,7 @@ mod tests {
         let state = ProtonHarnessState::from_json(json).expect("state parses");
 
         assert_eq!(state.base_url, PROTON_HARNESS_URL);
+        assert_eq!(state.control_url, PROTON_HARNESS_CONTROL_URL);
         assert_eq!(
             state.ca_pem_path,
             PathBuf::from("/repo/target/proton-harness/ca.pem")
@@ -386,6 +392,8 @@ mod tests {
         let script = include_str!("../../../scripts/proton-harness.sh");
 
         assert!(script.contains("API_PORT=18443"));
+        assert!(script.contains("CONTROL_PORT=18081"));
+        assert!(script.contains(r#"CONTROL_URL="http://127.0.0.1:${CONTROL_PORT}""#));
         assert!(script.contains(&format!("USERNAME=\"{PROTON_HARNESS_USERNAME}\"")));
         assert!(script.contains(&format!("PASSWORD=\"{PROTON_HARNESS_PASSWORD}\"")));
         assert!(script.contains(&format!("ALIAS_ADDRESS=\"{PROTON_HARNESS_ALIAS_ADDRESS}\"")));

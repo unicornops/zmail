@@ -1,6 +1,7 @@
 //! Test support utilities, synthetic datasets, the Phase 2b mail harness and
 //! the Proton API test double.
 
+mod proton_control;
 mod proton_harness;
 mod proton_mirror;
 
@@ -21,6 +22,11 @@ use zmail_core::{
     AccountSyncSnapshot, MailboxSnapshot, MessageAttachment, MessageSnapshot, ThreadSnapshot,
 };
 
+pub use proton_control::{
+    PROTON_HARNESS_CONTROL_URL, PROTON_HARNESS_TOTP_SECRET, ProtonHarnessArmedFault,
+    ProtonHarnessCreatedUser, ProtonHarnessDraft, ProtonHarnessDrop, ProtonHarnessFault,
+    ProtonHarnessPackage, ProtonHarnessRequest, ProtonHarnessSent, ProtonHarnessUser,
+};
 pub use proton_harness::{
     PROTON_HARNESS_ALIAS_ADDRESS, PROTON_HARNESS_PASSWORD, PROTON_HARNESS_PRIMARY_ADDRESS,
     PROTON_HARNESS_URL, PROTON_HARNESS_USERNAME, ProtonHarness, ProtonHarnessAddress,

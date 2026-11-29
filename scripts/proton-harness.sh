@@ -17,8 +17,10 @@ set -euo pipefail
 #
 # The server is go-proton-api's fake server (docker/proton-harness), serving
 # the Proton API over TLS on https://127.0.0.1:18443 with a certificate from
-# a throwaway CA generated on every `up`, and its gRPC control service on
-# 127.0.0.1:18080. `up` writes everything a test needs to
+# a throwaway CA generated on every `up`, its gRPC control service on
+# 127.0.0.1:18080, and zmail's control API (sign-in scenarios, the send
+# record and faults; docker/proton-harness/overlay) on
+# http://127.0.0.1:18081. `up` writes everything a test needs to
 # $PROTON_HARNESS_STATE_DIR (default target/proton-harness):
 #
 #   ca.pem       the CA to trust; nothing else is signed by it
@@ -52,10 +54,30 @@ READY_TIMEOUT="${PROTON_HARNESS_READY_TIMEOUT:-120}"
 
 API_PORT=18443
 GRPC_PORT=18080
+CONTROL_PORT=18081
 BASE_URL="https://127.0.0.1:${API_PORT}"
+CONTROL_URL="http://127.0.0.1:${CONTROL_PORT}"
 CONTAINER="zmail-proton-harness"
+# Files added to the go-proton-api tree (zmail's front), relative to
+# overlay/, in a stable order.
+OVERLAY_DIR="${HARNESS_DIR}/overlay"
+OVERLAY_FILES=()
+while IFS= read -r file; do OVERLAY_FILES+=("${file}"); done \
+  < <(cd "${OVERLAY_DIR}" && find . -type f -name '*.go' | LC_ALL=C sort)
+
+# build_inputs - prints every input of the server build, for the tags that
+# make a changed patch, overlay file or seed tool rebuild.
+build_inputs() {
+  local file
+  cat "${HARNESS_DIR}/api-port.patch" "${HARNESS_DIR}/srp-salt.patch" "${HARNESS_DIR}/seed/main.go"
+  for file in "${OVERLAY_FILES[@]}"; do
+    printf '%s\n' "${file}"
+    cat "${OVERLAY_DIR}/${file}"
+  done
+}
+
 # Tagged by the build inputs, so a changed Dockerfile or patch rebuilds.
-IMAGE="zmail-proton-harness:$(cat "${HARNESS_DIR}/Dockerfile" "${HARNESS_DIR}/api-port.patch" "${HARNESS_DIR}/srp-salt.patch" "${HARNESS_DIR}/seed/main.go" | sha256sum | cut -c1-16)"
+IMAGE="zmail-proton-harness:$({ cat "${HARNESS_DIR}/Dockerfile"; build_inputs; } | sha256sum | cut -c1-16)"
 # Proton rejects API calls without an app version; the fake server only
 # checks that one is present.
 APP_VERSION="linux-bridge@3.27.1"
@@ -177,10 +199,12 @@ docker_start() {
     --env GO_PROTON_API_SERVER_LOGGER_ENABLED=1 \
     --publish "127.0.0.1:${API_PORT}:8443" \
     --publish "127.0.0.1:${GRPC_PORT}:8080" \
+    --publish "127.0.0.1:${CONTROL_PORT}:8081" \
     --volume "${TLS_DIR}:/tls:ro" \
     --volume "${MESSAGES_DIR}:/seed:ro" \
     "${IMAGE}" \
     --port 8080 --api-port 8443 --tls-cert /tls/server.pem --tls-key /tls/server-key.pem \
+    --control-addr :8081 \
     >/dev/null || die "could not start the ${CONTAINER} container"
 }
 
@@ -202,7 +226,7 @@ native_build() {
   require go git
   NATIVE_BIN="${NATIVE_SRC}/bin"
   local stamp="${NATIVE_BIN}/patch.sha256" want
-  want="$(cat "${HARNESS_DIR}/api-port.patch" "${HARNESS_DIR}/srp-salt.patch" "${HARNESS_DIR}/seed/main.go" | sha256sum | cut -d' ' -f1)"
+  want="$(build_inputs | sha256sum | cut -d' ' -f1)"
   if [[ -x "${NATIVE_BIN}/proton-server" && -x "${NATIVE_BIN}/proton-client" \
     && -x "${NATIVE_BIN}/zmail-seed" \
     && "$(cat "${stamp}" 2>/dev/null)" == "${want}" ]]; then
@@ -223,6 +247,13 @@ native_build() {
     || die "go-proton-api checkout is not at ${GO_PROTON_API_COMMIT}"
   git -C "${repo}" apply "${HARNESS_DIR}/api-port.patch" || die "api-port.patch does not apply"
   git -C "${repo}" apply "${HARNESS_DIR}/srp-salt.patch" || die "srp-salt.patch does not apply"
+  # The overlay only adds files, never replaces upstream's.
+  local file
+  for file in "${OVERLAY_FILES[@]}"; do
+    [[ ! -e "${repo}/${file}" ]] || die "overlay/${file#./} exists upstream; see docker/proton-harness/README.md"
+    mkdir -p "$(dirname "${repo}/${file}")"
+    cp "${OVERLAY_DIR}/${file}" "${repo}/${file}"
+  done
   mkdir -p "${repo}/server/cmd/zmail-seed"
   cp "${HARNESS_DIR}/seed/main.go" "${repo}/server/cmd/zmail-seed/main.go"
   (cd "${repo}" && CGO_ENABLED=0 GOFLAGS=-mod=readonly retry 3 5 go mod download) \
@@ -245,6 +276,7 @@ native_start() {
   GO_PROTON_API_SERVER_LOGGER_ENABLED=1 nohup "${NATIVE_BIN}/proton-server" \
     --port "${GRPC_PORT}" --api-port "${API_PORT}" \
     --tls-cert "${TLS_DIR}/server.pem" --tls-key "${TLS_DIR}/server-key.pem" \
+    --control-addr "127.0.0.1:${CONTROL_PORT}" \
     >"${NATIVE_LOG}" 2>&1 &
   echo $! > "${NATIVE_PID}"
 }
@@ -319,6 +351,11 @@ api_ping() {
     "${BASE_URL}/tests/ping" >/dev/null 2>&1
 }
 
+control_ping() {
+  curl --silent --show-error --fail --max-time 5 --noproxy '*' \
+    "${CONTROL_URL}/faults" >/dev/null 2>&1
+}
+
 wait_until_ready() {
   local deadline=$((SECONDS + READY_TIMEOUT)) last="nothing checked yet"
   while ((SECONDS < deadline)); do
@@ -331,8 +368,10 @@ wait_until_ready() {
       last="gRPC control service on 127.0.0.1:${GRPC_PORT} not answering"
     elif ! api_ping; then
       last="API ${BASE_URL}/tests/ping not answering over TLS"
+    elif ! control_ping; then
+      last="control API ${CONTROL_URL} not answering"
     else
-      log "ready: API ${BASE_URL}, gRPC 127.0.0.1:${GRPC_PORT}"
+      log "ready: API ${BASE_URL}, gRPC 127.0.0.1:${GRPC_PORT}, control ${CONTROL_URL}"
       return 0
     fi
     sleep 1
@@ -393,6 +432,7 @@ seed() {
 
   jq -n \
     --arg base_url "${BASE_URL}" \
+    --arg control_url "${CONTROL_URL}" \
     --arg ca_pem "${CA_PEM}" \
     --arg app_version "${APP_VERSION}" \
     --arg username "${USERNAME}" \
@@ -406,6 +446,7 @@ seed() {
     --argjson messages "${messages}" \
     '{
       base_url: $base_url,
+      control_url: $control_url,
       ca_pem: $ca_pem,
       app_version: $app_version,
       username: $username,
@@ -422,6 +463,7 @@ seed() {
 
   cat > "${ENV_FILE}" <<EOF
 export PROTON_HARNESS_URL='${BASE_URL}'
+export PROTON_HARNESS_CONTROL_URL='${CONTROL_URL}'
 export PROTON_HARNESS_CA_PEM='${CA_PEM}'
 export PROTON_HARNESS_USERNAME='${USERNAME}'
 export PROTON_HARNESS_PASSWORD='${PASSWORD}'
@@ -463,7 +505,7 @@ case "${1:-up}" in
   logs) server_logs 100000 ;;
   ps)
     if server_running; then
-      echo "running (${MODE}): API ${BASE_URL}, gRPC 127.0.0.1:${GRPC_PORT}"
+      echo "running (${MODE}): API ${BASE_URL}, gRPC 127.0.0.1:${GRPC_PORT}, control ${CONTROL_URL}"
     else
       echo "not running (${MODE})"
       exit 1

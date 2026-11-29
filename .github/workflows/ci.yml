@@ -258,13 +258,16 @@ jobs:
               run: cargo test -p zmail-test-support --test live_proton_harness -- --ignored --nocapture
 
             # zmail-proton-api end to end against the harness: SRP login,
-            # refresh, logout and unlocking the seeded account's keys.
+            # refresh, logout, unlocking the seeded account's keys, and
+            # retries and errors on faults the harness injects.
             - name: Live Proton API Test
               timeout-minutes: 10
               run: cargo test -p zmail-test-support --test live_proton_api -- --ignored --nocapture
 
             # Proton accounts in the sync runtime (zmail-sync's `proton`
-            # feature): session resume, refresh-token rotation, sync.
+            # feature): session resume, refresh-token rotation, sync, sign-in
+            # with TOTP, two-password mode and human verification, and what
+            # sent mail carries.
             - name: Live Proton Sync Test
               timeout-minutes: 10
               run: cargo test -p zmail-test-support --test live_proton_sync -- --ignored --nocapture
