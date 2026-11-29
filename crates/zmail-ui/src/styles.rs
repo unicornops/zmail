@@ -256,8 +256,9 @@ pub mod dark {
     pub const HOVER_BACKGROUND: u32 = 0x192841;
     /// Background for non-selected toolbar / action buttons.
     pub const BUTTON_BACKGROUND: u32 = 0x1C2E4B;
-    /// Background tint for warning / error status bars.
-    pub const WARNING_BACKGROUND: u32 = 0x253550;
+    /// Background tint for caution banners and search matches: a dark
+    /// amber, so the fill carries the tier as the light theme's does.
+    pub const WARNING_BACKGROUND: u32 = 0x3A2C12;
     /// Background tint for success / info status bars.
     pub const SUCCESS_BACKGROUND: u32 = 0x162B20;
     /// Background tint for error banners.
