@@ -2,7 +2,7 @@
 # the base64 SHA-256 of a certificate's DER SubjectPublicKeyInfo.
 #
 # Copied from `TrustedAPIPins` in proton-bridge internal/dialer/dialer_pinning.go
-# at v3.27.1 (43b9237786204a0215abfd4dcc51ee7bb92f52d4),
+# at v3.27.2 (3e9f85aa3c676a573b64b1d90829970ded26dbfa),
 # Copyright (c) 2026 Proton AG, GPL-3.0-or-later (used under GPL-3.0-only).
 # Keep the lines identical to upstream so the upstream check can compare them;
 # see docs/upstream/proton.md. Text after `#` is a comment.

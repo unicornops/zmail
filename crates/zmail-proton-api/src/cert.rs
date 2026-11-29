@@ -2,7 +2,7 @@
 //! choosing which of their keys to use.
 //!
 //! Zmail's own code, not a port. go-crypto (`ProtonMail/go-crypto`
-//! v1.4.1-proton, which gopenpgp v2.10.0-proton and so Bridge v3.27.1 use)
+//! v1.4.1-proton, which gopenpgp v2.10.0-proton and so Bridge v3.27.2 use)
 //! checks a certificate's self-signatures as it reads it (`openpgp/keys.go`:
 //! `ReadEntity`, `addUserID`, `addSubkey`, and `VerifyKeySignature` in
 //! `packet/public_key.go`), and gopenpgp picks keys with

@@ -1,7 +1,7 @@
 //! Proton Mail API client for Zmail.
 //!
 //! A Rust port of [go-proton-api](https://github.com/ProtonMail/go-proton-api)
-//! at the revision Proton Mail Bridge v3.27.1 uses, with Bridge's TLS
+//! at the revision Proton Mail Bridge v3.27.2 uses, with Bridge's TLS
 //! pinning (issue #237, ADR 0004). Pins and ported files are listed in
 //! `docs/upstream/proton.md` and `docs/upstream/proton-ports.toml`; each
 //! ported file names its upstream source and licence at the top.

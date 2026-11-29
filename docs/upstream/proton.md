@@ -11,11 +11,11 @@ which upstream revisions the ported code matches.
 <!-- proton-pin:start -->
 | Repository | Release | Commit |
 | --- | --- | --- |
-| [ProtonMail/proton-bridge](https://github.com/ProtonMail/proton-bridge) | `v3.27.1` | `43b9237786204a0215abfd4dcc51ee7bb92f52d4` |
-| [ProtonMail/go-proton-api](https://github.com/ProtonMail/go-proton-api) | Bridge v3.27.1 go.mod | `8a62023d3e38cb29749bcfc01bf44eafda6cec82` |
-| [ProtonMail/go-srp](https://github.com/ProtonMail/go-srp) | `v0.0.7` (Bridge v3.27.1 go.mod) | `167a266a601fa1875838578be2edfbd4e97e6358` |
-| [ProtonMail/gluon](https://github.com/ProtonMail/gluon) | Bridge v3.27.1 go.mod | `7e800978ab4a9942829eb6116e33ea0278c03e91` |
-| [ProtonMail/gopenpgp](https://github.com/ProtonMail/gopenpgp) | `v2.10.0-proton` (Bridge v3.27.1 go.mod) | `e66eaf2252f21870add7f3dd6d782572c02ce2a8` |
+| [ProtonMail/proton-bridge](https://github.com/ProtonMail/proton-bridge) | `v3.27.2` | `3e9f85aa3c676a573b64b1d90829970ded26dbfa` |
+| [ProtonMail/go-proton-api](https://github.com/ProtonMail/go-proton-api) | Bridge v3.27.2 go.mod | `8a62023d3e38cb29749bcfc01bf44eafda6cec82` |
+| [ProtonMail/go-srp](https://github.com/ProtonMail/go-srp) | `v0.0.7` (Bridge v3.27.2 go.mod) | `167a266a601fa1875838578be2edfbd4e97e6358` |
+| [ProtonMail/gluon](https://github.com/ProtonMail/gluon) | Bridge v3.27.2 go.mod | `7e800978ab4a9942829eb6116e33ea0278c03e91` |
+| [ProtonMail/gopenpgp](https://github.com/ProtonMail/gopenpgp) | `v2.10.0-proton` (Bridge v3.27.2 go.mod) | `e66eaf2252f21870add7f3dd6d782572c02ce2a8` |
 <!-- proton-pin:end -->
 
 Bridge's `go.mod` pins go-proton-api as
@@ -161,7 +161,9 @@ Things that need extra attention on every bump:
 
 - **TLS pins.** `internal/dialer/dialer_pinning.go` in Bridge holds the
   API's SPKI pins; `crates/zmail-proton-api/src/pins.txt` must hold the
-  same `pin-sha256` lines.
+  same `pin-sha256` lines. The check compares every local port of that
+  file that holds `pin-sha256="..."` lines, so `pinning.rs` (the verifier,
+  whose tests quote pins in Rust strings) is not compared.
 - **Error codes and retry rules** in go-proton-api's `response.go` and
   `manager_builder.go`.
 - **The modulus signing key** in go-srp's `srp.go`, if it ever rotates.
@@ -171,3 +173,9 @@ Things that need extra attention on every bump:
 - **October 20, 2026 (issue #237):** first pin, Bridge `v3.27.1`.
 - **October 24, 2026:** `pgp` and `proton-srp` moved to the forks above
   (RUSTSEC-2026-0387).
+- **November 29, 2026 (issue #314):** Bridge `v3.27.2` (`3e9f85a`). Its
+  one code change adds the oo7 secret service to Bridge's Linux keychain
+  helper (`pkg/keychain/helper_linux.go`, BRIDGE-699), which Zmail does not
+  port (Zmail keeps its secrets through `zmail-security`). No ported file,
+  no SPKI pin and no ProtonMail module in `go.mod` changed; go-proton-api,
+  go-srp, gluon and gopenpgp stay where they were.

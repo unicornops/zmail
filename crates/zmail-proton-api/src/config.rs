@@ -2,7 +2,7 @@
 // 8a62023d3e38cb29749bcfc01bf44eafda6cec82
 // (https://github.com/ProtonMail/go-proton-api), and from proton-bridge
 // `internal/constants/host_default.go` and `internal/dialer/dialer_basic.go`
-// at v3.27.1 (43b9237786204a0215abfd4dcc51ee7bb92f52d4).
+// at v3.27.2 (3e9f85aa3c676a573b64b1d90829970ded26dbfa).
 // go-proton-api: Copyright (c) 2020 James Houlahan, Copyright (c) 2022
 // Proton AG, MIT License (crates/zmail-proton-api/LICENSE-MIT).
 // proton-bridge: Copyright (c) 2026 Proton AG, GPL-3.0-or-later, used under

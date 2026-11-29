@@ -3,8 +3,8 @@
 // (https://github.com/ProtonMail/go-proton-api), Copyright (c) 2020 James
 // Houlahan, Copyright (c) 2022 Proton AG, MIT License
 // (crates/zmail-proton-api/LICENSE-MIT); and from proton-bridge
-// `internal/hv/hv_default.go` and `internal/hv/hv.go` at v3.27.1
-// (43b9237786204a0215abfd4dcc51ee7bb92f52d4), Copyright (c) 2026 Proton AG,
+// `internal/hv/hv_default.go` and `internal/hv/hv.go` at v3.27.2
+// (3e9f85aa3c676a573b64b1d90829970ded26dbfa), Copyright (c) 2026 Proton AG,
 // GPL-3.0-or-later, used under GPL-3.0-only.
 // Modified by UnicornOps on 2026-10-20: rewritten in Rust. The verification
 // URL percent-encodes its parameters; Bridge inserts them as they are.

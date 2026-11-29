@@ -1,7 +1,7 @@
 // Ported from proton-bridge `internal/dialer/dialer_pinning.go`,
 // `internal/dialer/dialer_pinning_checker.go` and
-// `internal/dialer/dialer_pinning_checker_default.go` at v3.27.1
-// (43b9237786204a0215abfd4dcc51ee7bb92f52d4,
+// `internal/dialer/dialer_pinning_checker_default.go` at v3.27.2
+// (3e9f85aa3c676a573b64b1d90829970ded26dbfa,
 // https://github.com/ProtonMail/proton-bridge).
 // Copyright (c) 2026 Proton AG. Proton Mail Bridge is free software under the
 // GNU General Public License, version 3 or (at your option) any later
