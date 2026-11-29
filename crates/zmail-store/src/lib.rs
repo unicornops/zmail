@@ -51,6 +51,10 @@ mod remote_content;
 mod rotation;
 mod search;
 mod servers;
+#[cfg(test)]
+mod thread_changes_tests;
+#[cfg(test)]
+mod write_back_scale_tests;
 
 use connection::{StoreConnection, StoreToken};
 pub use encryption::{

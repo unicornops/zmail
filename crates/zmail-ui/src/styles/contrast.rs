@@ -315,6 +315,43 @@ mod tests {
     }
 
     #[test]
+    fn neutral_pills_keep_their_fill_on_a_hovered_row() {
+        // The thread-count pill is a neutral badge (`button_background`)
+        // on a message row, which takes `hover_background` under the
+        // pointer. With the two equal the pill lost its fill on a hovered
+        // row (#187); the light palette's gap is 1.13:1.
+        const MIN_FILL_STEP: f32 = 1.05;
+        let palettes = [
+            ("fallback dark", UiColors::fallback()),
+            (
+                "bundled dark",
+                UiColors::from_theme(&bundled(zmail_theme::bundled::DARK)),
+            ),
+            (
+                "bundled light",
+                UiColors::from_theme(&bundled(zmail_theme::bundled::LIGHT)),
+            ),
+        ];
+        for (name, c) in palettes {
+            for (state, row) in [
+                ("hovered", c.hover_background),
+                ("resting", c.surface),
+                ("selected", c.selected_background),
+            ] {
+                let step = contrast_ratio(c.button_background, row);
+                assert!(
+                    step >= MIN_FILL_STEP,
+                    "{name}: pill #{:06X} on a {state} row #{row:06X} is {step:.3}:1",
+                    c.button_background
+                );
+            }
+            // Hovering a row still shows.
+            let hover = contrast_ratio(c.hover_background, c.surface);
+            assert!(hover > 1.0, "{name}: hover is {hover:.3}:1 on the row");
+        }
+    }
+
+    #[test]
     fn danger_text_reaches_aa_and_bundled_themes_keep_their_red() {
         // The bundled themes already pass: their danger colour is used as
         // it is.

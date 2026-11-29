@@ -298,6 +298,59 @@ mod tests {
     }
 
     #[test]
+    fn jmap_folder_searches_name_the_folders_mailboxes() {
+        use zmail_core::MailboxRole;
+
+        let mailbox = |id: i64, name: &str, role: Option<MailboxRole>| MailboxSummary {
+            id,
+            account_id: 1,
+            name: name.to_owned(),
+            role,
+            delimiter: Some("/".to_owned()),
+            parent: None,
+            total_threads: 0,
+            unread_threads: 0,
+        };
+        let mailboxes = [
+            mailbox(1, "Inbox", Some(MailboxRole::Inbox)),
+            mailbox(2, "Archive", Some(MailboxRole::Archive)),
+            mailbox(3, "Clients/Invoices", None),
+        ];
+        let folder =
+            |selection: Option<MailboxSelection>| jmap_folder(selection.as_ref(), &mailboxes);
+        let names = |names: &[&str]| Some(names.iter().map(|name| (*name).to_owned()).collect());
+
+        // The whole account: no mailbox filter.
+        assert_eq!(folder(None), None);
+        assert_eq!(
+            folder(Some(MailboxSelection::Virtual(VirtualMailbox::Flagged))),
+            None
+        );
+        // One mailbox, by the name the mirror stores it under.
+        assert_eq!(
+            folder(Some(MailboxSelection::Mailbox {
+                account_id: 1,
+                mailbox_id: 3,
+            })),
+            names(&["Clients/Invoices"])
+        );
+        // A virtual folder: the account's mailbox with its role.
+        assert_eq!(
+            folder(Some(MailboxSelection::Virtual(VirtualMailbox::Unified(
+                MailboxRole::Inbox
+            )))),
+            names(&["Inbox"])
+        );
+        // A folder the account has none of: nothing to ask for.
+        assert_eq!(
+            folder(Some(MailboxSelection::Virtual(VirtualMailbox::Unified(
+                MailboxRole::Sent
+            )))),
+            names(&[])
+        );
+    }
+
+    #[test]
     fn in_clauses_choose_the_mailboxes() {
         use zmail_core::MailboxRole;
 

@@ -606,6 +606,101 @@ fn server_search_finds_jmap_mail_the_local_index_lacks() -> Result<()> {
     Ok(())
 }
 
+/// A search in one folder asks James for that folder's mail only
+/// (`inMailbox`), so the newest hits elsewhere in the account cannot use
+/// up the hits it takes (#187).
+#[test]
+#[ignore = "requires docker compose and the Phase 2b live mail harness"]
+fn a_folder_scoped_server_search_asks_jmap_for_the_folders_mail() -> Result<()> {
+    let _harness_lock = live_harness_lock();
+    let _harness = DockerMailHarness::start()?;
+    let store = Arc::new(LocalStore::open_ephemeral()?);
+    let account_id = store.insert_account(&jmap_account())?;
+    let secrets: Arc<dyn SecretStore> = InMemorySecretStore::shared();
+    secrets.set_account_secret(account_id, MAIL_HARNESS_JMAP_PASSWORD)?;
+    let runtime = BackgroundRuntime::start(2)?;
+    let sync_service = SyncService::new(runtime.handle().clone(), store.clone(), secrets);
+
+    // The word sits past the stored preview excerpt, so once the bodies
+    // are gone only the server can find it.
+    let body = format!(
+        "{} Only the end of the body names the sandpiperx.",
+        "Filler sentence that keeps the preview busy. ".repeat(20)
+    );
+    submit_harness_message("Folder search JMAP kept", &body)?;
+    submit_harness_message("Folder search JMAP archived", &body)?;
+    sync_until_subject(&sync_service, &store, account_id, "Folder search JMAP kept")?;
+    let archived = sync_until_subject(
+        &sync_service,
+        &store,
+        account_id,
+        "Folder search JMAP archived",
+    )?;
+    let mailbox = |name: &str| -> Result<i64> {
+        store
+            .list_mailboxes(account_id)?
+            .into_iter()
+            .find(|mailbox| mailbox.name.eq_ignore_ascii_case(name))
+            .map(|mailbox| mailbox.id)
+            .with_context(|| format!("the JMAP account has a mailbox named {name}"))
+    };
+    let (inbox, archive) = (mailbox("INBOX")?, mailbox("Archive")?);
+    store.move_thread(archived, archive)?;
+    sync_service.sync_account_and_wait(account_id)?;
+    ensure!(
+        store.list_pending_ops(account_id)?.is_empty(),
+        "the move was written back"
+    );
+    store.evict_account_blobs(account_id, 0)?;
+
+    let in_folder = |mailbox_id: i64| zmail_core::MailboxSelection::Mailbox {
+        account_id,
+        mailbox_id,
+    };
+    // James indexes new and moved mail asynchronously: search until the
+    // folder's one message is the server's one hit.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    for (mailbox_id, subject) in [
+        (archive, "Folder search JMAP archived"),
+        (inbox, "Folder search JMAP kept"),
+    ] {
+        let folder = in_folder(mailbox_id);
+        loop {
+            let report = runtime
+                .handle()
+                .block_on(sync_service.search_server_in_and_wait(
+                    account_id,
+                    Some(folder),
+                    "sandpiperx",
+                ))?;
+            assert!(report.searched, "{subject}: {report:?}");
+            let hits = store.search_threads_in(
+                &zmail_core::SearchScope::Folder(folder),
+                "sandpiperx",
+                10,
+            )?;
+            if report.hits == 1 && hits.len() == 1 {
+                assert_eq!(hits[0].subject, subject);
+                assert!(hits[0].from_server);
+                break;
+            }
+            // The other folder's message is never among the server's hits.
+            assert!(report.hits <= 1, "{subject}: {report:?}");
+            ensure!(
+                Instant::now() < deadline,
+                "the folder search did not find {subject:?} alone within 30s: {report:?}, {hits:?}"
+            );
+            thread::sleep(Duration::from_secs(1));
+        }
+    }
+    // The whole account has both.
+    let report = runtime
+        .handle()
+        .block_on(sync_service.search_server_and_wait(account_id, "sandpiperx"))?;
+    assert_eq!(report.hits, 2, "{report:?}");
+    Ok(())
+}
+
 /// Runs the server search until the store lists a hit (James indexes new
 /// mail asynchronously) and returns the hits.
 fn server_search_until_found(

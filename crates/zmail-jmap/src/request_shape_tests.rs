@@ -170,7 +170,7 @@ fn every_request_is_the_json_it_was() {
         "",
     ] {
         let query = zmail_core::search::SearchQuery::parse(search);
-        let filter = crate::search_filter(&query, &mailboxes, &now).expect("a filter");
+        let filter = crate::search_filter(&query, &mailboxes, None, &now).expect("a filter");
         pin(
             &format!("Email/query, the search {search:?}"),
             &wire(crate::search_query(ACCOUNT, filter, 40)),
@@ -178,8 +178,32 @@ fn every_request_is_the_json_it_was() {
     }
     let nowhere = zmail_core::search::SearchQuery::parse("in:nowhere");
     assert!(
-        crate::search_filter(&nowhere, &mailboxes, &now).is_none(),
+        crate::search_filter(&nowhere, &mailboxes, None, &now).is_none(),
         "a search in a mailbox the server does not have is not sent"
+    );
+    // A search scoped to a folder asks for the folder's mail (#187).
+    let folder = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>()
+    };
+    for (search, names) in [
+        ("budget", folder(&["Inbox"])),
+        ("budget -is:read", folder(&["Inbox", "Bulk"])),
+    ] {
+        let query = zmail_core::search::SearchQuery::parse(search);
+        let filter =
+            crate::search_filter(&query, &mailboxes, Some(&names), &now).expect("a filter");
+        pin(
+            &format!("Email/query, the search {search:?} in the folder {names:?}"),
+            &wire(crate::search_query(ACCOUNT, filter, 40)),
+        );
+    }
+    let query = zmail_core::search::SearchQuery::parse("budget");
+    assert!(
+        crate::search_filter(&query, &mailboxes, Some(&folder(&["Gone"])), &now).is_none(),
+        "a search in a folder the server does not have is not sent"
     );
 
     // The write-back queue.

@@ -847,3 +847,333 @@ fn a_started_draft_comes_from_the_chosen_identity_with_the_forwarded_files() {
             .is_err()
     );
 }
+
+/// A temporary store with one account whose Inbox holds `count` threads
+/// of two messages each (the first read, the second not), with Archive
+/// and Trash. Returns the store, the account, the Inbox, Archive and
+/// Trash, and the threads in list order.
+fn large_fixture(count: usize) -> (Arc<LocalStore>, i64, [i64; 3], Vec<i64>) {
+    let store = Arc::new(LocalStore::open_ephemeral().expect("store opens"));
+    let account_id = store
+        .create_demo_account(ProtocolKind::Imap)
+        .expect("account is created");
+    let threads = (0..count)
+        .map(|index| {
+            let day = 1 + index % 28;
+            let messages = vec![
+                message(
+                    &format!("{index}-1"),
+                    true,
+                    &format!("2026-02-{day:02}T09:00:00Z"),
+                ),
+                message(
+                    &format!("{index}-2"),
+                    false,
+                    &format!("2026-02-{day:02}T10:00:00Z"),
+                ),
+            ];
+            ThreadSnapshot {
+                remote_thread_id: format!("thread-{index}"),
+                subject: format!("Report {index}"),
+                participants: "Kai Santos".to_owned(),
+                preview: "Numbers attached".to_owned(),
+                is_flagged: false,
+                has_attachments: false,
+                unread_count: 1,
+                latest_message_at: messages[1].received_at.clone(),
+                messages,
+            }
+        })
+        .collect();
+    let mailbox = |name: &str, threads: Vec<ThreadSnapshot>| MailboxSnapshot {
+        name: name.to_owned(),
+        role: Some(name.to_lowercase()),
+        threads,
+        ..Default::default()
+    };
+    store
+        .replace_account_snapshot(
+            account_id,
+            &AccountSyncSnapshot {
+                checkpoint: "test".to_owned(),
+                detail: "test".to_owned(),
+                identities: None,
+                mailboxes: vec![
+                    mailbox("Inbox", threads),
+                    mailbox("Archive", Vec::new()),
+                    mailbox("Trash", Vec::new()),
+                ],
+            },
+        )
+        .expect("snapshot applies");
+    let role = |role: &str| {
+        store
+            .mailbox_id_by_role(account_id, role)
+            .expect("lookup")
+            .expect("the mailbox exists")
+    };
+    let mailboxes = [role("inbox"), role("archive"), role("trash")];
+    let thread_ids = store
+        .list_threads(mailboxes[0], 0..count)
+        .expect("threads load")
+        .into_iter()
+        .map(|thread| thread.id)
+        .collect::<Vec<_>>();
+    assert_eq!(thread_ids.len(), count);
+    (store, account_id, mailboxes, thread_ids)
+}
+
+/// Everything a change can touch: where each thread is and each of its
+/// messages' read and flag state, each mailbox's counts, and the queued
+/// write-back (in no particular order).
+fn store_state(store: &LocalStore, account_id: i64, thread_ids: &[i64]) -> String {
+    let mut text = String::new();
+    for &thread_id in thread_ids {
+        let state = store.thread_state(thread_id).expect("thread state loads");
+        text.push_str(&format!(
+            "{thread_id}: {:?}\n",
+            state.map(|state| (
+                state.mailbox_id,
+                state
+                    .messages
+                    .iter()
+                    .map(|message| (message.is_read, message.is_flagged))
+                    .collect::<Vec<_>>()
+            ))
+        ));
+    }
+    for mailbox in store.list_mailboxes(account_id).expect("mailboxes load") {
+        text.push_str(&format!(
+            "{}: {} threads, {} unread\n",
+            mailbox.name, mailbox.total_threads, mailbox.unread_threads
+        ));
+    }
+    let mut ops = store
+        .list_pending_ops(account_id)
+        .expect("ops load")
+        .into_iter()
+        .map(|op| {
+            format!(
+                "{:?} {} {} -> {:?}",
+                op.kind, op.remote_id, op.source_mailbox, op.target_mailbox
+            )
+        })
+        .collect::<Vec<_>>();
+    ops.sort_unstable();
+    text.push_str(&ops.join("\n"));
+    text
+}
+
+/// The events a change made, without its undo entry's, in order.
+fn thread_events(events: &[MailEvent]) -> Vec<MailEvent> {
+    events
+        .iter()
+        .filter(|event| {
+            !matches!(
+                event,
+                MailEvent::UndoRecorded { .. } | MailEvent::Undone { .. }
+            )
+        })
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn a_large_selection_changes_and_undoes_as_one_thread_at_a_time_would() {
+    // More conversations than the store writes in one transaction, so the
+    // change spans several (#187).
+    const COUNT: usize = 450;
+    let (batched, account_id, [_, archive_id, _], thread_ids) = large_fixture(COUNT);
+    let (single, single_account_id, _, single_ids) = large_fixture(COUNT);
+    assert_eq!(thread_ids, single_ids, "the two stores match");
+    let mut actions = MailActions::new(batched.clone());
+    let mut one_at_a_time = MailActions::new(single.clone());
+
+    type Step = fn(&mut MailActions, &[i64], i64, &mut Vec<MailEvent>);
+    let steps: [(&str, Step); 5] = [
+        ("flag", |actions, ids, _, events| {
+            actions
+                .set_threads_flagged(ids, true, &mut log(events))
+                .expect("flag works");
+        }),
+        ("mark read", |actions, ids, _, events| {
+            actions
+                .set_threads_read(ids, true, &mut log(events))
+                .expect("mark read works");
+        }),
+        ("archive", |actions, ids, _, events| {
+            actions
+                .archive_threads(ids, &mut log(events))
+                .expect("archive works");
+        }),
+        ("move", |actions, ids, to, events| {
+            actions
+                .move_threads(ids, to, &mut log(events))
+                .expect("move works");
+        }),
+        ("delete", |actions, ids, _, events| {
+            actions
+                .delete_threads(ids, &mut log(events))
+                .expect("delete works");
+        }),
+    ];
+    let inbox_id = batched
+        .mailbox_id_by_role(account_id, "inbox")
+        .expect("lookup")
+        .expect("inbox exists");
+    for (name, step) in steps {
+        // The move step moves the archived conversations back to the Inbox.
+        let to = if name == "move" { inbox_id } else { archive_id };
+        let mut events = Vec::new();
+        step(&mut actions, &thread_ids, to, &mut events);
+        let mut single_events = Vec::new();
+        for id in &single_ids {
+            step(&mut one_at_a_time, &[*id], to, &mut single_events);
+        }
+        assert_eq!(
+            store_state(&batched, account_id, &thread_ids),
+            store_state(&single, single_account_id, &single_ids),
+            "{name}"
+        );
+        assert_eq!(
+            thread_events(&events),
+            thread_events(&single_events),
+            "{name}"
+        );
+        assert_eq!(
+            recorded(&events).len(),
+            1,
+            "{name} is one undo entry: {:?}",
+            recorded(&events)
+        );
+    }
+    assert_eq!(
+        actions.last_undo().map(|entry| entry.label.as_str()),
+        Some("450 conversations moved to Trash")
+    );
+    assert_eq!(
+        actions.last_undo().map(|entry| entry.inverses.len()),
+        Some(COUNT)
+    );
+
+    // Undoing each change puts everything back as undoing it one
+    // conversation at a time would (the store calls an undo makes, made
+    // singly on the other store), and the moves undone before they synced
+    // leave nothing to write back.
+    for step in ["delete", "move", "archive", "mark read", "flag"] {
+        let mut events = Vec::new();
+        let entry = actions
+            .undo(&mut log(&mut events))
+            .expect("undo works")
+            .expect("there is a change to undo");
+        assert_eq!(entry.inverses.len(), COUNT, "{step}");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, MailEvent::Undone { .. }))
+                .count(),
+            1,
+            "{step}"
+        );
+        for inverse in &entry.inverses {
+            match inverse {
+                InverseOp::MoveThread {
+                    thread_id,
+                    to_mailbox_id,
+                } => {
+                    let here = single
+                        .thread_state(*thread_id)
+                        .expect("thread state loads")
+                        .expect("thread exists")
+                        .mailbox_id;
+                    if here != *to_mailbox_id {
+                        single
+                            .move_thread(*thread_id, *to_mailbox_id)
+                            .expect("move back");
+                    }
+                }
+                InverseOp::RestoreFlags {
+                    thread_id,
+                    messages,
+                } => single
+                    .restore_message_flag_states(*thread_id, messages)
+                    .expect("restore"),
+            }
+        }
+        assert_eq!(
+            store_state(&batched, account_id, &thread_ids),
+            store_state(&single, single_account_id, &single_ids),
+            "undoing {step}"
+        );
+    }
+    for &thread_id in &thread_ids {
+        let state = batched
+            .thread_state(thread_id)
+            .expect("thread state loads")
+            .expect("thread exists");
+        assert_eq!(state.mailbox_id, inbox_id);
+        assert_eq!(
+            state
+                .messages
+                .iter()
+                .map(|message| (message.is_read, message.is_flagged))
+                .collect::<Vec<_>>(),
+            [(true, false), (false, false)]
+        );
+    }
+    assert!(
+        !store_state(&batched, account_id, &thread_ids).contains("Move"),
+        "no move is left to write back"
+    );
+}
+
+#[test]
+#[ignore = "large-selection timing run; use --release"]
+fn large_selection_timings() {
+    let counts = std::env::var("ZMAIL_BULK_COUNTS")
+        .ok()
+        .map(|value| {
+            value
+                .split(',')
+                .filter_map(|count| count.trim().parse().ok())
+                .collect::<Vec<usize>>()
+        })
+        .unwrap_or_else(|| vec![1_000, 5_000]);
+    type Step = fn(&mut MailActions, &[i64]);
+    let steps: [(&str, Step); 7] = [
+        ("archive", |actions, ids| {
+            actions.archive_threads(ids, &mut ignore).expect("archive");
+        }),
+        ("undo archive", |actions, _| {
+            undo(actions).expect("undo");
+        }),
+        ("flag", |actions, ids| {
+            actions
+                .set_threads_flagged(ids, true, &mut ignore)
+                .expect("flag");
+        }),
+        ("undo flag", |actions, _| {
+            undo(actions).expect("undo");
+        }),
+        ("mark read", |actions, ids| {
+            actions
+                .set_threads_read(ids, true, &mut ignore)
+                .expect("mark read");
+        }),
+        ("delete", |actions, ids| {
+            actions.delete_threads(ids, &mut ignore).expect("delete");
+        }),
+        ("undo delete", |actions, _| {
+            undo(actions).expect("undo");
+        }),
+    ];
+    for count in counts {
+        let (store, _, _, ids) = large_fixture(count);
+        let mut actions = MailActions::new(store);
+        for (name, step) in steps {
+            let started = std::time::Instant::now();
+            step(&mut actions, &ids);
+            println!("{count} conversations, {name}: {:.1?}", started.elapsed());
+        }
+    }
+}

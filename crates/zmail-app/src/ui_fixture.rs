@@ -2085,8 +2085,13 @@ mod tests {
         states.sort_unstable();
         assert_eq!(
             states,
-            ["failed", "failed", "failed", "retrying", "sending"]
+            [
+                "failed", "failed", "failed", "queued", "retrying", "sending"
+            ]
         );
+        // Nothing is due, so the window's first outbox run sends nothing
+        // and the queued message stays "Waiting to send" (#187).
+        assert_eq!(store.claim_due_outbox_job(None)?, None);
         // The list opens with its first job selected: the interrupted
         // send, a failed row on the selection's accent fill (#407).
         let first = store

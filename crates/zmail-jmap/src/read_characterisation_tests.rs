@@ -190,6 +190,31 @@ impl Replay {
     }
 }
 
+/// Whether `email` is in the mailboxes an `Email/query` filter names:
+/// its `inMailbox` conditions, under `AND`, `OR` and `NOT`. `None` when
+/// the filter names none: the recorded answers hold no text or dates to
+/// match the other conditions with, so they do not narrow the replay.
+fn in_mailboxes(filter: &Value, email: &Value) -> Option<bool> {
+    let Some(operator) = filter["operator"].as_str() else {
+        let mailbox = filter["inMailbox"].as_str()?;
+        return Some(email["mailboxIds"][mailbox] == true);
+    };
+    let known = filter["conditions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|condition| in_mailboxes(condition, email))
+        .collect::<Vec<_>>();
+    if known.is_empty() {
+        return None;
+    }
+    match operator {
+        "AND" => Some(known.iter().all(|matched| *matched)),
+        "OR" => Some(known.iter().any(|matched| *matched)),
+        _ => Some(!known.iter().any(|matched| *matched)),
+    }
+}
+
 fn ids_of(list: &Value) -> Vec<String> {
     list.as_array()
         .into_iter()
@@ -320,6 +345,7 @@ fn answer(state: &State, name: &str, arguments: &Value) -> Result<Value, Value> 
                 .into_iter()
                 .flatten()
                 .filter(visible)
+                .filter(|email| in_mailboxes(&arguments["filter"], email).unwrap_or(true))
                 .map(|email| email["id"].clone())
                 .skip(position)
                 .take(limit)
@@ -582,13 +608,13 @@ async fn headers_search_and_moves_read_what_they_read_before() {
 
         let now = zmail_core::time::clock_at("2026-11-10T12:00:00Z").expect("a time");
         let query = zmail_core::search::SearchQuery::parse("report from:cy -is:unread");
-        let hits = search_emails(&target, "pw", &query, &now, 3)
+        let hits = search_emails(&target, "pw", &query, None, &now, 3)
             .await
             .expect("the search runs");
         writeln!(text, "hits: {hits:#?}").expect("writes");
         let nowhere = zmail_core::search::SearchQuery::parse("report in:nowhere");
         assert!(
-            search_emails(&target, "pw", &nowhere, &now, 3)
+            search_emails(&target, "pw", &nowhere, None, &now, 3)
                 .await
                 .expect("the search runs")
                 .is_empty()
@@ -633,6 +659,96 @@ async fn headers_search_and_moves_read_what_they_read_before() {
         writeln!(text, "moved to: {}", moved.unwrap_or_default()).expect("writes");
         assert_pinned(&format!("{server}.other.txt"), &text);
     }
+}
+
+/// A search scoped to a folder asks the server for that folder's mail
+/// only (`inMailbox`), so the newest hits elsewhere in the account no
+/// longer use up the hits it takes and leave none for the folder (#187).
+#[tokio::test]
+async fn a_folder_search_asks_for_the_folders_mail_only() {
+    let replay = Replay::start("shapes");
+    // The newest 250 matches are in the Inbox, three older ones in the
+    // Archive (the replay answers in this order).
+    let email = |id: String, mailbox: &str| json!({"id": id, "threadId": format!("t-{id}"), "mailboxIds": {mailbox: true}});
+    let list = (0..250)
+        .map(|index| email(format!("inbox-{index}"), "mb-inbox"))
+        .chain((0..3).map(|index| email(format!("archive-{index}"), "mb-archive")))
+        .collect::<Vec<_>>();
+    replay.with_state(|state| state.full["list"] = Value::Array(list));
+    let target = replay.target(None);
+    let now = zmail_core::time::clock_at("2026-11-10T12:00:00Z").expect("a time");
+    let query = zmail_core::search::SearchQuery::parse("report");
+    let ids = |hits: Vec<zmail_core::ServerHitRef>| {
+        hits.into_iter()
+            .map(|hit| hit.remote_id)
+            .collect::<Vec<_>>()
+    };
+    let last_filter = || {
+        replay.with_state(|state| {
+            state
+                .calls
+                .iter()
+                .rev()
+                .find(|call| call[0] == "Email/query")
+                .map(|call| call[1]["filter"].clone())
+        })
+    };
+
+    // Across the account, the 200 hits taken are all the Inbox's.
+    let account = search_emails(&target, "pw", &query, None, &now, 200)
+        .await
+        .expect("the search runs");
+    assert_eq!(account.len(), 200);
+    assert!(
+        account
+            .iter()
+            .all(|hit| hit.remote_id.starts_with("inbox-")),
+        "{account:?}"
+    );
+
+    // In the Archive, the server is asked for the Archive's mail.
+    let archive = ["Archive".to_owned()];
+    let found = search_emails(&target, "pw", &query, Some(&archive), &now, 200)
+        .await
+        .expect("the search runs");
+    assert_eq!(ids(found), ["archive-0", "archive-1", "archive-2"]);
+    assert_eq!(
+        last_filter(),
+        Some(json!({"operator": "AND", "conditions": [
+            {"operator": "OR", "conditions": [{"inMailbox": "mb-archive"}]},
+            {"text": "report"},
+        ]}))
+    );
+
+    // A folder of two mailboxes asks for both, in the server's order.
+    let both = ["Archive".to_owned(), "Inbox".to_owned()];
+    let found = search_emails(&target, "pw", &query, Some(&both), &now, 300)
+        .await
+        .expect("the search runs");
+    assert_eq!(found.len(), 253);
+    assert_eq!(
+        last_filter(),
+        Some(json!({"operator": "AND", "conditions": [
+            {"operator": "OR", "conditions": [
+                {"inMailbox": "mb-archive"}, {"inMailbox": "mb-inbox"},
+            ]},
+            {"text": "report"},
+        ]}))
+    );
+
+    // A folder the server has none of finds nothing, without asking.
+    let queries = replay.with_state(|state| state.calls.len());
+    let gone = ["Gone".to_owned()];
+    let found = search_emails(&target, "pw", &query, Some(&gone), &now, 200)
+        .await
+        .expect("the search runs");
+    assert!(found.is_empty());
+    assert!(
+        replay.with_state(|state| state.calls[queries..]
+            .iter()
+            .all(|call| call[0] != "Email/query")),
+        "no Email/query is sent"
+    );
 }
 
 /// What users are told when the server refuses a read or cannot be
@@ -696,7 +812,7 @@ async fn refused_reads_say_what_they_said_before() {
         let sync = replay.sync(None, &[]).await;
         let now = zmail_core::time::clock_at("2026-11-10T12:00:00Z").expect("a time");
         let query = zmail_core::search::SearchQuery::parse("report");
-        let search = search_emails(&target, "pw", &query, &now, 3).await;
+        let search = search_emails(&target, "pw", &query, None, &now, 3).await;
         let headers = fetch_message_headers(&target, "pw", &["e1".to_owned()]).await;
         let shown = |error: Option<anyhow::Error>| {
             error.map_or("ok".to_owned(), |error| {
