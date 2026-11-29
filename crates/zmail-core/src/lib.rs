@@ -1860,7 +1860,8 @@ pub struct IndexCandidate {
     pub message_id: i64,
     /// Server name of the mailbox holding the message.
     pub mailbox_name: String,
-    /// Stable remote id of the message within the mailbox (the IMAP UID).
+    /// Stable remote id of the message within the mailbox (the IMAP UID,
+    /// or the JMAP email id).
     pub remote_id: String,
 }
 

@@ -2,8 +2,9 @@
 //!
 //! IMAP syncs headers only, and bodies hydrate when a message is opened, so
 //! the full-text index starts out knowing only subjects, addresses and
-//! previews. The indexer fetches the missing bodies in the background so
-//! search finds mail that was never opened:
+//! previews. A JMAP sync delivers bodies, but the disk budget evicts the
+//! oldest and a server can leave some out. The indexer fetches the missing
+//! bodies in the background so search finds mail that was never opened:
 //!
 //! - **Newest first**, from the store's queue ([`LocalStore::index_candidates`]).
 //! - **Bounded by the disk budget.** After each batch the account is evicted
@@ -20,7 +21,11 @@
 //!   connection unless the user allows it ([`IndexingPreferences`]), where
 //!   the platform can tell (see [`crate::power`]).
 //!
-//! JMAP accounts are skipped: their sync already delivers bodies.
+//! IMAP accounts are read with `EXAMINE` and `BODY.PEEK[]`
+//! ([`zmail_imap::BodyIndexSession`]), JMAP accounts with `Email/get`
+//! ([`zmail_jmap::BodyIndexSession`]), both in the batches and within the
+//! limits above. Proton accounts are skipped: their sync downloads whole
+//! messages.
 //!
 //! [`IndexingPreferences`]: zmail_core::preferences::IndexingPreferences
 
@@ -91,7 +96,8 @@ pub fn index_pause_reason(
 }
 
 impl SyncService {
-    /// Starts the background indexer, once. It indexes every IMAP account,
+    /// Starts the background indexer, once. It indexes every IMAP and JMAP
+    /// account,
     /// re-runs after each successful sync and otherwise every few minutes.
     /// While another process syncs ([`SyncService::runs_sync`]), it starts
     /// only if this one takes the sync over.
@@ -184,7 +190,7 @@ impl SyncService {
     /// returns an empty report.
     async fn index_account_pass(&self, target: &SyncTarget) -> Result<IndexReport> {
         let mut report = IndexReport::default();
-        if target.protocol != ProtocolKind::Imap {
+        if !matches!(target.protocol, ProtocolKind::Imap | ProtocolKind::Jmap) {
             return Ok(report);
         }
         if !self
@@ -227,11 +233,19 @@ impl SyncService {
 
                 if session.is_none() {
                     let secret = self.connect_secret(target).await?;
-                    session = Some(zmail_imap::BodyIndexSession::connect(target, &secret).await?);
+                    session = Some(IndexSession::connect(target, &secret).await?);
                 }
                 let connection = session.as_mut().expect("the session was just opened");
-                let batch =
-                    index_batch(store, connection, &candidates, INDEX_MAX_MESSAGE_BYTES).await?;
+                let batch = match connection {
+                    IndexSession::Imap(connection) => {
+                        index_imap_batch(store, connection, &candidates, INDEX_MAX_MESSAGE_BYTES)
+                            .await?
+                    }
+                    IndexSession::Jmap(connection) => {
+                        index_jmap_batch(store, connection, &candidates, INDEX_MAX_MESSAGE_BYTES)
+                            .await?
+                    }
+                };
                 report.indexed += batch.indexed.len();
                 report.skipped += batch.skipped;
 
@@ -257,7 +271,35 @@ impl SyncService {
     }
 }
 
+/// The connection one indexing pass fetches bodies over.
+enum IndexSession {
+    Imap(Box<zmail_imap::BodyIndexSession>),
+    Jmap(Box<zmail_jmap::BodyIndexSession>),
+}
+
+impl IndexSession {
+    async fn connect(target: &SyncTarget, secret: &str) -> Result<Self> {
+        Ok(match target.protocol {
+            ProtocolKind::Jmap => Self::Jmap(Box::new(
+                zmail_jmap::BodyIndexSession::connect(target, secret).await?,
+            )),
+            _ => Self::Imap(Box::new(
+                zmail_imap::BodyIndexSession::connect(target, secret).await?,
+            )),
+        })
+    }
+
+    async fn logout(self) {
+        match self {
+            Self::Imap(session) => session.logout().await,
+            // JMAP holds no session on the server.
+            Self::Jmap(_) => {}
+        }
+    }
+}
+
 /// What one batch did.
+#[derive(Default)]
 struct BatchOutcome {
     /// Message ids whose bodies were stored.
     indexed: Vec<i64>,
@@ -265,17 +307,46 @@ struct BatchOutcome {
     skipped: usize,
 }
 
-/// Fetches and stores one batch of candidates, grouped by mailbox.
-async fn index_batch(
+impl BatchOutcome {
+    /// Stores a fetched body for `message_id`. A message with no text
+    /// part at all keeps no body, so it would be offered again and again:
+    /// its attachments and headers are stored and it is skipped for good.
+    fn store(
+        &mut self,
+        store: &LocalStore,
+        message_id: i64,
+        body: &zmail_core::HydratedBody,
+    ) -> Result<()> {
+        store.hydrate_message_body(message_id, body)?;
+        if body.body_text.is_none() && body.sanitized_html.is_none() {
+            store.record_body_fetch_failure(message_id, true)?;
+            self.skipped += 1;
+        } else {
+            self.indexed.push(message_id);
+        }
+        Ok(())
+    }
+
+    /// Records that no body came back for `message_id`. Oversized
+    /// messages stay lazy; anything else the server did not return
+    /// (expunged, unparseable) is retried a few times before it is
+    /// skipped.
+    fn missing(&mut self, store: &LocalStore, message_id: i64, oversized: bool) -> Result<()> {
+        store.record_body_fetch_failure(message_id, oversized)?;
+        self.skipped += 1;
+        Ok(())
+    }
+}
+
+/// Fetches and stores one batch of an IMAP account's candidates, grouped
+/// by mailbox.
+async fn index_imap_batch(
     store: &LocalStore,
     session: &mut zmail_imap::BodyIndexSession,
     candidates: &[zmail_core::IndexCandidate],
     max_message_bytes: u32,
 ) -> Result<BatchOutcome> {
-    let mut outcome = BatchOutcome {
-        indexed: Vec::new(),
-        skipped: 0,
-    };
+    let mut outcome = BatchOutcome::default();
     let mut by_mailbox: BTreeMap<&str, Vec<(u32, i64)>> = BTreeMap::new();
     for candidate in candidates {
         match candidate.remote_id.parse::<u32>() {
@@ -295,16 +366,41 @@ async fn index_batch(
         let fetched = session.fetch(mailbox, &uids, max_message_bytes).await?;
         let mut bodies = fetched.bodies.into_iter().collect::<BTreeMap<_, _>>();
         for (uid, message_id) in messages {
-            if let Some(body) = bodies.remove(&uid) {
-                store.hydrate_message_body(message_id, &body)?;
-                outcome.indexed.push(message_id);
-            } else {
-                // Oversized messages stay lazy; anything else the server
-                // did not return (expunged, unparseable) is retried a few
-                // times before it is skipped.
-                store.record_body_fetch_failure(message_id, fetched.oversized.contains(&uid))?;
-                outcome.skipped += 1;
+            match bodies.remove(&uid) {
+                Some(body) => outcome.store(store, message_id, &body)?,
+                None => outcome.missing(store, message_id, fetched.oversized.contains(&uid))?,
             }
+        }
+    }
+    Ok(outcome)
+}
+
+/// Fetches and stores one batch of a JMAP account's candidates. An email
+/// in several mailboxes (labels) is stored once per mailbox and fetched
+/// once.
+async fn index_jmap_batch(
+    store: &LocalStore,
+    session: &mut zmail_jmap::BodyIndexSession,
+    candidates: &[zmail_core::IndexCandidate],
+    max_message_bytes: u32,
+) -> Result<BatchOutcome> {
+    let mut outcome = BatchOutcome::default();
+    let mut ids: Vec<String> = Vec::new();
+    for candidate in candidates {
+        if !ids.contains(&candidate.remote_id) {
+            ids.push(candidate.remote_id.clone());
+        }
+    }
+    let fetched = session.fetch(&ids, max_message_bytes).await?;
+    let bodies = fetched.bodies.into_iter().collect::<BTreeMap<_, _>>();
+    for candidate in candidates {
+        match bodies.get(&candidate.remote_id) {
+            Some(body) => outcome.store(store, candidate.message_id, body)?,
+            None => outcome.missing(
+                store,
+                candidate.message_id,
+                fetched.oversized.contains(&candidate.remote_id),
+            )?,
         }
     }
     Ok(outcome)

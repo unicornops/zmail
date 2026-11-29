@@ -603,9 +603,11 @@ impl BodyIndexSession {
 /// caller's choice of mailboxes. Mailboxes are opened read-only.
 ///
 /// Plain `UID SEARCH` is used even when the server advertises `ESEARCH`:
-/// async-imap cannot parse `ESEARCH` responses (an unknown untagged
-/// response fails the stream), and every `ESEARCH` server still answers
-/// plain `SEARCH`. Non-ASCII text is sent as a UTF-8 literal, which needs
+/// async-imap 0.12 (imap-proto 0.17) cannot parse `ESEARCH` responses (an
+/// unknown untagged response fails the stream), and every `ESEARCH` server
+/// still answers plain `SEARCH`. A server answers with `ESEARCH` only when
+/// the command asks with `RETURN` (RFC 4731), which this never does; should
+/// one send it anyway, only this search's own connection fails. Non-ASCII text is sent as a UTF-8 literal, which needs
 /// non-synchronizing literals (`LITERAL+` or `LITERAL-`); without them the
 /// search fails rather than send text the server could misread.
 pub async fn search_messages(

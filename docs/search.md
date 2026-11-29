@@ -41,12 +41,17 @@ in the scope control. The `search` command searches one account.
 The desktop app indexes bodies in the background; `zmail-app index ID` runs
 one indexing pass for an account in the foreground and prints its progress.
 IMAP message bodies are fetched and indexed newest first, within the
-account's disk budget, and pause on battery power (which Zmail can tell
+account's disk budget, and so are JMAP bodies the budget evicted or the
+server left out (a JMAP sync otherwise brings bodies with the mail). Messages
+over 4 MiB are never downloaded in the background. Indexing pauses on battery power (which Zmail can tell
 only on Linux so far) unless Settings → Mail says to keep going; Settings → Mail also turns background indexing off (see
 [Features](./features.md#settings--mail)).
 Until every body is indexed, a search with free text also asks the server
 (IMAP `UID SEARCH`, JMAP `Email/query`); its extra hits are listed after the
-local ones and marked "found on server". The server search follows the
+local ones and marked "found on server". Text with letters outside ASCII
+reaches an IMAP server only when it offers `LITERAL+` or `LITERAL-`;
+otherwise that server search fails, says why, and the local results stay.
+The server search follows the
 scope: in folder scope IMAP searches only that folder's mailboxes, and a
 search across accounts asks each account's server separately, so one
 offline account does not stop the others' results. `zmail-app search --server ID QUERY`
