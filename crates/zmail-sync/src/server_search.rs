@@ -46,7 +46,8 @@ use zmail_core::{
 use crate::SyncService;
 
 /// Most hits taken from the server: per mailbox for IMAP and a JMAP
-/// folder search, otherwise per account for JMAP. The newest are kept.
+/// search in a folder or an `in:`'s mailboxes, otherwise per account for
+/// JMAP. The newest are kept.
 pub const SERVER_SEARCH_MAX_HITS: usize = 200;
 
 /// Shortest interval between two syncs started by server searches for the

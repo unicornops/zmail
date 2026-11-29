@@ -44,8 +44,8 @@
 {"methodCalls":[["Email/query",{"accountId":"a1","filter":{"conditions":[{"text":"budget"},{"from":"alice"},{"to":"bob"},{"subject":"plan"}],"operator":"AND"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
 # Email/query, the search "-is:unread is:read is:flagged has:attachment"
 {"methodCalls":[["Email/query",{"accountId":"a1","filter":{"conditions":[{"conditions":[{"notKeyword":"$seen"}],"operator":"NOT"},{"hasKeyword":"$seen"},{"hasKeyword":"$flagged"},{"hasAttachment":true}],"operator":"AND"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
-# Email/query, the search "in:inbox -in:spam -in:nowhere"
-{"methodCalls":[["Email/query",{"accountId":"a1","filter":{"conditions":[{"conditions":[{"inMailbox":"mb-inbox"}],"operator":"OR"},{"conditions":[{"conditions":[{"inMailbox":"mb-junk"}],"operator":"OR"}],"operator":"NOT"}],"operator":"AND"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
+# Email/query, the search "budget in:inbox -in:spam -in:nowhere"
+{"methodCalls":[["Email/query",{"accountId":"a1","filter":{"conditions":[{"text":"budget"}],"operator":"AND"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
 # Email/query, the search "after:2026-06-01 before:2026-06-10 -after:2025-01-01"
 {"methodCalls":[["Email/query",{"accountId":"a1","filter":{"conditions":[{"after":"2026-06-01T00:00:00Z"},{"before":"2026-06-10T00:00:00Z"},{"conditions":[{"after":"2025-01-01T00:00:00Z"}],"operator":"NOT"}],"operator":"AND"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
 # Email/query, the search "\"exact phrase\" -budget"
@@ -60,6 +60,14 @@
 {"methodCalls":[["Email/query",{"accountId":"a1","filter":{"inMailbox":"mb-inbox","notKeyword":"$seen","text":"budget"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
 # Email/query, the search "budget is:unread" in the folder ["Inbox", "Bulk"], mailbox 1
 {"methodCalls":[["Email/query",{"accountId":"a1","filter":{"inMailbox":"mb-junk","notKeyword":"$seen","text":"budget"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
+# Email/query, the search "budget -in:spam" in the folder ["Inbox", "Bulk"], mailbox 0
+{"methodCalls":[["Email/query",{"accountId":"a1","filter":{"inMailbox":"mb-inbox","text":"budget"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
+# Email/query, the search "budget in:spam", mailbox 0
+{"methodCalls":[["Email/query",{"accountId":"a1","filter":{"inMailbox":"mb-junk","text":"budget"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
+# Email/query, the search "budget in:spam" in the folder ["Inbox"], mailbox 0
+{"methodCalls":[["Email/query",{"accountId":"a1","filter":{"inMailbox":"mb-junk","text":"budget"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
+# Email/query, the search "budget is:read in:inbox -in:spam", mailbox 0
+{"methodCalls":[["Email/query",{"accountId":"a1","filter":{"hasKeyword":"$seen","inMailbox":"mb-inbox","text":"budget"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
 # Email/set, setting $seen
 {"methodCalls":[["Email/set",{"accountId":"a1","update":{"e1":{"keywords/$seen":true}}},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
 # Email/set, clearing $seen
