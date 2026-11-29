@@ -203,3 +203,53 @@ fn the_preview_pane_shows_the_warning_without_the_key() {
     assert!(screen.contains("! Possible impersonation"), "{screen}");
     assert!(!screen.contains("Looks safe: hide"), "{screen}");
 }
+
+#[test]
+fn a_failed_sender_check_is_warned_about_with_its_evidence() {
+    // The user's server says DMARC failed; the server name it gives is
+    // filtered like everything else from mail.
+    let store = Arc::new(LocalStore::open_ephemeral().expect("the store opens"));
+    let work = account(&store, "Work", "me@work.example");
+    let mut failed = thread(
+        "bank",
+        "Your statement",
+        false,
+        &[text_mail(
+            "Bank <alerts@bank.example>",
+            10,
+            false,
+            "Your statement is ready.",
+        )],
+    );
+    failed.messages[0].headers.authentication_results = Some(
+        "\"mx.work\u{202e}.example\"; spf=fail smtp.mailfrom=evil.example; dmarc=fail header.from=bank.example"
+            .to_owned(),
+    );
+    store
+        .replace_account_snapshot(
+            work,
+            &AccountSyncSnapshot {
+                checkpoint: "test:1".to_owned(),
+                detail: "Up to date".to_owned(),
+                identities: None,
+                mailboxes: vec![mailbox("INBOX", Some("inbox"), vec![failed])],
+            },
+        )
+        .expect("the mail is stored");
+    store
+        .update_ui_preferences(|preferences| preferences.sender_warnings = SenderWarnings::Fewer)
+        .expect("the preferences save");
+    let mut app = app_with(store, environment());
+    open(&mut app, 0, 160, 48);
+    let buffer = draw(&mut app, 160, 48);
+    assert_printable(&buffer);
+    let screen = text_of(&buffer);
+    assert!(
+        screen.contains(
+            "! Sender check failed: Your mail server could not confirm that this message is from bank.example."
+        ),
+        "{screen}"
+    );
+    assert!(screen.contains("Sender checks: SPF fail, DMARC fail"), "{screen}");
+    assert!(screen.contains("Checked by: mx.work.example"), "{screen}");
+}

@@ -27,7 +27,9 @@ use zmail_core::{
     preferences::SenderWarnings,
 };
 
-use crate::sender_safety::{SafetyTier, SenderSafetyReport, analyze_sender_identity};
+use crate::sender_safety::{
+    SafetyTier, SenderSafetyReport, analyze_message_sender, analyze_sender_identity,
+};
 
 /// Whether `message`'s sender warrants a warning above Info (a look-alike
 /// domain, or a Reply-To elsewhere), whatever the warning level setting
@@ -36,6 +38,14 @@ pub fn sender_is_suspect(message: &ThreadMessage) -> bool {
     analyze_sender_identity(&message.sender, message.reply_to.as_deref())
         .tier()
         .is_some_and(|tier| tier > SafetyTier::Info)
+}
+
+/// Whether the user's mail server confirmed that `message` comes from its
+/// From domain ([`crate::authentication_results::sender_confirmed`]):
+/// what "Always load remote content for this sender" needs.
+pub fn sender_confirmed(message: &ThreadMessage) -> bool {
+    let _ = message;
+    false
 }
 
 /// What a sender-safety banner says: its tier, title, sentence and the
@@ -203,6 +213,96 @@ mod tests {
     fn warning(from: &str, reply_to: Option<&str>) -> Option<SenderWarning> {
         let report = analyze_sender_identity(from, reply_to);
         describe(&report, from, reply_to)
+    }
+
+    fn checked_warning(
+        from: &str,
+        reply_to: Option<&str>,
+        authentication_results: &str,
+    ) -> Option<SenderWarning> {
+        let report = analyze_message_sender(from, reply_to, Some(authentication_results));
+        describe(&report, from, reply_to)
+    }
+
+    #[test]
+    fn a_dmarc_fail_is_a_caution_banner_with_the_checks_as_evidence() {
+        let warning = checked_warning(
+            "Bank <alerts@bank.example>",
+            None,
+            "mx.example.net; spf=fail smtp.mailfrom=x@evil.example; dkim=none; dmarc=fail header.from=bank.example",
+        )
+        .expect("the failed check is shown");
+        assert_eq!(warning.tier, SafetyTier::Caution);
+        assert_eq!(warning.title, "Sender check failed");
+        assert_eq!(
+            warning.message,
+            "Your mail server could not confirm that this message is from bank.example."
+        );
+        assert_eq!(
+            warning.details,
+            vec![
+                ("From", "alerts@bank.example".to_owned()),
+                ("Sender checks", "SPF fail, DKIM none, DMARC fail".to_owned()),
+                ("Checked by", "mx.example.net".to_owned()),
+            ]
+        );
+        // Caution always shows.
+        assert!(shows(warning.tier, SenderWarnings::Fewer));
+    }
+
+    #[test]
+    fn the_checks_join_the_evidence_of_other_warnings() {
+        let warning = checked_warning(
+            "PayPal <service@paypa1.com>",
+            None,
+            "mx.example.net; dkim=pass header.d=paypa1.com; dmarc=pass header.from=paypa1.com",
+        )
+        .expect("a lookalike is flagged");
+        assert_eq!(warning.tier, SafetyTier::Danger);
+        assert_eq!(warning.title, "Possible impersonation");
+        assert_eq!(
+            &warning.details[warning.details.len() - 2..],
+            &[
+                ("Sender checks", "DKIM pass, DMARC pass".to_owned()),
+                ("Checked by", "mx.example.net".to_owned()),
+            ]
+        );
+
+        // The failed check names the banner over a Reply-To elsewhere.
+        let warning = checked_warning(
+            "Billing <billing@example.com>",
+            Some("collect@evil.example"),
+            "mx.example.net; dmarc=fail header.from=example.com",
+        )
+        .expect("flagged");
+        assert_eq!(warning.title, "Sender check failed");
+        assert!(
+            warning
+                .details
+                .contains(&("Replies go to (Reply-To)", "collect@evil.example".to_owned()))
+        );
+
+        // A pass alone shows no banner; an unreadable field changes nothing.
+        assert_eq!(
+            checked_warning(
+                "Kai <kai@example.com>",
+                None,
+                "mx.example.net; dmarc=pass header.from=example.com"
+            ),
+            None
+        );
+        assert_eq!(
+            checked_warning(
+                "Kai <kai@example.com>",
+                Some("collect@evil.example"),
+                "mx.example.net; dmarc=fail ("
+            ),
+            warning_without_checks("Kai <kai@example.com>", Some("collect@evil.example"))
+        );
+    }
+
+    fn warning_without_checks(from: &str, reply_to: Option<&str>) -> Option<SenderWarning> {
+        warning(from, reply_to)
     }
 
     #[test]

@@ -5735,6 +5735,7 @@ fn headers_from_row(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<M
             })
             .unwrap_or_default(),
         captured: row.get(first + 5)?,
+        authentication_results: None,
     })
 }
 
@@ -10605,6 +10606,11 @@ mod tests {
         let mut snapshot = merge_test_snapshot("News", "News", "thread-news", "message-news", None);
         snapshot.mailboxes[0].threads[0].messages[0].sender =
             "Example News <News@Example.TEST>".to_owned();
+        // The choice applies to mail the user's server confirms is theirs.
+        snapshot.mailboxes[0].threads[0].messages[0]
+            .headers
+            .authentication_results =
+            Some("mx.work.example; dmarc=pass header.from=example.test".to_owned());
         store
             .replace_account_snapshot(account_id, &snapshot)
             .expect("snapshot should apply");
@@ -12833,7 +12839,127 @@ mod tests {
             references: vec!["root@example.com".to_owned(), "mid@example.com".to_owned()],
             cc: "Ada <ada@example.com>, bo@example.com".to_owned(),
             delivered_to: vec!["me+lists@work.example".to_owned()],
+            authentication_results: Some(
+                "mx.work.example;\r\n dmarc=pass header.from=example.com".to_owned(),
+            ),
         }
+    }
+
+    #[test]
+    fn authentication_results_are_stored_and_replaced_with_the_headers() {
+        let store = LocalStore::open_ephemeral().expect("store should open");
+        let account_id = store
+            .create_demo_account(ProtocolKind::Imap)
+            .expect("account should be created");
+        let snapshot = merge_test_snapshot("Auth", "Body", "thread-auth", "message-auth", None);
+        store
+            .replace_account_snapshot(account_id, &snapshot)
+            .expect("snapshot should apply");
+        let thread_id = store
+            .list_threads(mailbox_id_by_name(&store, account_id, "Inbox"), 0..10)
+            .expect("threads should load")[0]
+            .id;
+        let stored = |store: &LocalStore| {
+            store
+                .thread_view(thread_id)
+                .expect("the thread view should load")
+                .expect("the thread view should exist")
+                .messages[0]
+                .clone()
+        };
+        let message = stored(&store);
+        assert_eq!(message.headers.authentication_results, None);
+        let mut headers = message.headers.clone();
+        headers.captured = true;
+        headers.authentication_results =
+            Some("mx.work.example; dmarc=fail header.from=example.com".to_owned());
+        assert!(
+            store
+                .set_message_headers(message.id, &headers)
+                .expect("the headers store")
+        );
+        assert_eq!(
+            stored(&store).headers.authentication_results.as_deref(),
+            Some("mx.work.example; dmarc=fail header.from=example.com")
+        );
+        // Headers read again without the field take it away.
+        headers.authentication_results = None;
+        store
+            .set_message_headers(message.id, &headers)
+            .expect("the headers store");
+        assert_eq!(stored(&store).headers.authentication_results, None);
+    }
+
+    #[test]
+    fn always_loading_remote_content_needs_a_confirmed_sender() {
+        // Four messages from an always-allowed sender: only the one whose
+        // trusted Authentication-Results confirms the From domain loads.
+        let store = LocalStore::open_ephemeral().expect("store should open");
+        let account_id = store
+            .create_demo_account(ProtocolKind::Imap)
+            .expect("account should be created");
+        let mut snapshot = merge_test_snapshot("News", "News", "thread-news", "message-0", None);
+        let template = snapshot.mailboxes[0].threads[0].messages[0].clone();
+        let fields = [
+            Some("mx.work.example; dmarc=pass header.from=example.test"),
+            None,
+            Some("mx.work.example; dmarc=fail header.from=example.test"),
+            Some("mx.work.example; dmarc=pass header.from=other.example"),
+            Some("mx.work.example; dmarc=pass (unclosed header.from=example.test"),
+        ];
+        snapshot.mailboxes[0].threads[0].messages = fields
+            .iter()
+            .enumerate()
+            .map(|(index, field)| {
+                let mut message = template.clone();
+                message.remote_id = format!("message-{index}");
+                message.received_at = format!("2026-03-21T09:1{index}:00Z");
+                message.sender = "Example News <news@example.test>".to_owned();
+                message.headers.captured = true;
+                message.headers.authentication_results = field.map(str::to_owned);
+                message
+            })
+            .collect();
+        store
+            .replace_account_snapshot(account_id, &snapshot)
+            .expect("snapshot should apply");
+        let thread_id = store
+            .list_threads(mailbox_id_by_name(&store, account_id, "Inbox"), 0..10)
+            .expect("threads should load")[0]
+            .id;
+        let messages = || {
+            store
+                .thread_view(thread_id)
+                .expect("the thread view should load")
+                .expect("the thread view should exist")
+                .messages
+        };
+        let first = messages()[0].id;
+        store
+            .set_remote_content_for_message_sender(first, true)
+            .expect("the choice stores");
+        let allowed: Vec<bool> = messages()
+            .iter()
+            .map(|message| message.remote_content_sender_allowed)
+            .collect();
+        assert_eq!(allowed, [true, false, false, false, false]);
+        let rendered: Vec<bool> = messages()
+            .iter()
+            .map(|message| {
+                store
+                    .message_render_parts(message.id)
+                    .expect("the render parts load")
+                    .expect("the message exists")
+                    .remote_content_sender_allowed
+            })
+            .collect();
+        assert_eq!(rendered, [true, false, false, false, false]);
+        // The choice itself is still stored for the sender.
+        assert!(
+            store
+                .remote_content_allowed_for_sender(account_id, "news@example.test")
+                .expect("the choice loads")
+        );
     }
 
     #[test]

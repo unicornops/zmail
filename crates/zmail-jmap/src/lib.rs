@@ -1961,6 +1961,7 @@ fn email_headers(email: &EmailRecord) -> MessageHeaders {
             value => value,
         },
         delivered_to,
+        authentication_results: None,
     }
 }
 
@@ -2776,10 +2777,19 @@ mod tests {
             ],
             "header:Delivered-To:all": ["me+lists@work.example", " <ME+lists@work.example>"],
             "header:X-Original-To:all": ["alias@work.example"],
+            "header:Authentication-Results:all": [
+                " mx.example.net; dmarc=fail header.from=example.test",
+                " mx.example.net; dmarc=pass header.from=example.test"
+            ],
         }))
         .expect("the Email/get fixture should deserialize");
         let headers = super::email_headers(&email);
         assert!(headers.captured);
+        // The topmost field only: the receiving server's.
+        assert_eq!(
+            headers.authentication_results.as_deref(),
+            Some("mx.example.net; dmarc=fail header.from=example.test")
+        );
         assert_eq!(headers.message_id.as_deref(), Some("reply-2@example.test"));
         assert_eq!(headers.in_reply_to, ["reply-1@example.test"]);
         assert_eq!(
@@ -2800,6 +2810,7 @@ mod tests {
         assert!(bare.captured);
         assert_eq!(bare.message_id, None);
         assert!(bare.cc.is_empty() && bare.delivered_to.is_empty());
+        assert_eq!(bare.authentication_results, None);
 
         // The property names sent to the server.
         let names = super::header_properties()
@@ -2814,7 +2825,8 @@ mod tests {
                 "references",
                 "cc",
                 "header:Delivered-To:all",
-                "header:X-Original-To:all"
+                "header:X-Original-To:all",
+                "header:Authentication-Results:all"
             ]
         );
     }

@@ -315,6 +315,9 @@ fn metadata_headers(meta: &MessageMetadata, identity_email: &str) -> MessageHead
         references: Vec::new(),
         cc: format_addresses(&meta.cc_list),
         delivered_to: vec![identity_email.to_owned()],
+        // Proton mail has no result from a server the user's account
+        // names (see `hydrate::settle_headers`).
+        authentication_results: None,
     }
 }
 

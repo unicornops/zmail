@@ -217,8 +217,13 @@ fn banner_thread() -> ThreadSnapshot {
             is_flagged: false,
             received_at: at,
             attachments: Vec::new(),
+            // Confirmed by the user's server, so Always for this sender
+            // is offered.
             headers: zmail_core::MessageHeaders {
                 captured: true,
+                authentication_results: Some(
+                    "mx.example.test; dmarc=pass header.from=example.test".to_owned(),
+                ),
                 ..Default::default()
             },
         }],

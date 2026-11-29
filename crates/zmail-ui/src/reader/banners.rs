@@ -114,6 +114,24 @@ pub(crate) fn remote_content_state(
     })
 }
 
+/// The sentence on `message`'s remote-content notice in `state`.
+pub(crate) fn remote_content_notice(message: &ThreadMessage, state: RemoteContentState) -> String {
+    match state {
+        RemoteContentState::Blocked => {
+            "Remote content is blocked in this message to protect your privacy.".to_owned()
+        }
+        RemoteContentState::AllowedForMessage => {
+            "Remote content is allowed in this message until Zmail quits.".to_owned()
+        }
+        RemoteContentState::AllowedForSender => {
+            let address = sender_identity(&message.sender)
+                .1
+                .unwrap_or_else(|| sender_identity(&message.sender).0);
+            format!("Remote content from {address} is always allowed.")
+        }
+    }
+}
+
 fn remote_content_banner(message: &ThreadMessage, remote_allowed: bool) -> Option<Banner> {
     let state = remote_content_state(message, remote_allowed)?;
     let message_id = message.id;

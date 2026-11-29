@@ -68,7 +68,7 @@ pub async fn fetch_message_bodies(
                     &blobs,
                 )
                 .unwrap_or_else(undecryptable_body);
-                drop_own_reference(&mut body.headers, &id);
+                settle_headers(&mut body.headers, &id);
                 (id, body)
             })
             .collect()
@@ -150,6 +150,13 @@ async fn download_within(
         downloaded.push((message, attachments));
     }
     Ok(downloaded)
+}
+
+/// The headers of a rebuilt Proton message as the store keeps them:
+/// without the message's own internal id in References
+/// ([`drop_own_reference`]) and without `Authentication-Results`.
+fn settle_headers(headers: &mut MessageHeaders, message_id: &str) {
+    drop_own_reference(headers, message_id);
 }
 
 /// Bridge adds the message's own internal ID to the References it builds
@@ -330,6 +337,23 @@ mod tests {
             headers.references,
             ["root@example.com", "other@protonmail.internalid"]
         );
+    }
+
+    #[test]
+    fn a_rebuilt_message_keeps_no_authentication_results() {
+        // Proton's header carries fields of Proton's servers, or the
+        // sender's own; none was added by a server the user's account
+        // names, so no result is shown rather than a borrowed one.
+        let mut headers = MessageHeaders {
+            captured: true,
+            authentication_results: Some(
+                "mail.protonmail.ch; dmarc=pass header.from=example.com".to_owned(),
+            ),
+            ..MessageHeaders::default()
+        };
+        settle_headers(&mut headers, "msg-1");
+        assert_eq!(headers.authentication_results, None);
+        assert!(headers.captured);
     }
 
     #[test]

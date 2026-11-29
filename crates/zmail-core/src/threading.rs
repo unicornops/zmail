@@ -28,6 +28,36 @@ pub struct MessageHeaders {
     /// message was delivered to, which may be an alias the To and Cc
     /// headers do not name.
     pub delivered_to: Vec<String>,
+    /// The value of the message's topmost `Authentication-Results` header
+    /// field (RFC 8601), as written: the one the receiving server added
+    /// when it accepted the message, kept by
+    /// [`topmost_authentication_results`]. `None` when the message has
+    /// none, when the topmost is too long to keep, and for Proton mail,
+    /// whose header says nothing the user's own server checked. Only
+    /// `zmail_security::authentication_results` reads it.
+    pub authentication_results: Option<String>,
+}
+
+/// The longest `Authentication-Results` value Zmail keeps or reads (16
+/// KiB). A receiving server's is a few hundred bytes; a longer one is
+/// dropped whole rather than cut, since a cut could leave out a failed
+/// check.
+pub const MAX_AUTHENTICATION_RESULTS_LEN: usize = 16 * 1024;
+
+/// The `Authentication-Results` value Zmail keeps from a message's
+/// fields of that name, given in the order the message has them (topmost
+/// first): the first, trimmed, which the user's receiving server
+/// prepended on delivery. A sender can write fields of their own, but
+/// they sit below it.
+///
+/// Later fields are never used, even when the first is empty or longer
+/// than [`MAX_AUTHENTICATION_RESULTS_LEN`] (then nothing is kept): falling
+/// back to the next would hand the choice to the sender.
+pub fn topmost_authentication_results<S: AsRef<str>>(
+    values: impl IntoIterator<Item = S>,
+) -> Option<String> {
+    let _ = values;
+    None
 }
 
 /// How many ids a reply's References keeps: the conversation's first
@@ -203,6 +233,38 @@ pub fn format_message_ids<S: AsRef<str>>(ids: &[S]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_the_topmost_authentication_results_is_kept() {
+        use super::{MAX_AUTHENTICATION_RESULTS_LEN, topmost_authentication_results};
+
+        assert_eq!(
+            topmost_authentication_results([
+                " mx.example.net;\r\n dmarc=fail header.from=bank.example\r\n",
+                "mx.example.net; dmarc=pass header.from=bank.example",
+            ]),
+            Some("mx.example.net;\r\n dmarc=fail header.from=bank.example".to_owned())
+        );
+        assert_eq!(topmost_authentication_results(Vec::<String>::new()), None);
+        // An unusable topmost field is never replaced by the sender's.
+        assert_eq!(
+            topmost_authentication_results(["  ", "evil.example; dmarc=pass"]),
+            None
+        );
+        let long = format!(
+            "mx.example.net; dkim=pass header.d={}",
+            "a".repeat(MAX_AUTHENTICATION_RESULTS_LEN)
+        );
+        assert_eq!(
+            topmost_authentication_results([long.as_str(), "evil.example; dmarc=pass"]),
+            None
+        );
+        let longest = "a".repeat(MAX_AUTHENTICATION_RESULTS_LEN);
+        assert_eq!(
+            topmost_authentication_results([longest.as_str()]),
+            Some(longest.clone())
+        );
+    }
+
     use super::{
         DraftParent, DraftThreading, MAX_REFERENCES, MessageHeaders, ReplyAction, bare_message_id,
         format_message_ids, parse_message_ids, reply_ids,

@@ -453,6 +453,7 @@ pub fn message_headers(message: &mail_parser::Message<'_>) -> MessageHeaders {
         references: message_ids(message.references()),
         cc: collect_addresses(message.cc()).join(", "),
         delivered_to,
+        authentication_results: None,
     }
 }
 
@@ -2604,6 +2605,34 @@ mod tests {
         assert!(headers.captured);
         assert_eq!(headers.message_id, None);
         assert!(headers.references.is_empty() && headers.cc.is_empty());
+    }
+
+    #[test]
+    fn only_the_topmost_authentication_results_is_kept() {
+        // The receiving server's field is on top; the sender's own one
+        // below it, and ARC's copy, are not kept.
+        let raw = concat!(
+            "ARC-Authentication-Results: i=1; mx.example.net; dmarc=pass header.from=bank.example\r\n",
+            "Authentication-Results: mx.example.net;\r\n",
+            " spf=fail smtp.mailfrom=evil.example;\r\n",
+            " dmarc=fail header.from=bank.example\r\n",
+            "Received: from evil.example by mx.example.net\r\n",
+            "Authentication-Results: mx.example.net; dmarc=pass header.from=bank.example\r\n",
+            "From: Bank <alerts@bank.example>\r\n",
+            "Subject: hi\r\n",
+            "\r\n",
+        );
+        let message = mail_parser::MessageParser::default()
+            .parse(raw.as_bytes())
+            .expect("parses");
+        assert_eq!(
+            message_headers(&message).authentication_results.as_deref(),
+            Some("mx.example.net;\r\n spf=fail smtp.mailfrom=evil.example;\r\n dmarc=fail header.from=bank.example")
+        );
+        let bare = mail_parser::MessageParser::default()
+            .parse(b"From: a@example.test\r\nSubject: hi\r\n\r\nbody".as_slice())
+            .expect("parses");
+        assert_eq!(message_headers(&bare).authentication_results, None);
     }
 
     fn hydrate_raw(raw: &str) -> (Option<String>, Option<String>, bool, String) {

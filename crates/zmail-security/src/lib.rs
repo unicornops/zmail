@@ -1,6 +1,7 @@
 //! Secret storage and security defaults for Zmail.
 
 pub mod attachment_safety;
+pub mod authentication_results;
 pub mod html;
 pub mod keychain;
 pub mod links;

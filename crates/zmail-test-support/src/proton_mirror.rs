@@ -168,6 +168,7 @@ fn place(position: usize, own_address: &str) -> Placed {
                 references: Vec::new(),
                 cc: String::new(),
                 delivered_to: vec![own_address.to_owned()],
+                authentication_results: None,
             },
         },
         conversation: conversation(position),

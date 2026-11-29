@@ -49,6 +49,23 @@ fn thread(id: &str, sender: &str, reply_to: Option<&str>, remote_content: bool) 
     }
 }
 
+/// `thread` with its messages confirmed by the user's mail server: a
+/// trusted `Authentication-Results` with a DMARC pass for `domain`.
+fn confirmed(mut thread: ThreadSnapshot, domain: &str) -> ThreadSnapshot {
+    with_checks(
+        &mut thread,
+        &format!("mx.example.test; spf=pass smtp.mailfrom={domain}; dmarc=pass header.from={domain}"),
+    );
+    thread
+}
+
+/// Sets every message's stored `Authentication-Results`.
+fn with_checks(thread: &mut ThreadSnapshot, field: &str) {
+    for message in &mut thread.messages {
+        message.headers.authentication_results = Some(field.to_owned());
+    }
+}
+
 fn seed(store: &LocalStore, thread: ThreadSnapshot) {
     let account_id = store.list_accounts().expect("the accounts load")[0].id;
     store
@@ -144,8 +161,13 @@ fn a_lookalike_sender_shows_a_danger_banner_until_looks_safe(cx: &mut TestAppCon
 
 #[gpui::test]
 fn remote_content_loads_per_message_or_always_for_the_sender(cx: &mut TestAppContext) {
-    let (view, cx, harness) =
-        open_thread(cx, thread("remote", "News <news@example.test>", None, true));
+    let (view, cx, harness) = open_thread(
+        cx,
+        confirmed(
+            thread("remote", "News <news@example.test>", None, true),
+            "example.test",
+        ),
+    );
     let (_, message_id) = only_thread(&harness);
     let remote_state = |cx: &mut VisualTestContext| {
         cx.read_entity(&view, |view, cx| {
@@ -193,8 +215,13 @@ fn remote_content_loads_per_message_or_always_for_the_sender(cx: &mut TestAppCon
 
 #[gpui::test]
 fn privacy_lists_always_allowed_senders_and_removes_them(cx: &mut TestAppContext) {
-    let (_view, cx, harness) =
-        open_thread(cx, thread("remote", "News <news@example.test>", None, true));
+    let (_view, cx, harness) = open_thread(
+        cx,
+        confirmed(
+            thread("remote", "News <news@example.test>", None, true),
+            "example.test",
+        ),
+    );
     let (_, message_id) = only_thread(&harness);
     let account_id = harness.store.list_accounts().expect("the accounts load")[0].id;
 
@@ -289,15 +316,111 @@ fn a_reply_to_elsewhere_is_not_trusted_for_remote_content(cx: &mut TestAppContex
 fn an_info_warning_still_offers_always_for_this_sender(cx: &mut TestAppContext) {
     let (_view, cx, harness) = open_thread(
         cx,
-        thread(
-            "info",
-            "Kai Santos <kai@example.test>",
-            Some("replies@news.example.test"),
-            true,
+        confirmed(
+            thread(
+                "info",
+                "Kai Santos <kai@example.test>",
+                Some("replies@news.example.test"),
+                true,
+            ),
+            "example.test",
         ),
     );
     let (_, message_id) = only_thread(&harness);
     assert!(drawn(format!("remote-content-always-{message_id}"), cx));
+}
+
+/// The remote-content state and notice of the reader's only message.
+fn remote_notice(view: &Entity<WorkspaceView>, cx: &mut VisualTestContext) -> (Option<&'static str>, String) {
+    cx.read_entity(view, |view, cx| {
+        let reader = view.reader.read(cx);
+        let state = reader.state();
+        let message = &state.thread.as_ref().expect("a thread").messages[0];
+        let allowed = state.remote_content_messages.contains(&message.id);
+        (
+            crate::reader::remote_content_state_for_test(message, allowed),
+            crate::reader::remote_content_notice_for_test(message, allowed).unwrap_or_default(),
+        )
+    })
+}
+
+#[gpui::test]
+fn an_unconfirmed_sender_is_never_always_allowed(cx: &mut TestAppContext) {
+    // No Authentication-Results, and the sender already always allowed
+    // (chosen on another message): this one stays blocked and says why,
+    // and Always for this sender is not offered.
+    let (view, cx, harness) = open_workspace_with(
+        cx,
+        Setup::Account,
+        |harness| InitialView::Thread(only_thread(harness).0),
+        move |store| {
+            seed(store, thread("unchecked", "News <news@example.test>", None, true));
+            let account_id = store.list_accounts().expect("the accounts load")[0].id;
+            let inbox = store
+                .mailbox_id_by_role(account_id, "inbox")
+                .expect("the lookup works")
+                .expect("an inbox");
+            let thread_id = store.list_threads(inbox, 0..10).expect("the threads load")[0].id;
+            let message_id = store
+                .thread_view(thread_id)
+                .expect("the thread loads")
+                .expect("the thread exists")
+                .messages[0]
+                .id;
+            store
+                .set_remote_content_for_message_sender(message_id, true)
+                .expect("the choice stores");
+        },
+    );
+    let (_, message_id) = only_thread(&harness);
+    assert_eq!(
+        remote_notice(&view, cx),
+        (
+            Some("blocked"),
+            "Remote content is blocked in this message to protect your privacy. The sender isn't confirmed, so it can be loaded for this message only.".to_owned()
+        )
+    );
+    assert!(drawn(format!("remote-content-load-{message_id}"), cx));
+    assert!(!drawn(format!("remote-content-always-{message_id}"), cx));
+    click_on(format!("remote-content-load-{message_id}"), cx);
+    assert_eq!(remote_notice(&view, cx).0, Some("message"));
+    assert!(!drawn(format!("remote-content-always-{message_id}"), cx));
+}
+
+#[gpui::test]
+fn a_confirmed_sender_gets_the_usual_notice(cx: &mut TestAppContext) {
+    let (view, cx, _harness) = open_thread(
+        cx,
+        confirmed(
+            thread("checked", "News <news@example.test>", None, true),
+            "example.test",
+        ),
+    );
+    assert_eq!(
+        remote_notice(&view, cx),
+        (
+            Some("blocked"),
+            "Remote content is blocked in this message to protect your privacy.".to_owned()
+        )
+    );
+}
+
+#[gpui::test]
+fn a_dmarc_fail_shows_a_caution_banner_even_with_fewer_warnings(cx: &mut TestAppContext) {
+    let mut failed = thread("dmarc", "Bank <alerts@bank.example>", None, true);
+    with_checks(
+        &mut failed,
+        "mx.example.test; spf=fail smtp.mailfrom=evil.example; dmarc=fail header.from=bank.example",
+    );
+    let (_view, cx, harness) = open_thread_at(cx, failed, SenderWarnings::Fewer);
+    let (_, message_id) = only_thread(&harness);
+    assert!(drawn(format!("sender-safety-{message_id}"), cx));
+    // A sender the server could not confirm is never always allowed,
+    // even after Looks safe.
+    assert!(!drawn(format!("remote-content-always-{message_id}"), cx));
+    click_on(format!("sender-safety-dismiss-{message_id}"), cx);
+    assert!(!drawn(format!("sender-safety-{message_id}"), cx));
+    assert!(!drawn(format!("remote-content-always-{message_id}"), cx));
 }
 
 #[gpui::test]
