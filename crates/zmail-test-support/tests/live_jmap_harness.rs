@@ -2432,7 +2432,9 @@ fn james_answers_the_read_calls_for_the_jmap_wire_fixtures() -> Result<()> {
         "cc",
         "header:Delivered-To:all",
         "header:X-Original-To:all",
-        "header:Authentication-Results:all"
+        "header:Authentication-Results:all",
+        "header:List-Unsubscribe:all",
+        "header:List-Unsubscribe-Post:all"
     ]);
     let state = james.raw("Email/get", serde_json::json!({"ids": []}))?;
     let since = state["methodResponses"][0][1]["state"].clone();

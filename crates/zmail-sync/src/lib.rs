@@ -49,6 +49,7 @@ mod indexer;
 mod indexer_tests;
 pub mod power;
 mod server_search;
+pub mod unsubscribe;
 
 pub use indexer::{INDEX_BATCH_SIZE, INDEX_MAX_MESSAGE_BYTES, IndexPause, IndexReport};
 pub use server_search::{SEARCH_SYNC_COOLDOWN, SERVER_SEARCH_MAX_HITS, ServerSearchReport};

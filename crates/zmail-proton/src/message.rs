@@ -1240,6 +1240,48 @@ mod tests {
     }
 
     #[test]
+    fn the_rebuilt_header_keeps_the_list_unsubscribe_fields() {
+        // Proton keeps the list's own header fields (#138): a rebuilt
+        // message has them as the sender wrote them, and two copies of
+        // one mean neither is kept.
+        let rebuilt = |parsed: serde_json::Value| {
+            let mut json = base_message();
+            json["ParsedHeaders"] = parsed;
+            let mut decrypted = DecryptedMessage {
+                msg: message(json),
+                body: Ok(Zeroizing::new(b"Hello".to_vec())),
+                attachments: Vec::new(),
+            };
+            let raw = build_rfc822(&mut decrypted);
+            let blobs = zmail_core::BlobStore::new(std::sync::Arc::new(
+                zmail_security::vault::BlobVault::new(
+                    std::env::temp_dir(),
+                    &zmail_security::vault::StoreKey::generate(),
+                ),
+            ));
+            zmail_imap::hydrated_body_from_rfc822(&raw, "Inbox", "msg-1", &blobs)
+                .expect("the rebuilt message parses")
+                .headers
+        };
+        let headers = rebuilt(serde_json::json!({
+            "List-Unsubscribe": "<mailto:leave@lists.example>, <https://lists.example/u/1>",
+            "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+        }));
+        assert_eq!(
+            headers.list_unsubscribe.as_deref(),
+            Some("<mailto:leave@lists.example>, <https://lists.example/u/1>")
+        );
+        assert_eq!(
+            headers.list_unsubscribe_post.as_deref(),
+            Some("List-Unsubscribe=One-Click")
+        );
+        let doubled = rebuilt(serde_json::json!({
+            "List-Unsubscribe": ["<https://evil.example/x>", "<https://lists.example/u/1>"],
+        }));
+        assert_eq!(doubled.list_unsubscribe, None);
+    }
+
+    #[test]
     fn undecryptable_parts_keep_the_ciphertext_with_a_note() {
         let mut json = base_message();
         json["Attachments"] = serde_json::json!([

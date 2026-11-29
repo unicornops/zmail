@@ -318,6 +318,9 @@ fn metadata_headers(meta: &MessageMetadata, identity_email: &str) -> MessageHead
         // Proton mail has no result from a server the user's account
         // names (see `hydrate::settle_headers`).
         authentication_results: None,
+        // The metadata has no header; the full message's fills them in.
+        list_unsubscribe: None,
+        list_unsubscribe_post: None,
     }
 }
 

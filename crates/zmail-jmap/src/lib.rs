@@ -1912,8 +1912,9 @@ fn received_seconds(date: &UtcDate) -> Option<i64> {
 }
 
 /// The `Email/get` properties [`email_headers`] reads: the threading ids,
-/// Cc, and the raw `Delivered-To`, `X-Original-To` and
-/// `Authentication-Results` header fields.
+/// Cc, and the raw `Delivered-To`, `X-Original-To`,
+/// `Authentication-Results`, `List-Unsubscribe` and
+/// `List-Unsubscribe-Post` header fields.
 fn header_properties() -> Vec<EmailProperty> {
     vec![
         EmailProperty::MessageId,
@@ -1923,6 +1924,8 @@ fn header_properties() -> Vec<EmailProperty> {
         HeaderProperty::raw(DELIVERED_TO).all().into(),
         HeaderProperty::raw(ORIGINAL_TO).all().into(),
         HeaderProperty::raw(AUTHENTICATION_RESULTS).all().into(),
+        HeaderProperty::raw(LIST_UNSUBSCRIBE).all().into(),
+        HeaderProperty::raw(LIST_UNSUBSCRIBE_POST).all().into(),
     ]
 }
 
@@ -1931,6 +1934,10 @@ const ORIGINAL_TO: &str = "X-Original-To";
 /// Every copy, in the order the message has them (RFC 8621 section
 /// 4.1.3), so the first is the topmost: the receiving server's.
 const AUTHENTICATION_RESULTS: &str = "Authentication-Results";
+/// Every copy too, so a message with two is seen to have two and neither
+/// is kept (`zmail_core::threading::single_list_header`, #138).
+const LIST_UNSUBSCRIBE: &str = "List-Unsubscribe";
+const LIST_UNSUBSCRIBE_POST: &str = "List-Unsubscribe-Post";
 
 /// The headers a reply is worked out from, from an email fetched with
 /// [`header_properties`].
@@ -1969,6 +1976,16 @@ fn email_headers(email: &EmailRecord) -> MessageHeaders {
         authentication_results: zmail_core::threading::topmost_authentication_results(
             email
                 .header_all::<AsRaw>(AUTHENTICATION_RESULTS)
+                .unwrap_or_default(),
+        ),
+        list_unsubscribe: zmail_core::threading::single_list_header(
+            email
+                .header_all::<AsRaw>(LIST_UNSUBSCRIBE)
+                .unwrap_or_default(),
+        ),
+        list_unsubscribe_post: zmail_core::threading::single_list_header(
+            email
+                .header_all::<AsRaw>(LIST_UNSUBSCRIBE_POST)
                 .unwrap_or_default(),
         ),
     }
@@ -2790,6 +2807,8 @@ mod tests {
                 " mx.example.net; dmarc=fail header.from=example.test",
                 " mx.example.net; dmarc=pass header.from=example.test"
             ],
+            "header:List-Unsubscribe:all": [" <mailto:leave@example.test>,\r\n <https://lists.example.test/u/1>"],
+            "header:List-Unsubscribe-Post:all": [" List-Unsubscribe=One-Click"],
         }))
         .expect("the Email/get fixture should deserialize");
         let headers = super::email_headers(&email);
@@ -2798,6 +2817,14 @@ mod tests {
         assert_eq!(
             headers.authentication_results.as_deref(),
             Some("mx.example.net; dmarc=fail header.from=example.test")
+        );
+        assert_eq!(
+            headers.list_unsubscribe.as_deref(),
+            Some("<mailto:leave@example.test>,\r\n <https://lists.example.test/u/1>")
+        );
+        assert_eq!(
+            headers.list_unsubscribe_post.as_deref(),
+            Some("List-Unsubscribe=One-Click")
         );
         assert_eq!(headers.message_id.as_deref(), Some("reply-2@example.test"));
         assert_eq!(headers.in_reply_to, ["reply-1@example.test"]);
@@ -2820,6 +2847,8 @@ mod tests {
         assert_eq!(bare.message_id, None);
         assert!(bare.cc.is_empty() && bare.delivered_to.is_empty());
         assert_eq!(bare.authentication_results, None);
+        assert_eq!(bare.list_unsubscribe, None);
+        assert_eq!(bare.list_unsubscribe_post, None);
 
         // The property names sent to the server.
         let names = super::header_properties()
@@ -2835,7 +2864,9 @@ mod tests {
                 "cc",
                 "header:Delivered-To:all",
                 "header:X-Original-To:all",
-                "header:Authentication-Results:all"
+                "header:Authentication-Results:all",
+                "header:List-Unsubscribe:all",
+                "header:List-Unsubscribe-Post:all"
             ]
         );
     }

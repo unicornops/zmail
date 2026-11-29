@@ -141,6 +141,9 @@ actions!(
         /// Save every attachment of the selected conversation into a folder
         /// the user picks (Save All).
         SaveAttachments,
+        /// Unsubscribe from the mailing list of the open conversation's
+        /// newest message that offers it, after asking (#138).
+        Unsubscribe,
         // ---- Reader --------------------------------------------------------
         /// Scroll the conversation up a little.
         ScrollUp,
@@ -310,6 +313,10 @@ pub(crate) const ACTIONS_WITHOUT_KEYS: &[(&str, &str)] = &[
     (
         "zmail::BlockRemoteContent",
         "needs a message argument; it is the remote-content banner's button",
+    ),
+    (
+        "zmail::Unsubscribe",
+        "rarely used, and always asks first; the Message menu, the palette and the reader",
     ),
     (
         "zmail::ToggleDensity",

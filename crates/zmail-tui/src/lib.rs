@@ -44,6 +44,7 @@ mod paths;
 mod terminal;
 mod text;
 mod triage;
+mod unsubscribe;
 mod view;
 mod warnings;
 

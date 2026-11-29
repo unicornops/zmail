@@ -39,6 +39,7 @@ mod screenshots;
 #[cfg(feature = "proton")]
 mod sign_in_again;
 mod triage;
+mod unsubscribe;
 mod warnings;
 
 /// Thursday 15 October 2026, 12:00 UTC.

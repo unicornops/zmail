@@ -423,6 +423,22 @@ fn parse_message(raw: &[u8]) -> Option<mail_parser::Message<'_>> {
 
 /// The header field whose topmost copy is kept for the sender checks.
 const AUTHENTICATION_RESULTS: &str = "Authentication-Results";
+/// The list header fields kept for unsubscribing (#138), each only when
+/// the message has exactly one.
+const LIST_UNSUBSCRIBE: &str = "List-Unsubscribe";
+const LIST_UNSUBSCRIBE_POST: &str = "List-Unsubscribe-Post";
+
+/// The raw values of every `name` field of `message`, in order.
+fn raw_header_values<'a>(
+    message: &'a mail_parser::Message<'_>,
+    name: &'a str,
+) -> impl Iterator<Item = String> + 'a {
+    message
+        .headers()
+        .iter()
+        .filter(move |header| header.raw_name().eq_ignore_ascii_case(name))
+        .map(|header| String::from_utf8_lossy(header.raw_value()).into_owned())
+}
 
 /// The headers a reply is worked out from, read from a parsed message
 /// (its full header, so a header-only fetch has them all).
@@ -459,16 +475,16 @@ pub fn message_headers(message: &mail_parser::Message<'_>) -> MessageHeaders {
         // The receiving server's field is the topmost; a sender's own sit
         // below it and are never read (`zmail_security::authentication_results`).
         authentication_results: zmail_core::threading::topmost_authentication_results(
-            message
-                .headers()
-                .iter()
-                .filter(|header| {
-                    header
-                        .raw_name()
-                        .eq_ignore_ascii_case(AUTHENTICATION_RESULTS)
-                })
-                .map(|header| String::from_utf8_lossy(header.raw_value()).into_owned()),
+            raw_header_values(message, AUTHENTICATION_RESULTS),
         ),
+        list_unsubscribe: zmail_core::threading::single_list_header(raw_header_values(
+            message,
+            LIST_UNSUBSCRIBE,
+        )),
+        list_unsubscribe_post: zmail_core::threading::single_list_header(raw_header_values(
+            message,
+            LIST_UNSUBSCRIBE_POST,
+        )),
     }
 }
 
@@ -2650,6 +2666,60 @@ mod tests {
             .parse(b"From: a@example.test\r\nSubject: hi\r\n\r\nbody".as_slice())
             .expect("parses");
         assert_eq!(message_headers(&bare).authentication_results, None);
+    }
+
+    #[test]
+    fn the_list_unsubscribe_fields_are_kept_when_there_is_one_of_each() {
+        let raw = concat!(
+            "From: News <news@lists.example>\r\n",
+            "List-Unsubscribe: <mailto:leave@lists.example?subject=unsubscribe>,\r\n",
+            " <https://lists.example/u/abc>\r\n",
+            "List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n",
+            "Subject: hi\r\n",
+            "\r\n",
+            "body",
+        );
+        let message = mail_parser::MessageParser::default()
+            .parse(raw.as_bytes())
+            .expect("parses");
+        let headers = message_headers(&message);
+        assert_eq!(
+            headers.list_unsubscribe.as_deref(),
+            Some(
+                "<mailto:leave@lists.example?subject=unsubscribe>,\r\n <https://lists.example/u/abc>"
+            )
+        );
+        assert_eq!(
+            headers.list_unsubscribe_post.as_deref(),
+            Some("List-Unsubscribe=One-Click")
+        );
+
+        // A second List-Unsubscribe (one added above the list's own) means
+        // neither is kept.
+        let doubled = concat!(
+            "List-Unsubscribe: <https://evil.example/x>\r\n",
+            "From: News <news@lists.example>\r\n",
+            "List-Unsubscribe: <https://lists.example/u/abc>\r\n",
+            "List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n",
+            "Subject: hi\r\n",
+            "\r\n",
+        );
+        let message = mail_parser::MessageParser::default()
+            .parse(doubled.as_bytes())
+            .expect("parses");
+        let headers = message_headers(&message);
+        assert_eq!(headers.list_unsubscribe, None);
+        assert_eq!(
+            headers.list_unsubscribe_post.as_deref(),
+            Some("List-Unsubscribe=One-Click")
+        );
+
+        let bare = mail_parser::MessageParser::default()
+            .parse(b"From: a@example.test\r\nSubject: hi\r\n\r\nbody".as_slice())
+            .expect("parses");
+        let headers = message_headers(&bare);
+        assert_eq!(headers.list_unsubscribe, None);
+        assert_eq!(headers.list_unsubscribe_post, None);
     }
 
     fn hydrate_raw(raw: &str) -> (Option<String>, Option<String>, bool, String) {

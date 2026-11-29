@@ -36,6 +36,36 @@ pub struct MessageHeaders {
     /// whose header says nothing the user's own server checked. Only
     /// `zmail_security::authentication_results` reads it.
     pub authentication_results: Option<String>,
+    /// The value of the message's `List-Unsubscribe` field (RFC 2369), as
+    /// written, kept by [`single_list_header`]: the list's addresses for
+    /// leaving it. `None` when the message has none, or more than one
+    /// (which RFC 2369 does not allow, and which would leave the choice
+    /// of address to whoever added the second). Only
+    /// `zmail_security::unsubscribe` reads it (#138).
+    pub list_unsubscribe: Option<String>,
+    /// The value of the message's `List-Unsubscribe-Post` field (RFC
+    /// 8058), kept the same way: `List-Unsubscribe=One-Click` when the
+    /// list takes a one-click unsubscribe request.
+    pub list_unsubscribe_post: Option<String>,
+}
+
+/// The longest `List-Unsubscribe` or `List-Unsubscribe-Post` value Zmail
+/// keeps (4 KiB). A list's is a few hundred bytes; a longer one is
+/// dropped whole rather than cut, since a cut address is another address.
+pub const MAX_LIST_HEADER_LEN: usize = 4 * 1024;
+
+/// The value Zmail keeps of a list header field a message may have at
+/// most once (`List-Unsubscribe`, `List-Unsubscribe-Post`), given every
+/// field of that name in the order the message has them: the only one,
+/// trimmed. Nothing when there are none, more than one, or the one is
+/// empty or longer than [`MAX_LIST_HEADER_LEN`].
+///
+/// Two fields are never resolved by picking one: a DKIM signature covers
+/// the bottom one, a reader that takes the top one can be handed another
+/// address by whoever added it, so neither is used.
+pub fn single_list_header<S: AsRef<str>>(values: impl IntoIterator<Item = S>) -> Option<String> {
+    let _ = values.into_iter().count();
+    None
 }
 
 /// The longest `Authentication-Results` value Zmail keeps or reads (16
@@ -234,6 +264,36 @@ pub fn format_message_ids<S: AsRef<str>>(ids: &[S]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_list_header_is_kept_only_when_the_message_has_one() {
+        use super::{MAX_LIST_HEADER_LEN, single_list_header};
+
+        assert_eq!(
+            single_list_header([
+                " <mailto:leave@lists.example>,\r\n <https://lists.example/u/1>\r\n"
+            ]),
+            Some("<mailto:leave@lists.example>,\r\n <https://lists.example/u/1>".to_owned())
+        );
+        assert_eq!(single_list_header(Vec::<String>::new()), None);
+        assert_eq!(single_list_header(["   "]), None);
+        // Two fields: neither is chosen.
+        assert_eq!(
+            single_list_header(["<https://evil.example/x>", "<https://lists.example/u/1>"]),
+            None
+        );
+        let longest = format!(
+            "<https://lists.example/{}>",
+            "a".repeat(MAX_LIST_HEADER_LEN - 25)
+        );
+        assert_eq!(longest.len(), MAX_LIST_HEADER_LEN);
+        assert_eq!(
+            single_list_header([longest.as_str()]),
+            Some(longest.clone())
+        );
+        let long = format!("{longest}a");
+        assert_eq!(single_list_header([long.as_str()]), None);
+    }
+
     #[test]
     fn only_the_topmost_authentication_results_is_kept() {
         use super::{MAX_AUTHENTICATION_RESULTS_LEN, topmost_authentication_results};

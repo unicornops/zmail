@@ -60,6 +60,7 @@ mod settings;
 mod silent_failures;
 mod store_unlock;
 mod text_scale;
+mod unsubscribe;
 mod user_keymap;
 
 /// What the store holds when the window opens.

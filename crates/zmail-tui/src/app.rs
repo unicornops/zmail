@@ -246,6 +246,9 @@ pub enum Cmd {
     SaveAllAttachments,
     /// Hide the sender-safety warning in view ("Looks safe").
     LooksSafe,
+    /// Unsubscribe from the mailing list of the newest message that
+    /// offers it, after asking (#138).
+    Unsubscribe,
     /// The command palette: every command of this screen, searchable.
     Palette,
     /// Privacy mode on or off (ADR 0010): only the message under the
@@ -307,6 +310,7 @@ impl Cmd {
             Self::SaveAttachment => "Save the attachment",
             Self::SaveAllAttachments => "Save every attachment into a folder",
             Self::LooksSafe => "Looks safe: hide the sender warning",
+            Self::Unsubscribe => "Unsubscribe from the mailing list, after asking",
             Self::Palette => "Every command of this screen, searchable",
             Self::Privacy => "Privacy mode: hide every message but the one under the cursor",
             Self::Pico(_) | Self::Press(..) => "",
@@ -384,6 +388,13 @@ pub enum Prompt {
         thread_ids: Vec<i64>,
         /// How many of them go for good; the rest move to the Trash.
         permanent: usize,
+    },
+    /// "Unsubscribe from this list?" (#138).
+    Unsubscribe {
+        /// The message whose list it is.
+        message_id: i64,
+        /// What is offered.
+        offer: Box<zmail_security::unsubscribe::Unsubscribe>,
     },
     /// "Remove this account from this computer?"
     RemoveAccount {
@@ -1524,6 +1535,9 @@ impl App {
                     entry("N", "No", Back),
                 ];
             }
+            Some(Prompt::Unsubscribe { ref offer, .. }) => {
+                return crate::unsubscribe::prompt_commands(offer);
+            }
             Some(
                 Prompt::Confirm(_)
                 | Prompt::RemoveAccount { .. }
@@ -1698,6 +1712,10 @@ impl App {
                         entry(crate::warnings::LOOKS_SAFE_KEY, "LooksSafe", LooksSafe),
                     );
                 }
+                // No key of its own: the palette runs it (#138).
+                if self.can_unsubscribe() {
+                    entries.push(entry("", "Unsubscribe", Unsubscribe));
+                }
                 entries
             }
             Screen::Setup => vec![
@@ -1840,6 +1858,8 @@ impl App {
             Cmd::Attachments | Cmd::SaveAttachment | Cmd::SaveAllAttachments => {}
             Cmd::LooksSafe if self.screen == Screen::Message => self.looks_safe(),
             Cmd::LooksSafe => {}
+            Cmd::Unsubscribe if self.screen == Screen::Message => self.unsubscribe(),
+            Cmd::Unsubscribe => {}
             Cmd::Palette if self.palette_available() => self.open_palette(),
             Cmd::Palette => {}
             Cmd::Press(code, control) => {
@@ -2424,6 +2444,10 @@ impl App {
                     Confirm::Send => self.status = Some("Not sent".to_owned()),
                     Confirm::Cancel | Confirm::DeleteDraft(_) => {}
                 }
+            }
+            Prompt::Unsubscribe { message_id, offer } => {
+                self.prompt = None;
+                self.unsubscribe_answer(message_id, *offer, key.code);
             }
             Prompt::RemoveAccount { account_id, .. } => {
                 self.prompt = None;
@@ -3097,6 +3121,7 @@ impl App {
                 thread_ids,
                 permanent,
             } => crate::triage::delete_for_good_question(*permanent, thread_ids.len()),
+            Prompt::Unsubscribe { offer, .. } => crate::unsubscribe::question(offer),
             Prompt::RemoveAccount { account_id, lines } => self.remove_question(*account_id, lines),
             Prompt::RemoveIdentity {
                 email,

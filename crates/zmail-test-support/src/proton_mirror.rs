@@ -169,6 +169,8 @@ fn place(position: usize, own_address: &str) -> Placed {
                 cc: String::new(),
                 delivered_to: vec![own_address.to_owned()],
                 authentication_results: None,
+                list_unsubscribe: None,
+                list_unsubscribe_post: None,
             },
         },
         conversation: conversation(position),

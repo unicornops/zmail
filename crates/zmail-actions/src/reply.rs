@@ -122,6 +122,30 @@ pub fn forward(
     }
 }
 
+/// The email that unsubscribes from the list `message` came from (#138):
+/// to the list's address `to` alone, with the `subject` and `body` the
+/// list asked for, from the identity the list wrote to (as a reply would
+/// be, [`reply_identity`]), so the list sees the address it knows. It is
+/// a new message, not a reply: it answers nothing and quotes nothing.
+pub fn unsubscribe_email(
+    message: &ThreadMessage,
+    to: &str,
+    subject: &str,
+    body: &str,
+    identities: &[IdentitySummary],
+) -> DraftStart {
+    let _ = (message, to, subject, body, identities);
+    DraftStart {
+        identity_id: None,
+        to: Vec::new(),
+        cc: Vec::new(),
+        subject: String::new(),
+        body: String::new(),
+        threading: DraftThreading::default(),
+        attachments: Vec::new(),
+    }
+}
+
 /// What a draft made by `action` from `message` answers.
 fn threading(action: ReplyAction, mailbox: &str, message: &ThreadMessage) -> DraftThreading {
     let parent = (!message.remote_id.is_empty() && !mailbox.is_empty()).then(|| DraftParent {
@@ -407,7 +431,7 @@ mod tests {
 
     use super::{
         forward, normalize_contact, own_addresses, prefixed_subject, reply, reply_identity,
-        reply_recipients, split_contact_summary,
+        reply_recipients, split_contact_summary, unsubscribe_email,
     };
 
     fn message(sender: &str, recipients: &str) -> ThreadMessage {
@@ -700,6 +724,46 @@ mod tests {
         let elsewhere = message("kai@example.com", "list@example.com");
         assert_eq!(id(&elsewhere), Some(1));
         assert_eq!(reply_identity(&elsewhere, &[]), None);
+    }
+
+    #[test]
+    fn an_unsubscribe_email_goes_to_the_list_from_the_address_it_wrote_to() {
+        let identities = vec![
+            identity(1, "me@work.example", true),
+            identity(2, "lists@home.example", false),
+        ];
+        let mut newsletter = message(
+            "Example News <news@news.example.com>",
+            "Example News <news@news.example.com>",
+        );
+        newsletter.headers.delivered_to = vec!["lists@home.example".to_owned()];
+        newsletter.attachments = vec![ReceivedAttachment {
+            id: 9,
+            filename: "issue.pdf".to_owned(),
+            content_type: "application/pdf".to_owned(),
+            size_bytes: 10,
+            storage_path: "blob".to_owned(),
+        }];
+        let start = unsubscribe_email(
+            &newsletter,
+            "leave@news.example.com",
+            "unsubscribe",
+            "Remove me",
+            &identities,
+        );
+        assert_eq!(start.identity_id, Some(2));
+        assert_eq!(start.to, ["leave@news.example.com"]);
+        assert!(start.cc.is_empty());
+        assert_eq!(start.subject, "unsubscribe");
+        assert_eq!(start.body, "Remove me");
+        // A new message: it answers nothing and takes nothing along.
+        assert_eq!(start.threading, zmail_core::DraftThreading::default());
+        assert!(start.attachments.is_empty());
+
+        // A list that asks for no subject still gets one.
+        let start = unsubscribe_email(&newsletter, "leave@news.example.com", " ", "", &identities);
+        assert_eq!(start.subject, "Unsubscribe");
+        assert_eq!(start.body, "");
     }
 
     #[test]

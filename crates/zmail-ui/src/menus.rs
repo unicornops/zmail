@@ -34,7 +34,7 @@ use crate::actions::{
     SaveAttachments, SaveDraft, SearchAllAccounts, SearchInAccount, SearchInFolder, Send, ShowAll,
     ShowBcc, ShowCc, ShowDrafts, ShowKeyboardShortcuts, ShowMail, ShowOutbox, SyncAccount, SyncAll,
     ToggleCommandPalette, ToggleDensity, ToggleFlag, TogglePrivacyMode, ToggleRead, ToggleSidebar,
-    ToggleTheme, Undo, Zoom,
+    ToggleTheme, Undo, Unsubscribe, Zoom,
 };
 use crate::components::text_input;
 use crate::styles::{MenuPlacement, Platform, PlatformStyle};
@@ -304,6 +304,7 @@ impl MenuModel {
                 command("Mark Read / Unread", ToggleRead),
                 MenuModelItem::Separator,
                 command("Save Attachments…", SaveAttachments),
+                command("Unsubscribe…", Unsubscribe),
                 MenuModelItem::Separator,
                 command("Send", Send),
                 command("Save Draft", SaveDraft),

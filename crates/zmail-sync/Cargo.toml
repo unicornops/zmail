@@ -8,7 +8,10 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+# The one-click unsubscribe request (`src/unsubscribe.rs`, #138).
+reqwest.workspace = true
 tokio.workspace = true
+url.workspace = true
 zeroize.workspace = true
 zmail-auth = { path = "../zmail-auth" }
 zmail-core = { path = "../zmail-core" }
@@ -28,6 +31,8 @@ proton = ["dep:zmail-proton"]
 
 [dev-dependencies]
 serde_json.workspace = true
+# The unsubscribe tests' loopback HTTPS server.
+zmail-security = { path = "../zmail-security", features = ["test-ca"] }
 # The mock Proton server (`zmail_proton_api::mock`) for the Proton session
 # tests; never a dependency of the sync runtime itself.
 zmail-proton-api = { path = "../zmail-proton-api", features = ["test-harness"] }
