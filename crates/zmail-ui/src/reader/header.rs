@@ -9,6 +9,9 @@
 //! - The date is relative ("10:42", "Yesterday") with the full date in a
 //!   tooltip.
 //!
+//! - A mailing list's message has an Unsubscribe button beside the
+//!   sender, which opens the unsubscribe confirmation (#138).
+//!
 //! A click anywhere else on the header collapses the message.
 //!
 //! The sender and the recipient summary are Tab stops in the reader, so
@@ -30,7 +33,8 @@ use super::popover::PopoverAnchor;
 use crate::a11y::{AccessibleExt, readable};
 use crate::actions::ReplyToMessage;
 use crate::components::{
-    Avatar, ButtonSize, ComponentTheme, FocusRingExt, HitTargetExt, IconButton, MIN_TARGET_SIZE,
+    Avatar, Button, ButtonSize, ComponentTheme, FocusRingExt, HitTargetExt, IconButton,
+    MIN_TARGET_SIZE,
 };
 use crate::styles::{ICON_SIZE_SM, UiColors, rems_from_px};
 use crate::tooltip::text_tooltip;
@@ -110,11 +114,38 @@ pub(super) fn render_header(
                 .flex()
                 .flex_col()
                 .gap_0p5()
-                .child(div().flex().min_w_0().child(reader.popover_trigger(
-                    PopoverAnchor::Sender(index),
-                    sender,
-                    cx,
-                )))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(reader.popover_trigger(PopoverAnchor::Sender(index), sender, cx))
+                        // A mailing list's way out, beside who sent it (#138):
+                        // it asks before anything is sent.
+                        .when(reader.offers_unsubscribe(message_id), |row| {
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .debug_selector(move || format!("reader-unsubscribe-{index}"))
+                                    .child(
+                                        Button::new(
+                                            ("reader-unsubscribe", message_id as u64),
+                                            "Unsubscribe",
+                                        )
+                                        .ghost()
+                                        .size(ButtonSize::Small)
+                                        .tooltip("Unsubscribe from this mailing list")
+                                        .on_click(
+                                            cx.listener(move |reader, _, window, cx| {
+                                                cx.stop_propagation();
+                                                reader.open_unsubscribe(message_id, window, cx);
+                                            }),
+                                        ),
+                                    ),
+                            )
+                        }),
+                )
                 .when(!summary.is_empty(), |this| {
                     this.child(
                         div().flex().min_w_0().child(

@@ -134,6 +134,10 @@ impl ReaderView {
                     .messages
                     .get(index)
                     .and_then(|message| self.simple_view_label(message)),
+                thread
+                    .messages
+                    .get(index)
+                    .is_some_and(|message| self.offers_unsubscribe(message.id)),
             ),
             PopoverAnchor::Sender(index) => thread
                 .messages
@@ -251,6 +255,11 @@ impl ReaderView {
             ReaderCommand::MoveTo => self.open_move_picker(anchor, window, cx),
             ReaderCommand::ViewSource(index) => self.open_source(index, window, cx),
             ReaderCommand::ToggleSimpleView(index) => self.toggle_simple_view(index, cx),
+            ReaderCommand::Unsubscribe(index) => {
+                if let Some(message_id) = thread.messages.get(index).map(|message| message.id) {
+                    self.open_unsubscribe(message_id, window, cx);
+                }
+            }
             ReaderCommand::CopyAddress(index) => {
                 if let Some((_, Some(email))) = sender(index) {
                     cx.write_to_clipboard(ClipboardItem::new_string(email));

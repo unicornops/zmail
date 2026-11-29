@@ -163,6 +163,9 @@ pub enum InitialView {
     /// The reader on this thread with the open-link dialog showing for the
     /// first link of its current message.
     ThreadLinkPrompt(i64),
+    /// The reader on this thread with the unsubscribe confirmation open
+    /// for its newest message that offers it (#138).
+    ThreadUnsubscribe(i64),
     /// The reader on this thread with its current message's More menu
     /// open (over a message shown in a web view, on macOS).
     ThreadMessageMenu(i64),

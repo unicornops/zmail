@@ -160,6 +160,24 @@ pub(crate) enum ReaderEvent {
     /// or say it can't be used (`None`: an address in it holds a control
     /// character).
     Mailto(Option<zmail_security::mailto::MailtoDraft>),
+    /// The user confirmed a one-click unsubscribe request for message
+    /// `message_id`'s list (#138): send it to `url` and hand the result
+    /// to [`ReaderView::unsubscribe_finished`].
+    UnsubscribeOneClick {
+        /// The message.
+        message_id: i64,
+        /// The list's `https:` address.
+        url: url::Url,
+    },
+    /// The user chose to unsubscribe by email from message
+    /// `message_id`'s list: open this message in a compose window, for
+    /// the user to send.
+    UnsubscribeByEmail {
+        /// The message.
+        message_id: i64,
+        /// The email: one To, the subject and body the list asked for.
+        draft: zmail_security::mailto::MailtoDraft,
+    },
 }
 
 impl gpui::EventEmitter<ReaderEvent> for ReaderView {}
@@ -194,6 +212,11 @@ pub(crate) struct ReaderView {
     /// The open-link dialog.
     link_prompt: Option<LinkPrompt>,
     link_modal: ModalState,
+    /// What each message of the conversation offers to unsubscribe.
+    unsubscribe_offers: HashMap<i64, zmail_security::unsubscribe::Unsubscribe>,
+    /// The unsubscribe confirmation.
+    unsubscribe: Option<self::unsubscribe::UnsubscribePrompt>,
+    unsubscribe_modal: ModalState,
     /// Re-measures the footer whenever the inline reply changes, since it
     /// grows with its text.
     reply_observation: Option<Subscription>,
@@ -233,6 +256,9 @@ impl ReaderView {
             press_selected: false,
             link_prompt: None,
             link_modal: ModalState::new(cx),
+            unsubscribe_offers: HashMap::new(),
+            unsubscribe: None,
+            unsubscribe_modal: ModalState::new(cx),
             reply_observation: None,
             web: web::ReaderWeb::new(store),
             #[cfg(test)]
@@ -259,6 +285,7 @@ impl ReaderView {
         }
         self.state = state;
         let thread = self.state.thread.as_ref();
+        self.unsubscribe_offers = self::unsubscribe::offers(thread);
         let message_ids: HashSet<i64> = thread
             .map(|thread| thread.messages.iter().map(|message| message.id).collect())
             .unwrap_or_default();
@@ -808,5 +835,6 @@ impl Render for ReaderView {
             })
             .children(self.render_source(&colors, cx))
             .children(self.render_link_prompt(&colors, cx))
+            .children(self.render_unsubscribe_prompt(&colors, cx))
     }
 }

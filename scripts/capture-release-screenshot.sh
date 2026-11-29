@@ -85,6 +85,8 @@ MATRIX=(
   "reader-selection-light reader-selection light 1440 920"
   "reader-link-warning-dark reader-link-warning dark 1440 920"
   "reader-link-warning-light reader-link-warning light 1440 920"
+  "reader-unsubscribe-dark reader-unsubscribe dark 1440 920"
+  "reader-unsubscribe-light reader-unsubscribe light 1440 920"
   "reader-reply-dark reader-reply dark 1440 920"
   "reader-reply-light reader-reply light 1440 920"
   "reader-html-dark reader-html dark 1440 920"

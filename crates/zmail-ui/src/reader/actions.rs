@@ -160,6 +160,9 @@ pub(crate) enum ReaderCommand {
     /// Switch the message at this index between its formatted view and
     /// the Simple view.
     ToggleSimpleView(usize),
+    /// Ask about unsubscribing from the list of the message at this index
+    /// (#138).
+    Unsubscribe(usize),
 }
 
 /// One row of a reader menu.
@@ -239,13 +242,15 @@ pub(super) fn more_menu_items(thread: Option<&ThreadView>, state: &ReaderState) 
 }
 
 /// A message's More menu: Move to…, Mark Read or Unread, View Plain Text
-/// (or Source for an HTML message) and Save Attachments. Moving and the
+/// (or Source for an HTML message), Save Attachments, and Unsubscribe…
+/// when `unsubscribe` says the message's list offers it. Moving and the
 /// read state apply to the conversation, which is what the store tracks.
 pub(super) fn message_menu_items(
     thread: &ThreadView,
     index: usize,
     state: &ReaderState,
     simple_view: Option<&'static str>,
+    unsubscribe: bool,
 ) -> Vec<MoreItem> {
     let Some(message) = thread.messages.get(index) else {
         return Vec::new();
@@ -294,6 +299,14 @@ pub(super) fn message_menu_items(
             }),
             compact: false,
         }));
+    }
+    if unsubscribe {
+        items.push(MoreItem::Separator);
+        items.push(MoreItem::command(
+            "Unsubscribe…",
+            "mail",
+            ReaderCommand::Unsubscribe(index),
+        ));
     }
     items
 }

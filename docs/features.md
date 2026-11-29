@@ -31,6 +31,7 @@ What is built so far (Zmail is beta, so expect gaps and rough edges):
 - release archives ship platform binaries plus a Linux `.deb`, a macOS DMG (Developer ID signed and notarised), and a Windows MSI installer, each with checksums and a build provenance attestation; the Windows and Linux downloads are not signed (see [Installing Zmail](./install.md))
 - a terminal UI for reading, triaging and writing mail (with saving attachments, sender-safety warnings, a `:` command palette and a user keymap file), `zmail-app tui` ([ADR 0007](./adr/0007-terminal-ui.md); see [Terminal UI](./tui.md)): Pine/Alpine-style screens on the same encrypted store, every string from mail filtered for escape sequences before it reaches the terminal; delete, archive, save to a folder, flag and mark read with undo, sharing the desktop app's mail actions; Pico-style compose, reply and forward with drafts, attachments, undo-send and an Outbox; and Setup → Accounts to add (with autodiscovery, a connection test, OAuth through the browser, and Proton sign-in in builds with Proton), change and delete accounts, through the same account setup code as the desktop app (`zmail-setup`)
 - screen-reader roles, names and announcements through AccessKit (VoiceOver, UI Automation, AT-SPI), Windows contrast themes and macOS Increase Contrast, reduced motion, text size up to 200% and 24px pointer targets; not yet checked with a real screen reader (see [`docs/phase5-hardening.md`](./phase5-hardening.md#accessibility))
+- unsubscribing from a mailing list from the reader, always after asking: RFC 8058's one-click request when the list offers it and your mail server confirmed the sender, otherwise an email to the list for you to send, or the list's web page to copy; Zmail never opens a browser for it ([Unsubscribing](#unsubscribing))
 - privacy mode, for reading mail in a public place or while sharing the screen: only the selected conversation shows its sender, subject and preview, in the desktop app and the terminal UI ([Privacy mode](#privacy-mode), [ADR 0010](./adr/0010-privacy-mode.md))
 - Phase 5 hardening and release policy documentation
 
@@ -86,6 +87,21 @@ Zmail judges this from the message's HTML alone and never loads anything to deci
 - **its address is a well-known open-tracking address** of an email service: Mailchimp, Twilio SendGrid, Salesforce Marketing Cloud, Constant Contact, Amazon SES, Mailtrack, Streak or Yesware. Only the address each uses for opens counts, never the same services' ordinary images or links.
 
 Each address counts once, and the rules lean towards missing a tracker rather than accusing an ordinary image. Load remote content still loads every allowed image, trackers included, and the notice then says how many of them looked like trackers. The terminal UI never shows remote images, so it shows no count.
+
+## Unsubscribing
+
+A message from a mailing list usually names a way to leave it in its `List-Unsubscribe` header field (RFC 2369), and many add `List-Unsubscribe-Post` for a one-click request (RFC 8058). When a message has them, the reader shows **Unsubscribe** beside the sender, its More menu has Unsubscribe…, and so do the Message menu and the command palette (for the newest such message of the conversation). In the terminal UI, Message Text says "Mailing list: … (: Unsubscribe)" under the headers, and the `:` palette has Unsubscribe (#138).
+
+Nothing happens until you confirm. The confirmation names the list by its sender's domain, says how the request goes, and shows the address in full:
+
+- **A one-click request** is offered only when the message has `List-Unsubscribe-Post: List-Unsubscribe=One-Click`, an `https:` address, and your mail server confirmed the message is from its sender's domain ([Sender checks](#sender-checks)). RFC 8058 asks for a DKIM signature covering both fields; Zmail does not check DKIM itself and needs the confirmed sender instead. Unsubscribe sends one `POST` of `List-Unsubscribe=One-Click` and shows what the list answered.
+- **Otherwise an email:** when the list gives a `mailto:` address, Write Email opens a new message to it (one address, with the subject and body the list asked for, never a Cc or Bcc) from the address the list wrote to. It is sent only when you send it.
+- **Otherwise the web page** is shown with Copy Link and the reason no request is sent. Zmail never opens it.
+- **A sender your server didn't confirm** gets a caution: unsubscribing from spam tells its sender your address is read, so deleting it may be safer.
+- **What is not offered:** `http:` addresses, addresses with a user name or password in them, and a message with two `List-Unsubscribe` or two `List-Unsubscribe-Post` fields (one may have been added by someone else), or a field Zmail can't read whole. Mail synced before this release has no stored list fields, so it offers nothing.
+- **Proton Mail** keeps the list's fields, but Zmail has no sender check for Proton mail, so it never sends the one-click request there: it offers the email, or the web page to copy.
+
+The one-click request carries nothing about you beyond what the list's address already holds: no cookies, no credentials, no `Referer`, the User-Agent `Mozilla/5.0`, and no proxy. It goes over HTTPS only, checked with your operating system's certificate store, within 20 seconds, and reads at most 64 KiB of the answer, which is never shown. It never follows a redirect (RFC 8058 says a list must not send one), and it is never sent to an address on your own network: the list's name is looked up once, and when any of its addresses is a loopback, private, link-local or otherwise non-public one, nothing is sent; the connection then goes to the checked addresses only. Zmail does not archive or delete the message afterwards.
 
 ## Your own keys in the desktop app
 

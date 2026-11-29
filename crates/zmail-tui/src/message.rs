@@ -100,6 +100,9 @@ pub struct Conversation {
     /// The messages with a sender-safety warning, and the line it starts
     /// on.
     pub warnings: Vec<(i64, usize)>,
+    /// The messages from a mailing list Zmail can unsubscribe from, and
+    /// what each offers (#138), oldest first.
+    pub unsubscribes: Vec<(i64, zmail_security::unsubscribe::Unsubscribe)>,
 }
 
 /// Reads thread `thread_id` from the store; `None` when it's gone.
@@ -131,6 +134,7 @@ pub fn load(
         message_starts: Vec::new(),
         missing_bodies,
         warnings: Vec::new(),
+        unsubscribes: Vec::new(),
     };
     let count = view.messages.len();
     for (index, message) in view.messages.iter().enumerate() {
@@ -204,6 +208,16 @@ fn add_message(
         });
     }
     lines.push(DocLine::Blank);
+    if let Some(offer) =
+        zmail_security::unsubscribe::unsubscribe_offer(&message.sender, &message.headers)
+    {
+        lines.push(DocLine::Note(format!(
+            "Mailing list: {} (: Unsubscribe)",
+            sanitize_line(&offer.list)
+        )));
+        lines.push(DocLine::Blank);
+        conversation.unsubscribes.push((message.id, offer));
+    }
     if let Some(warning) = sender_warning(message, level) {
         let lines = &mut conversation.lines;
         let start = lines.len();
@@ -338,6 +352,7 @@ mod tests {
             message_starts: Vec::new(),
             missing_bodies: false,
             warnings: Vec::new(),
+            unsubscribes: Vec::new(),
         }
     }
 

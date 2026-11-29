@@ -620,7 +620,7 @@ pub struct App {
     arrivals: Option<mpsc::Receiver<NewMailBatch>>,
     /// Messages from work running elsewhere (a copy command, the server
     /// search).
-    notices: (mpsc::Sender<Notice>, mpsc::Receiver<Notice>),
+    pub(crate) notices: (mpsc::Sender<Notice>, mpsc::Receiver<Notice>),
     /// Threads whose bodies have been asked for.
     hydrating: HashSet<i64>,
     quit: bool,

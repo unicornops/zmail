@@ -72,22 +72,115 @@ pub enum ListUnsubscribeError {
 /// Anything else, or an address with a control or non-ASCII character,
 /// refuses the whole value. An empty `<>` is skipped.
 pub fn parse_list_unsubscribe(value: &str) -> Result<Vec<String>, ListUnsubscribeError> {
-    let _ = value;
-    Ok(Vec::new())
+    let mut uris = Vec::new();
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            ' ' | '\t' | '\r' | '\n' | ',' => {}
+            '(' => skip_comment(&mut chars)?,
+            '<' => {
+                let uri = read_uri(&mut chars)?;
+                if uri.is_empty() {
+                    continue;
+                }
+                if uris.len() == MAX_URIS {
+                    return Err(ListUnsubscribeError::TooMany);
+                }
+                uris.push(uri);
+            }
+            _ => return Err(ListUnsubscribeError::Unbracketed),
+        }
+    }
+    Ok(uris)
+}
+
+/// Skips a comment whose `(` was just read: nested comments and quoted
+/// pairs (`\)`) included (RFC 5322 section 3.2.2).
+fn skip_comment(chars: &mut std::str::Chars<'_>) -> Result<(), ListUnsubscribeError> {
+    let mut depth = 1_usize;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                chars.next();
+            }
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(ListUnsubscribeError::Unclosed)
+}
+
+/// Reads an address whose `<` was just read, up to its `>`, leaving out
+/// the white space folding put inside it.
+fn read_uri(chars: &mut std::str::Chars<'_>) -> Result<String, ListUnsubscribeError> {
+    let mut uri = String::new();
+    for ch in chars.by_ref() {
+        match ch {
+            '>' => return Ok(uri),
+            '<' => return Err(ListUnsubscribeError::Unclosed),
+            ' ' | '\t' | '\r' | '\n' => {}
+            ch if !ch.is_ascii() || ch.is_ascii_control() => {
+                return Err(ListUnsubscribeError::BadCharacter);
+            }
+            ch => {
+                if uri.len() == MAX_URI_LEN {
+                    return Err(ListUnsubscribeError::TooLong);
+                }
+                uri.push(ch);
+            }
+        }
+    }
+    Err(ListUnsubscribeError::Unclosed)
 }
 
 /// Whether a `List-Unsubscribe-Post` value asks for one-click requests:
 /// exactly [`ONE_CLICK_BODY`], with nothing but white space around it.
 pub fn is_one_click(post: Option<&str>) -> bool {
-    let _ = post;
-    false
+    post.is_some_and(|post| post.trim() == ONE_CLICK_BODY)
 }
 
 /// The address a one-click request may go to: an `https:` URL with a
 /// host and no user name or password in it, without its fragment.
 pub fn one_click_url(uri: &str) -> Option<Url> {
-    let _ = uri;
-    None
+    let mut url = Url::parse(uri).ok()?;
+    let usable = url.scheme() == "https"
+        && url.host_str().is_some_and(|host| !host.is_empty())
+        && url.username().is_empty()
+        && url.password().is_none();
+    usable.then(|| {
+        url.set_fragment(None);
+        url
+    })
+}
+
+/// The address and message of a `mailto:` address, read as every mail
+/// link is ([`crate::links::link_target`], [`crate::mailto::parse_mailto`]):
+/// the first `to` address alone, with its subject and body.
+fn email_target(uri: &str) -> Option<(String, MailtoDraft)> {
+    let target = crate::links::link_target(uri)?;
+    if !target.starts_with("mailto:") {
+        return None;
+    }
+    let draft = crate::mailto::parse_mailto(&target)?;
+    let address = draft.to.first()?.trim().to_owned();
+    let (local, domain) = address.split_once('@')?;
+    if local.is_empty() || domain.is_empty() || address.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let draft = MailtoDraft {
+        to: vec![address.clone()],
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        subject: draft.subject,
+        body: draft.body,
+    };
+    Some((address, draft))
 }
 
 /// Why a list with a web address is not offered the one-click request.
@@ -141,8 +234,33 @@ pub struct Unsubscribe {
 /// will use (no `List-Unsubscribe`, one it cannot read, only `http:` or
 /// unusable addresses), or its sender has no domain.
 pub fn unsubscribe_offer(sender: &str, headers: &MessageHeaders) -> Option<Unsubscribe> {
-    let _ = (sender, headers);
-    None
+    let list = crate::sender_safety::from_domain(sender)?;
+    let uris = parse_list_unsubscribe(headers.list_unsubscribe.as_deref()?).ok()?;
+    let web = uris.iter().find_map(|uri| one_click_url(uri));
+    let email = uris.iter().find_map(|uri| email_target(uri));
+    let sender_confirmed = crate::authentication_results::sender_confirmed(
+        sender,
+        headers.authentication_results.as_deref(),
+    );
+    let one_click = is_one_click(headers.list_unsubscribe_post.as_deref());
+    let method = match (web, email) {
+        (Some(url), _) if one_click && sender_confirmed => UnsubscribeMethod::OneClick { url },
+        (_, Some((address, draft))) => UnsubscribeMethod::Email { address, draft },
+        (Some(url), None) => UnsubscribeMethod::WebPage {
+            url,
+            why: if one_click {
+                NoOneClick::SenderNotConfirmed
+            } else {
+                NoOneClick::NotOffered
+            },
+        },
+        (None, None) => return None,
+    };
+    Some(Unsubscribe {
+        list,
+        method,
+        sender_confirmed,
+    })
 }
 
 impl Unsubscribe {
@@ -229,8 +347,61 @@ fn host(url: &Url) -> String {
 /// that carries an IPv4 one (mapped, compatible, NAT64, 6to4) is judged
 /// by the IPv4 address; Teredo addresses are refused.
 pub fn is_public_address(address: IpAddr) -> bool {
-    let _ = (address, Ipv4Addr::LOCALHOST, Ipv6Addr::LOCALHOST);
-    true
+    match address {
+        IpAddr::V4(v4) => is_public_v4(v4),
+        IpAddr::V6(v6) => is_public_v6(v6),
+    }
+}
+
+fn is_public_v4(address: Ipv4Addr) -> bool {
+    let [a, b, c, _] = address.octets();
+    let refused = a == 0 // "this network"
+        || a == 10
+        || a == 127
+        || (a == 100 && (64..128).contains(&b)) // shared, carrier-grade NAT
+        || (a == 169 && b == 254)
+        || (a == 172 && (16..32).contains(&b))
+        || (a == 192 && b == 0 && c == 0) // IETF protocol assignments
+        || (a == 192 && b == 0 && c == 2) // documentation
+        || (a == 192 && b == 88 && c == 99) // 6to4 relay anycast
+        || (a == 192 && b == 168)
+        || (a == 198 && (b == 18 || b == 19)) // benchmarking
+        || (a == 198 && b == 51 && c == 100) // documentation
+        || (a == 203 && b == 0 && c == 113) // documentation
+        || a >= 224; // multicast, reserved, broadcast
+    !refused
+}
+
+fn is_public_v6(address: Ipv6Addr) -> bool {
+    let segments = address.segments();
+    let v4 = |high: u16, low: u16| {
+        let [a, b] = high.to_be_bytes();
+        let [c, d] = low.to_be_bytes();
+        Ipv4Addr::new(a, b, c, d)
+    };
+    match segments {
+        // IPv4-mapped: judged as the IPv4 address.
+        [0, 0, 0, 0, 0, 0xffff, high, low] => is_public_v4(v4(high, low)),
+        // Unspecified, loopback and the deprecated IPv4-compatible block.
+        [0, 0, 0, 0, 0, 0, _, _] => false,
+        // NAT64 (RFC 6052): judged as the IPv4 address it reaches.
+        [0x64, 0xff9b, 0, 0, 0, 0, high, low] => is_public_v4(v4(high, low)),
+        // 6to4: judged as the IPv4 address it carries.
+        [0x2002, high, low, ..] => is_public_v4(v4(high, low)),
+        // Teredo, then the rest of the IETF protocol block.
+        [0x2001, 0, ..] => false,
+        [0x2001, second, ..] if second < 0x0200 => false,
+        // Documentation.
+        [0x2001, 0x0db8, ..] => false,
+        // Discard-only.
+        [0x0100, 0, 0, 0, ..] => false,
+        [first, ..] => {
+            // Global unicast is 2000::/3; everything else (unique local
+            // fc00::/7, link-local fe80::/10, site-local fec0::/10,
+            // multicast ff00::/8, unassigned) is refused.
+            (0x2000..0x4000).contains(&first)
+        }
+    }
 }
 
 /// What became of a one-click request.

@@ -68,6 +68,10 @@ pub(crate) enum FixtureView {
     /// An HTML message whose link shows one site and goes to another,
     /// with the open-link dialog warning about it.
     ReaderLinkWarning,
+    /// The HTML newsletter with list fields offering a one-click
+    /// unsubscribe, its sender confirmed, and the unsubscribe confirmation
+    /// open (#138).
+    ReaderUnsubscribe,
     /// The reader's conversation with an inline reply open below it.
     ReaderReply,
     /// An HTML newsletter (table layout, inline styles): formatted in a web
@@ -245,6 +249,7 @@ impl FixtureView {
             "reader-long" => Self::ReaderLong,
             "reader-selection" => Self::ReaderSelection,
             "reader-link-warning" => Self::ReaderLinkWarning,
+            "reader-unsubscribe" => Self::ReaderUnsubscribe,
             "reader-reply" => Self::ReaderReply,
             "reader-html" => Self::ReaderHtml,
             "reader-html-menu" => Self::ReaderHtmlMenu,
@@ -405,6 +410,9 @@ pub(crate) fn seed(store: &LocalStore, view: FixtureView, now: u64) -> Result<In
         .context("the fixture account is missing")?
         .blobs;
     store_attachment_contents(&mut snapshot, &blobs)?;
+    if view == FixtureView::ReaderUnsubscribe {
+        add_list_fields(&mut snapshot);
+    }
     if view == FixtureView::ReaderAttachments {
         snapshot.mailboxes[0]
             .threads
@@ -579,6 +587,12 @@ pub(crate) fn seed(store: &LocalStore, view: FixtureView, now: u64) -> Result<In
             account_id,
             "archive",
             LINK_THREAD_SUBJECT,
+        )?),
+        FixtureView::ReaderUnsubscribe => InitialView::ThreadUnsubscribe(thread_id(
+            store,
+            account_id,
+            "archive",
+            HTML_THREAD_SUBJECT,
         )?),
         FixtureView::ReaderHtml => InitialView::Thread(thread_id(
             store,
@@ -1562,6 +1576,25 @@ const NEWSLETTER_HTML: &str = "<table width=\"100%\" cellpadding=\"0\" cellspaci
     <a href=\"https://example.org/unsubscribe\" style=\"color:#888888\">Unsubscribe</a>\
     </td></tr></table></td></tr></table>";
 
+/// Gives the newsletter's messages the list fields of a one-click
+/// unsubscribe (RFC 8058), for `reader-unsubscribe`.
+fn add_list_fields(snapshot: &mut AccountSyncSnapshot) {
+    for thread in snapshot
+        .mailboxes
+        .iter_mut()
+        .flat_map(|mailbox| mailbox.threads.iter_mut())
+        .filter(|thread| thread.subject == HTML_THREAD_SUBJECT)
+    {
+        for message in &mut thread.messages {
+            message.headers.list_unsubscribe = Some(
+                "<mailto:leave@example.org?subject=unsubscribe>,                  <https://lists.example.org/unsubscribe/one-click?u=42>"
+                    .to_owned(),
+            );
+            message.headers.list_unsubscribe_post = Some("List-Unsubscribe=One-Click".to_owned());
+        }
+    }
+}
+
 fn fixture_snapshot(now: u64) -> AccountSyncSnapshot {
     let mailbox = |name: &str, role: Option<&str>, threads: &[Thread]| MailboxSnapshot {
         name: name.to_owned(),
@@ -1886,6 +1919,7 @@ mod tests {
             "reader-long",
             "reader-selection",
             "reader-link-warning",
+            "reader-unsubscribe",
             "reader-reply",
             "reader-html",
             "reader-html-menu",
@@ -2316,6 +2350,38 @@ mod tests {
                 .rendered_body
                 .contains("\n--\nGrace Okafor")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn reader_unsubscribe_offers_a_one_click_request() -> Result<()> {
+        use zmail_security::unsubscribe::{UnsubscribeMethod, unsubscribe_offer};
+
+        let (store, initial_view) = seeded(FixtureView::ReaderUnsubscribe)?;
+        let InitialView::ThreadUnsubscribe(thread_id) = initial_view else {
+            bail!("the reader-unsubscribe fixture should open a thread, not {initial_view:?}");
+        };
+        let thread = store
+            .thread_view(thread_id)?
+            .context("thread should exist")?;
+        let message = &thread.messages[0];
+        let offer = unsubscribe_offer(&message.sender, &message.headers)
+            .context("the newsletter offers unsubscribing")?;
+        assert_eq!(offer.list, "example.org");
+        assert!(
+            matches!(&offer.method, UnsubscribeMethod::OneClick { url }
+                if url.as_str() == "https://lists.example.org/unsubscribe/one-click?u=42"),
+            "{offer:?}"
+        );
+        // Only this view has the list fields.
+        let (store, initial_view) = seeded(FixtureView::ReaderHtml)?;
+        let InitialView::Thread(thread_id) = initial_view else {
+            bail!("reader-html should open a thread");
+        };
+        let thread = store
+            .thread_view(thread_id)?
+            .context("thread should exist")?;
+        assert_eq!(thread.messages[0].headers.list_unsubscribe, None);
         Ok(())
     }
 

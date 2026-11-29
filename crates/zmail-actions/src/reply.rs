@@ -134,13 +134,17 @@ pub fn unsubscribe_email(
     body: &str,
     identities: &[IdentitySummary],
 ) -> DraftStart {
-    let _ = (message, to, subject, body, identities);
+    let subject = subject.trim();
     DraftStart {
-        identity_id: None,
-        to: Vec::new(),
+        identity_id: reply_identity(message, identities).map(|identity| identity.id),
+        to: vec![to.to_owned()],
         cc: Vec::new(),
-        subject: String::new(),
-        body: String::new(),
+        subject: if subject.is_empty() {
+            "Unsubscribe".to_owned()
+        } else {
+            subject.to_owned()
+        },
+        body: body.to_owned(),
         threading: DraftThreading::default(),
         attachments: Vec::new(),
     }

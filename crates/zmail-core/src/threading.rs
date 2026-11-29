@@ -64,8 +64,13 @@ pub const MAX_LIST_HEADER_LEN: usize = 4 * 1024;
 /// the bottom one, a reader that takes the top one can be handed another
 /// address by whoever added it, so neither is used.
 pub fn single_list_header<S: AsRef<str>>(values: impl IntoIterator<Item = S>) -> Option<String> {
-    let _ = values.into_iter().count();
-    None
+    let mut values = values.into_iter();
+    let first = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let value = first.as_ref().trim();
+    (!value.is_empty() && value.len() <= MAX_LIST_HEADER_LEN).then(|| value.to_owned())
 }
 
 /// The longest `Authentication-Results` value Zmail keeps or reads (16
@@ -283,7 +288,7 @@ mod tests {
         );
         let longest = format!(
             "<https://lists.example/{}>",
-            "a".repeat(MAX_LIST_HEADER_LEN - 25)
+            "a".repeat(MAX_LIST_HEADER_LEN - 24)
         );
         assert_eq!(longest.len(), MAX_LIST_HEADER_LEN);
         assert_eq!(

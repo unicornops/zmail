@@ -198,6 +198,9 @@ fn a_one_click_request_is_sent_only_after_asking(cx: &mut TestAppContext) {
     assert_eq!(shown(&view, cx), None);
 
     click("reader-unsubscribe-0", cx);
+    // The request runs on the sync service's own runtime thread, whose
+    // answer wakes the window's task from there.
+    cx.executor().allow_parking();
     click("reader-unsubscribe-confirm", cx);
     settle_until(cx, |cx| {
         matches!(

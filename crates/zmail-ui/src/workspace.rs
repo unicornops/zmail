@@ -46,7 +46,7 @@ use crate::actions::{
     FocusSearch, Forward, GoBack, GoToInbox, LoadRemoteContent, MoveToMailbox, NewMessage, Reply,
     ReplyAll, ReplyToMessage, RetryOutbox, SaveAttachments, SelectNext, SelectPrevious, ShowDrafts,
     ShowKeyboardShortcuts, ShowMail, ShowOutbox, SyncAccount, SyncAll, ToggleFlag, ToggleRead,
-    ToggleSidebar, ToggleTheme, Undo,
+    ToggleSidebar, ToggleTheme, Undo, Unsubscribe,
 };
 use crate::app_menu::AppMenuButton;
 use crate::components::{
@@ -414,6 +414,7 @@ impl WorkspaceView {
             | InitialView::ThreadExpanded(thread_id)
             | InitialView::ThreadSelection(thread_id)
             | InitialView::ThreadLinkPrompt(thread_id)
+            | InitialView::ThreadUnsubscribe(thread_id)
             | InitialView::ThreadMessageMenu(thread_id)
             | InitialView::ThreadScrolled(thread_id)
             | InitialView::ThreadDownloadFailed(thread_id) => {
@@ -430,6 +431,7 @@ impl WorkspaceView {
                     InitialView::ThreadExpanded(_) => reader.expand_all(cx),
                     InitialView::ThreadSelection(_) => reader.select_paragraph(1, cx),
                     InitialView::ThreadLinkPrompt(_) => reader.open_first_link(window, cx),
+                    InitialView::ThreadUnsubscribe(_) => reader.unsubscribe_newest(window, cx),
                     InitialView::ThreadMessageMenu(_) => reader.open_message_menu(window, cx),
                     InitialView::ThreadScrolled(_) => reader.scroll_down_later(window, cx),
                     _ => {}
@@ -1682,7 +1684,80 @@ impl WorkspaceView {
                 "This email link can't be used: an address in it holds a control character.",
                 cx,
             ),
+            ReaderEvent::UnsubscribeOneClick { message_id, url } => {
+                self.send_unsubscribe(*message_id, url.clone(), cx);
+            }
+            ReaderEvent::UnsubscribeByEmail { message_id, draft } => {
+                self.compose_unsubscribe(*message_id, draft, window, cx);
+            }
         }
+    }
+
+    /// Sends the one-click unsubscribe request the user confirmed in the
+    /// reader (#138) through the sync service, and shows its result in
+    /// the confirmation, or in a toast when that was closed meanwhile.
+    fn send_unsubscribe(&mut self, message_id: i64, url: url::Url, cx: &mut Context<Self>) {
+        let service = self.sync_service.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = service.unsubscribe_one_click_and_wait(url).await;
+            let _ = this.update(cx, |view, cx| {
+                let shown = view.reader.update(cx, |reader, cx| {
+                    reader.unsubscribe_finished(message_id, outcome.clone(), cx)
+                });
+                if !shown {
+                    let kind = if outcome.succeeded() {
+                        ToastKind::Success
+                    } else {
+                        ToastKind::Error
+                    };
+                    view.toasts.update(cx, |toasts, cx| {
+                        toasts.push(Toast::new(outcome.message()).kind(kind), cx);
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Opens the unsubscribe email for message `message_id`'s list in a
+    /// compose window (#138): a new message from the identity the list
+    /// wrote to, for the user to read and send. Nothing is sent here.
+    fn compose_unsubscribe(
+        &mut self,
+        message_id: i64,
+        draft: &MailtoDraft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(thread) = self.selected_thread_view() else {
+            return;
+        };
+        let (Some(message), Some(to)) = (
+            thread
+                .messages
+                .iter()
+                .find(|message| message.id == message_id),
+            draft.to.first(),
+        ) else {
+            return;
+        };
+        let start =
+            reply::unsubscribe_email(message, to, &draft.subject, &draft.body, &self.identities);
+        match self.create_thread_draft(start, cx) {
+            Ok(draft_id) => {
+                self.open_draft_in_window(draft_id, false, window, cx);
+                self.refresh_from_store(cx);
+            }
+            Err(error) => self.show_error(error.to_string(), cx),
+        }
+        cx.notify();
+    }
+
+    /// The Message menu's Unsubscribe…: the reader asks about the newest
+    /// message of the conversation that offers it.
+    fn unsubscribe(&mut self, _: &Unsubscribe, window: &mut Window, cx: &mut Context<Self>) {
+        self.reader
+            .update(cx, |reader, cx| reader.unsubscribe_newest(window, cx));
     }
 
     /// Creates a draft with `fields` on the selected account and opens it
@@ -3700,11 +3775,17 @@ impl Render for WorkspaceView {
             self.reader.read(cx).hide_web();
         }
 
+        // Only while the open conversation offers it, so the palette and
+        // the Message menu leave it out otherwise.
+        let can_unsubscribe = self.reader.read(cx).can_unsubscribe();
         let root = div()
             .id("workspace")
             .relative()
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus_handle)
+            .when(can_unsubscribe, |root| {
+                root.on_action(cx.listener(Self::unsubscribe))
+            })
             .on_action(cx.listener(Self::toggle_command_palette))
             .on_action(cx.listener(Self::toggle_keyboard_shortcuts))
             .on_action(cx.listener(Self::new_message))
