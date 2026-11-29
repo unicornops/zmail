@@ -157,7 +157,7 @@ The documentation is published at [docs.zmail.unicornops.ie](https://docs.zmail.
 | Read | For |
 | --- | --- |
 | [Installing Zmail](./docs/install.md) | downloads, checking them, first run, making Zmail your mail app, upgrading, SSH and headless machines, where data is kept, platform notes |
-| [What Zmail has](./docs/features.md) | the full feature list, and Settings → Mail |
+| [What Zmail has](./docs/features.md) | the full feature list, Settings → Mail, and the desktop app's keymap file for your own keys |
 | [Terminal UI](./docs/tui.md) | keys, triage, compose, accounts, and the keymap file for your own keys |
 | [The command line](./docs/cli.md) | every `zmail-app` command, with examples |
 | [Searching mail](./docs/search.md) | the search language, search scope and server search |

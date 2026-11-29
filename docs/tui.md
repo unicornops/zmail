@@ -141,6 +141,8 @@ In the forms, Up, Down and Tab move between fields, Enter goes to the next one o
 - A key you bind replaces what Zmail had on it there; Zmail's other keys keep working. The command bar, the Main Menu, Help and the palette show your key for a command, and a command whose only key you took is left off the bar but stays in the palette (`:`). A command that doesn't work on a screen says so when its key is pressed.
 - A file that isn't valid JSON, or names an unknown screen, key or command, is ignored as a whole (nothing of it applies), and the status line and Help say why; the terminal UI always starts.
 
+The desktop app has its own keymap file, `keymap.json` beside this one: see [Your own keys in the desktop app](./features.md#your-own-keys-in-the-desktop-app).
+
 ## Mouse, copy and paste
 
 The mouse works too: a click opens what it is on (a click on the index's first column selects), the wheel scrolls, and the command bar's entries can be clicked.

@@ -41,3 +41,26 @@ The desktop app's Settings window has a Mail section. Each choice is saved and a
 - **Background indexing:** downloads the messages you have not opened, newest first and within each account's cache budget, so [search](./search.md) can find words in them (IMAP accounts only; other accounts download whole messages as they sync). Turning it off stops after the current batch; turning it on resumes after the next sync.
   - **On battery power:** Pause (the default) or Keep Indexing. Zmail can tell it runs on battery only on Linux so far; elsewhere indexing never pauses for this.
   - **On metered connections:** Pause (the default) or Keep Indexing. Zmail cannot tell yet when a connection is metered, so for now this changes nothing.
+
+## Your own keys in the desktop app
+
+The desktop app reads a keymap file of your own, `keymap.json` in the store's folder, beside the terminal UI's `tui-keymap.json` (see [Where Zmail keeps its data](./install.md#where-zmail-keeps-its-data): `~/.local/share/zmail/keymap.json` on Linux, `~/Library/Application Support/zmail/keymap.json` on macOS, `%APPDATA%\zmail\keymap.json` on Windows, or in `ZMAIL_DATA_DIR`). Zmail reads it when it starts, so restart Zmail after changing it; Settings → Keyboard shows where it is, how many shortcuts it adds, or why it isn't used. The format is the one of the keymaps Zmail ships (`crates/zmail-ui/keymaps/default.json` in the source, Zed's format): a JSON array of sections, each with an optional `context` and `bindings` from keys to actions:
+
+```json
+[
+  {
+    "context": "MessageList || Reader",
+    "bindings": { "secondary-r": "zmail::Forward", "secondary-shift-y": "zmail::Reply" }
+  },
+  { "context": "MessageList && !TextInput", "bindings": { "x": "zmail::Archive" } },
+  { "context": "Workspace", "bindings": { "secondary-alt-n": "zmail::NewMessage" } }
+]
+```
+
+- It is bound after Zmail's own keymaps (and the Gmail keys, if you chose them), so a key you bind in a context wins over Zmail's there. Zmail's other keys keep working.
+- Keys as Zed writes them: `secondary-` is Cmd on macOS and Ctrl elsewhere; then `ctrl-`, `alt-`, `shift-`, and a key: a character such as `x` or `/`, `enter`, `escape`, `tab`, `space`, `backspace`, `delete`, `up`, `pageup`, `home`, `f1` to `f24`. `g i` is two keys in turn.
+- Actions are Zmail's (`zmail::Archive`; Settings → Keyboard lists what each key does, and `default.json` names them all), and contexts the window's parts: `Workspace` (the whole window), `Sidebar`, `MessageList`, `Reader`, `OutboxDetail`, `ComposeWindow`, `Compose`, `RecipientField`, `AccountSetup`, `CommandPalette`, `SettingsWindow`, `SettingsNav`, `Menu`, `Select`, `Modal` and `TextInput` (any text field), combined with `&&`, `||` and `!`.
+- A key without `secondary-`, `ctrl-` or `alt-` (other than Tab, Esc and the function keys) would fire while you type, so it needs `&& !TextInput` in its context, and a pane (`MessageList`, `Reader`, `Sidebar`, …) rather than the whole window, as the Gmail keys have. It can only go to an action that already has a key, so the menus keep showing a chord.
+- The keys of Quit, Settings… and the command palette stay theirs; you can add others for them. A key can't be bound to `null`, and a file that takes an action's only key (or its only one with `secondary-`, `ctrl-` or `alt-`) must give it another, so every command keeps a key.
+- The menus and the command palette show your key for an action, and the keyboard shortcut cheat sheet and Settings → Keyboard list it.
+- A file that isn't valid JSON, names an unknown action, context or key, or breaks one of the rules above is ignored as a whole (nothing of it applies): the window says why when it opens, and so does Settings → Keyboard. Zmail always starts.

@@ -6,6 +6,10 @@
 //! ([`cheat_sheet::shortcut_groups`]): it reads the bound keymap, so it
 //! follows a switch and any binding added later. The search keeps the rows
 //! whose label, group or keys contain every word typed.
+//!
+//! Below the choice, a line about the user's keymap file
+//! ([`UserKeymap::summary`]): where it is, how many shortcuts it adds or
+//! why it isn't used, and that a change to it applies after a restart.
 
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, IntoElement, Render, Role, SharedString,
@@ -14,11 +18,11 @@ use gpui::{
 use zmail_core::preferences::KeymapName;
 
 use super::{SettingsEvent, SettingsHost, group_heading, section_heading, setting_row};
-use crate::a11y::AccessibleExt;
+use crate::a11y::{AccessibleExt, readable};
 use crate::cheat_sheet::{ShortcutGroup, ShortcutRow, action_label, shortcut_groups};
 use crate::components::kbd::{keystrokes_label, spoken_keystrokes};
 use crate::components::{ComponentTheme, Kbd, Select, SelectEvent, TextInput, TextInputEvent};
-use crate::keymap::{active_keymap, use_keymap};
+use crate::keymap::{UserKeymap, active_keymap, use_keymap};
 use crate::menus::MenuModel;
 use crate::styles::{Platform, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TYPE_BODY, TypeStyleExt};
 
@@ -190,6 +194,7 @@ impl Render for KeyboardSettings {
                 })
                 .collect();
         let empty = rows.is_empty();
+        let keymap_file = UserKeymap::get(cx).and_then(UserKeymap::summary);
         div()
             .flex()
             .flex_col()
@@ -203,6 +208,15 @@ impl Render for KeyboardSettings {
                 self.keymap.clone(),
                 &colors,
             ))
+            .when_some(keymap_file, |this, summary| {
+                this.child(
+                    div()
+                        .pt(px(SPACE_2))
+                        .type_style(TYPE_BODY)
+                        .text_color(rgb(colors.muted))
+                        .child(readable("settings-keymap-file", summary)),
+                )
+            })
             .child(
                 div()
                     .pt(px(SPACE_4))

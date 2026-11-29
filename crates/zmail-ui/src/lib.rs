@@ -21,7 +21,7 @@
 //! | `command_palette` | `CommandPalette`: Secondary+K's search over commands, folders and accounts |
 //! | `cheat_sheet` | the keyboard shortcut cheat sheet, grouped from the bound keymap |
 //! | `actions` | every command as a GPUI action |
-//! | `keymap` | loads `keymaps/default.json` (and `keymaps/macos.json` on macOS); binds and switches the saved keymap |
+//! | `keymap` | loads `keymaps/default.json` (and `keymaps/macos.json` on macOS) and the user's `keymap.json` beside the store; binds and switches the saved keymap |
 //! | `menus` | `MenuModel`, the command menus; the native macOS menu bar; app-wide commands (Quit, Hide, …) |
 //! | `app_menu` | `AppMenuButton`: the menu model behind a hamburger/overflow button (Windows, Linux) |
 //! | `fonts` | registers the bundled Inter font on Linux |
@@ -290,7 +290,9 @@ pub fn run_unlocking(
             move |store, notice, cx| {
                 let started = start(store.clone())?;
                 // The keymap the store's preferences pick, now they can
-                // be read; the menu bar shows its shortcuts.
+                // be read, and the user's keymap file beside the store;
+                // the menu bar shows their shortcuts.
+                let keymap_notice = keymap::load_user_keymap(&store, cx);
                 keymap::bind_keymap(saved_keymap(&store), cx);
                 menus::refresh_menu_bar(cx);
                 let handle = open_main_window(
@@ -303,6 +305,12 @@ pub fn run_unlocking(
                     },
                     cx,
                 )?;
+                // A keymap file that was ignored says so, after anything
+                // the unlock had to say.
+                let notice = match (notice, keymap_notice) {
+                    (Some(notice), Some(keymap)) => Some(format!("{notice} {keymap}")),
+                    (notice, keymap) => notice.or(keymap),
+                };
                 if let Some(notice) = notice {
                     let _ = handle.update(cx, |view, _, cx| view.show_status(notice, cx));
                 }

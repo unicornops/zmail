@@ -31,12 +31,45 @@
 //! them, and [`use_keymap`] switches at runtime without a restart. The
 //! Gmail keys are mostly plain letters, so they only apply in the message
 //! list and reader (and a few window-wide) and never while a text field
-//! has focus. A user keymap file is still to come.
+//! has focus.
+//!
+//! ## The user's keymap file
+//!
+//! [`USER_KEYMAP_FILE`] beside the store (the terminal UI's is
+//! `tui-keymap.json`, ADR 0007 section 2) is a keymap in the same format,
+//! bound after the bundled ones so it can add keys and take keys over in a
+//! context. [`load_user_keymap`] reads it once, when the store is open:
+//! there is no file watcher, so a change applies when Zmail restarts, and
+//! Settings → Keyboard says so. [`parse_user_keymap`] holds it to the rules
+//! the bundled keymaps' tests hold them to, and a few more so a file can
+//! never lock anyone out:
+//!
+//! - every action is one of Zmail's, and every context one its views set;
+//! - every key is a real key name;
+//! - a key without Cmd, Ctrl or Alt (one a text field types) is only bound
+//!   in a context with `!TextInput`, and inside a pane rather than on the
+//!   bare window; and only for an action the bundled
+//!   keymap binds, so a menu never shows it as the key equivalent;
+//! - the keys of Quit, Settings… and the command palette stay theirs;
+//! - no action loses its only key, nor its only chord, so every command
+//!   keeps a key and the menus keep showing a chord.
+//!
+//! The first problem found is the reason the file is ignored as a whole:
+//! a broken file never half-applies, and never stops the app starting.
+//!
+//! [`bind_keymap`] binds the user's chorded keys first as well as last:
+//! first so menus and the command palette (which show an action's first
+//! binding, as the macOS menu bar does) show the user's key, last so it
+//! wins over the bundled keys. A bundled binding the user's takes over
+//! completely (the same keys in the same context) is dropped, so no menu
+//! shows a key that now does something else.
 
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use gpui::{App, Global, KeyBinding, KeyBindingContextPredicate};
+use gpui::{App, Global, KeyBinding, KeyBindingContextPredicate, KeyContext, KeybindingKeystroke};
 use serde_json::Value;
 use zmail_core::preferences::KeymapName;
 use zmail_store::LocalStore;
@@ -58,6 +91,50 @@ pub(crate) const MACOS_KEYMAP: &str = include_str!("../keymaps/macos.json");
 /// pass the keys on to the conversation behind them.
 pub(crate) const GMAIL_KEYMAP: &str = include_str!("../keymaps/gmail.json");
 
+/// The user's keymap file's name, in the store's folder.
+pub(crate) const USER_KEYMAP_FILE: &str = "keymap.json";
+
+/// The largest user keymap file read, so a stray huge file is refused
+/// rather than read into memory.
+const USER_KEYMAP_MAX_BYTES: u64 = 1024 * 1024;
+
+/// The key contexts Zmail's views set, which a user keymap's `context`
+/// can name (besides `os`, which every context has). `tests` checks the
+/// list against the views' `KEY_CONTEXT` constants.
+pub(crate) const KNOWN_CONTEXTS: &[&str] = &[
+    "Workspace",
+    "Sidebar",
+    "MessageList",
+    "Reader",
+    "OutboxDetail",
+    "ComposeWindow",
+    "Compose",
+    "RecipientField",
+    "showing_suggestions",
+    "AccountSetup",
+    "CommandPalette",
+    "SettingsWindow",
+    "SettingsNav",
+    "TextInput",
+    "Menu",
+    "Select",
+    "Modal",
+];
+
+/// The action namespaces a user keymap can bind: Zmail's commands, the
+/// components' and the text fields'. Not GPUI's own (`zed::NoAction`),
+/// which would unbind keys.
+const USER_ACTION_NAMESPACES: &[&str] = &["zmail::", "zmail_components::", "text_input::"];
+
+/// The actions whose bundled keys a user keymap can't give to anything
+/// else: the ways to quit, to Settings (where the keymap choice is) and to
+/// every other command.
+const RESERVED_ACTIONS: &[&str] = &[
+    "zmail::Quit",
+    "zmail::OpenSettings",
+    "zmail::ToggleCommandPalette",
+];
+
 /// The bundled keymaps this platform loads, in order.
 pub(crate) fn platform_keymaps() -> &'static [&'static str] {
     if cfg!(target_os = "macos") {
@@ -67,47 +144,65 @@ pub(crate) fn platform_keymaps() -> &'static [&'static str] {
     }
 }
 
+/// One binding of a keymap file, and where it is in the file.
+struct Entry {
+    /// "section 2, \"ctrl-x\"", for error messages.
+    place: String,
+    binding: KeyBinding,
+}
+
 /// Parses a keymap file into bindings. Every action must be registered and
 /// every keystroke and context must parse; the first problem is an error,
 /// so a broken keymap fails loudly in tests rather than dropping keys.
 pub(crate) fn parse_keymap(source: &str, cx: &App) -> Result<Vec<KeyBinding>> {
+    Ok(parse_entries(source, cx)?
+        .into_iter()
+        .map(|entry| entry.binding)
+        .collect())
+}
+
+fn parse_entries(source: &str, cx: &App) -> Result<Vec<Entry>> {
     let sections: Value = serde_json::from_str(source).context("the keymap is not valid JSON")?;
     let sections = sections
         .as_array()
         .context("the keymap must be a JSON array of sections")?;
 
-    let mut bindings = Vec::new();
+    let mut entries = Vec::new();
     for (index, section) in sections.iter().enumerate() {
+        // Counted from 1, as people count them.
+        let number = index + 1;
         let section = section
             .as_object()
-            .with_context(|| format!("keymap section {index} is not an object"))?;
+            .with_context(|| format!("keymap section {number} is not an object"))?;
         let context = match section.get("context") {
             None | Some(Value::Null) => None,
             Some(Value::String(context)) => Some(Rc::new(
                 KeyBindingContextPredicate::parse(context)
-                    .with_context(|| format!("keymap section {index}: bad context {context:?}"))?,
+                    .with_context(|| format!("keymap section {number}: bad context {context:?}"))?,
             )),
-            Some(other) => bail!("keymap section {index}: context must be a string, not {other}"),
+            Some(other) => bail!("keymap section {number}: context must be a string, not {other}"),
         };
-        let entries = section
+        let bindings = section
             .get("bindings")
             .and_then(Value::as_object)
-            .with_context(|| format!("keymap section {index} has no bindings object"))?;
+            .with_context(|| format!("keymap section {number} has no bindings object"))?;
 
-        for (keystrokes, target) in entries {
+        for (keystrokes, target) in bindings {
+            let place = format!("keymap section {number}, {keystrokes:?}");
             let (name, arguments) = match target {
                 Value::String(name) => (name.as_str(), None),
                 Value::Array(parts) => match parts.as_slice() {
                     [Value::String(name), arguments] => (name.as_str(), Some(arguments.clone())),
-                    _ => bail!(
-                        "keymap section {index}, {keystrokes:?}: expected [\"action\", {{arguments}}]"
-                    ),
+                    _ => bail!("{place}: expected [\"action\", {{arguments}}]"),
                 },
-                other => bail!("keymap section {index}, {keystrokes:?}: bad action {other}"),
+                Value::Null => bail!(
+                    "{place}: a key can't be bound to null; bind it to another action instead"
+                ),
+                other => bail!("{place}: bad action {other}"),
             };
-            let action = cx.build_action(name, arguments).map_err(|error| {
-                anyhow!("keymap section {index}, {keystrokes:?}: action {name}: {error}")
-            })?;
+            let action = cx
+                .build_action(name, arguments)
+                .map_err(|error| anyhow!("{place}: action {name}: {error}"))?;
             let binding = KeyBinding::load(
                 keystrokes,
                 action,
@@ -116,11 +211,11 @@ pub(crate) fn parse_keymap(source: &str, cx: &App) -> Result<Vec<KeyBinding>> {
                 None,
                 cx.keyboard_mapper().as_ref(),
             )
-            .map_err(|error| anyhow!("keymap section {index}, {keystrokes:?}: {error}"))?;
-            bindings.push(binding);
+            .map_err(|error| anyhow!("{place}: {error}"))?;
+            entries.push(Entry { place, binding });
         }
     }
-    Ok(bindings)
+    Ok(entries)
 }
 
 /// The bundled keymaps `keymap` loads on this platform, in order: later
@@ -131,6 +226,353 @@ pub(crate) fn keymaps_for(keymap: KeymapName) -> Vec<&'static str> {
         sources.push(GMAIL_KEYMAP);
     }
     sources
+}
+
+/// Every bundled binding for `keymap`: the components', the text input's
+/// and the bundled keymap files'.
+///
+/// A parse failure is a bug in a bundled file (the tests load them), so it
+/// is logged rather than stopping the app.
+fn bundled_bindings(keymap: KeymapName, cx: &App) -> Vec<KeyBinding> {
+    let mut bindings = components::actions::key_bindings();
+    bindings.extend(components::text_input::key_bindings());
+    for source in keymaps_for(keymap) {
+        match parse_keymap(source, cx) {
+            Ok(parsed) => bindings.extend(parsed),
+            Err(error) => eprintln!("zmail: a bundled keymap did not load: {error:#}"),
+        }
+    }
+    bindings
+}
+
+/// Whether every keystroke of `binding` has Cmd, Ctrl or Alt, so no text
+/// field types it.
+fn chorded(binding: &KeyBinding) -> bool {
+    binding.keystrokes().iter().all(|keystroke| {
+        let modifiers = keystroke.modifiers();
+        modifiers.platform || modifiers.control || modifiers.alt
+    })
+}
+
+/// Whether `keystroke` is a key a text field types, or edits with: one
+/// without Cmd, Ctrl or Alt other than Tab, Esc and the function keys
+/// (which the bundled keymap binds window-wide too).
+fn types_in_text_fields(keystroke: &KeybindingKeystroke) -> bool {
+    let modifiers = keystroke.modifiers();
+    if modifiers.platform || modifiers.control || modifiers.alt {
+        return false;
+    }
+    let key = keystroke.key();
+    !(key == "tab" || key == "escape" || function_key(key))
+}
+
+/// `f1` to `f24`.
+fn function_key(key: &str) -> bool {
+    key.strip_prefix('f')
+        .and_then(|number| number.parse::<u8>().ok())
+        .is_some_and(|number| (1..=24).contains(&number))
+}
+
+/// Whether `key` (as GPUI stores it, lower case) names a key: one
+/// character, or a named key.
+fn known_key(key: &str) -> bool {
+    const NAMED: &[&str] = &[
+        "enter",
+        "escape",
+        "tab",
+        "space",
+        "backspace",
+        "delete",
+        "insert",
+        "up",
+        "down",
+        "left",
+        "right",
+        "home",
+        "end",
+        "pageup",
+        "pagedown",
+    ];
+    let mut chars = key.chars();
+    let single = matches!((chars.next(), chars.next()), (Some(ch), None) if !ch.is_control());
+    single || NAMED.contains(&key) || function_key(key)
+}
+
+/// The first name in `predicate` that is not a context Zmail sets.
+fn unknown_context(predicate: &KeyBindingContextPredicate) -> Option<String> {
+    use KeyBindingContextPredicate as Predicate;
+    match predicate {
+        Predicate::Identifier(name) => {
+            (!KNOWN_CONTEXTS.contains(&name.as_ref())).then(|| name.to_string())
+        }
+        Predicate::Equal(key, _) | Predicate::NotEqual(key, _) => {
+            (key.as_ref() != "os").then(|| key.to_string())
+        }
+        Predicate::Not(inner) => unknown_context(inner),
+        Predicate::Descendant(left, right)
+        | Predicate::And(left, right)
+        | Predicate::Or(left, right) => unknown_context(left).or_else(|| unknown_context(right)),
+    }
+}
+
+/// Whether `predicate` is false whenever a text field has focus: it is
+/// `!TextInput`, or `… && !TextInput`.
+fn excludes_text_input(predicate: &KeyBindingContextPredicate) -> bool {
+    use KeyBindingContextPredicate as Predicate;
+    match predicate {
+        Predicate::Not(inner) => matches!(
+            &**inner,
+            Predicate::Identifier(name)
+                if name.as_ref() == components::text_input::KEY_CONTEXT
+        ),
+        Predicate::And(left, right) => excludes_text_input(left) || excludes_text_input(right),
+        _ => false,
+    }
+}
+
+/// The key context of the bare window, where a binding applies everywhere.
+fn window_context() -> KeyContext {
+    let mut context = KeyContext::new_with_defaults();
+    context.add(crate::workspace::KEY_CONTEXT);
+    context
+}
+
+/// A binding's keystrokes, to compare bindings by.
+fn keys_of(binding: &KeyBinding) -> Vec<String> {
+    binding
+        .keystrokes()
+        .iter()
+        .map(KeybindingKeystroke::unparse)
+        .collect()
+}
+
+/// Whether `user` takes `bundled` over everywhere it applies: the same
+/// keys in the same context.
+fn takes_over(user: &KeyBinding, bundled: &KeyBinding) -> bool {
+    user.predicate() == bundled.predicate() && keys_of(user) == keys_of(bundled)
+}
+
+/// The bindings to bind, in order: the user's chorded keys (so menus and
+/// the palette show them), the bundled bindings the user's don't take over,
+/// then all the user's (so they win).
+fn layered(bundled: Vec<KeyBinding>, user: &[KeyBinding]) -> Vec<KeyBinding> {
+    let mut bindings: Vec<KeyBinding> = user
+        .iter()
+        .filter(|binding| chorded(binding))
+        .cloned()
+        .collect();
+    bindings.extend(
+        bundled
+            .into_iter()
+            .filter(|bundled| !user.iter().any(|user| takes_over(user, bundled))),
+    );
+    bindings.extend(user.iter().cloned());
+    bindings
+}
+
+/// Parses the user's keymap file and checks it (see the module docs): its
+/// bindings, or the first problem, which says where in the file it is.
+pub(crate) fn parse_user_keymap(source: &str, cx: &App) -> Result<Vec<KeyBinding>> {
+    let entries = parse_entries(source, cx)?;
+    let bundled = bundled_bindings(KeymapName::Default, cx);
+    let window = [window_context()];
+
+    for Entry { place, binding } in &entries {
+        let name = binding.action().name();
+        if !USER_ACTION_NAMESPACES
+            .iter()
+            .any(|namespace| name.starts_with(namespace))
+        {
+            bail!("{place}: {name} is not one of Zmail's actions");
+        }
+        if let Some(predicate) = binding.predicate()
+            && let Some(context) = unknown_context(&predicate)
+        {
+            bail!(
+                "{place}: {context:?} is not a context Zmail has (it has {})",
+                KNOWN_CONTEXTS.join(", ")
+            );
+        }
+        for keystroke in binding.keystrokes() {
+            if !known_key(keystroke.key()) {
+                bail!("{place}: {:?} is not a key", keystroke.key());
+            }
+        }
+        if binding.keystrokes().iter().any(types_in_text_fields) {
+            let predicate = binding.predicate();
+            if !predicate.as_deref().is_some_and(excludes_text_input) {
+                bail!(
+                    "{place}: a key without secondary-, ctrl- or alt- would fire while typing; \
+                     add \"&& !TextInput\" to the section's context"
+                );
+            }
+            if predicate.is_none_or(|predicate| predicate.eval(&window)) {
+                bail!(
+                    "{place}: a key without secondary-, ctrl- or alt- only works inside a pane; \
+                     name one in the context, such as MessageList"
+                );
+            }
+            if !bundled
+                .iter()
+                .any(|bundled| bundled.action().name() == name)
+            {
+                bail!(
+                    "{place}: {name} has no key of its own, so it only takes keys with \
+                     secondary-, ctrl- or alt-"
+                );
+            }
+        }
+        let keys = keys_of(binding);
+        if let Some(reserved) = bundled.iter().find(|bundled| {
+            let owner = bundled.action().name();
+            RESERVED_ACTIONS.contains(&owner)
+                && owner != name
+                && keys.first() == keys_of(bundled).first()
+        }) {
+            bail!(
+                "{place}: {} is {}'s key and can't be bound to anything else",
+                keys_of(reserved).join(" "),
+                reserved.action().name()
+            );
+        }
+    }
+
+    let bindings: Vec<KeyBinding> = entries.into_iter().map(|entry| entry.binding).collect();
+    // Every action keeps a key, and one with a chord keeps a chord: the
+    // menus show an action's first key, and a plain one there would fire
+    // from panes that never bound it.
+    let layered = layered(bundled.clone(), &bindings);
+    let still_bound = layered
+        .iter()
+        .map(|binding| binding.action().name())
+        .collect::<BTreeSet<_>>();
+    let still_chorded = layered
+        .iter()
+        .filter(|binding| chorded(binding))
+        .map(|binding| binding.action().name())
+        .collect::<BTreeSet<_>>();
+    if let Some(lost) = bundled
+        .iter()
+        .find(|binding| !still_bound.contains(binding.action().name()))
+    {
+        let name = lost.action().name();
+        bail!(
+            "it takes {}, the only key of {name}; bind {name} to another key in the file too",
+            keys_of(lost).join(" ")
+        );
+    }
+    if let Some(lost) = bundled
+        .iter()
+        .find(|binding| chorded(binding) && !still_chorded.contains(binding.action().name()))
+    {
+        let name = lost.action().name();
+        bail!(
+            "it takes {}, the only key with secondary-, ctrl- or alt- of {name}; give {name} \
+             another such key in the file too",
+            keys_of(lost).join(" ")
+        );
+    }
+    Ok(bindings)
+}
+
+/// The user's keymap file, as the app read it at start-up.
+#[derive(Clone, Default)]
+pub(crate) struct UserKeymap {
+    /// Where the file is (beside the store).
+    pub(crate) path: Option<PathBuf>,
+    /// Its bindings, when it loaded.
+    pub(crate) bindings: Vec<KeyBinding>,
+    /// Why it was ignored, when it was.
+    pub(crate) error: Option<String>,
+}
+
+impl Global for UserKeymap {}
+
+impl UserKeymap {
+    /// Reads and checks the file at `path`. No file is no keymap; one that
+    /// can't be read or fails a check is ignored, with the reason.
+    pub(crate) fn load(path: &Path, cx: &App) -> Self {
+        let read = std::fs::metadata(path).and_then(|metadata| {
+            if metadata.len() > USER_KEYMAP_MAX_BYTES {
+                Err(std::io::Error::other("it is larger than 1 MB"))
+            } else {
+                std::fs::read_to_string(path)
+            }
+        });
+        let (bindings, error) = match read {
+            Ok(source) => match parse_user_keymap(&source, cx) {
+                Ok(bindings) => (bindings, None),
+                Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (Vec::new(), None),
+            Err(error) => (Vec::new(), Some(format!("it can't be read: {error}"))),
+        };
+        Self {
+            path: Some(path.to_path_buf()),
+            bindings,
+            error,
+        }
+    }
+
+    /// The user's keymap the app read, if it read one.
+    pub(crate) fn get(cx: &App) -> Option<&Self> {
+        cx.try_global::<Self>()
+    }
+
+    /// What the window says when the file was ignored.
+    pub(crate) fn notice(&self) -> Option<String> {
+        self.error.as_ref().map(|error| {
+            format!("Your keymap file isn't used: {error}. Settings → Keyboard says where it is.")
+        })
+    }
+
+    /// What Settings → Keyboard says about the file: where it is, what it
+    /// did, and that a change needs a restart.
+    pub(crate) fn summary(&self) -> Option<String> {
+        let path = self.path.as_ref()?.display();
+        Some(match (&self.error, self.bindings.len()) {
+            (Some(error), _) => format!(
+                "Your keymap file, {path}, isn't used: {error}. Fix it, then restart Zmail."
+            ),
+            (None, 0) if !self.path.as_ref()?.exists() => format!(
+                "To choose your own shortcuts, write a keymap file at {path}. Zmail reads it \
+                 when it starts."
+            ),
+            (None, 1) => format!(
+                "Your keymap file, {path}, adds 1 shortcut. Restart Zmail after changing it."
+            ),
+            (None, count) => format!(
+                "Your keymap file, {path}, adds {count} shortcuts. Restart Zmail after \
+                 changing it."
+            ),
+        })
+    }
+}
+
+/// Where the user's keymap file is for `store`: in its folder.
+pub(crate) fn user_keymap_path(store: &LocalStore) -> Option<PathBuf> {
+    store
+        .path()
+        .parent()
+        .map(|folder| folder.join(USER_KEYMAP_FILE))
+}
+
+/// Reads the user's keymap file beside `store` for [`bind_keymap`] to bind,
+/// and returns what to tell the user when it was ignored. Call it once the
+/// store is open, before binding the keymap; it is not read again until
+/// Zmail restarts.
+pub(crate) fn load_user_keymap(store: &LocalStore, cx: &mut App) -> Option<String> {
+    let path = user_keymap_path(store)?;
+    let keymap = UserKeymap::load(&path, cx);
+    if let Some(error) = &keymap.error {
+        eprintln!(
+            "zmail: the keymap file {} isn't used: {error}",
+            path.display()
+        );
+    }
+    let notice = keymap.notice();
+    cx.set_global(keymap);
+    notice
 }
 
 /// The keymap the app has bound, so views can say which one is active.
@@ -145,21 +587,16 @@ pub(crate) fn active_keymap(cx: &App) -> KeymapName {
 }
 
 /// Replaces every key binding with the ones for `keymap`: the components',
-/// the text input's and the bundled keymap files. Call it at startup before
+/// the text input's and the bundled keymap files', then the user's keymap
+/// file's (see [`load_user_keymap`]). Call it at startup before
 /// [`crate::menus::init`], and through [`use_keymap`] afterwards.
-///
-/// A parse failure is a bug in a bundled file (the tests load them), so it
-/// is logged rather than stopping the app.
 pub(crate) fn bind_keymap(keymap: KeymapName, cx: &mut App) {
+    let bundled = bundled_bindings(keymap, cx);
+    let user = UserKeymap::get(cx)
+        .map(|user| user.bindings.clone())
+        .unwrap_or_default();
     cx.clear_key_bindings();
-    cx.bind_keys(components::actions::key_bindings());
-    cx.bind_keys(components::text_input::key_bindings());
-    for source in keymaps_for(keymap) {
-        match parse_keymap(source, cx) {
-            Ok(bindings) => cx.bind_keys(bindings),
-            Err(error) => eprintln!("zmail: a bundled keymap did not load: {error:#}"),
-        }
-    }
+    cx.bind_keys(layered(bundled, &user));
     cx.set_global(ActiveKeymap(keymap));
 }
 
@@ -573,6 +1010,13 @@ mod tests {
                 (
                     r#"[{"context": "MessageList || Reader", "bindings": {"secondary-r": "zmail::Forward"}}]"#,
                     "the only key of zmail::Reply",
+                ),
+                (
+                    r#"[
+                        {"context": "MessageList || Reader", "bindings": {"secondary-r": "zmail::Forward"}},
+                        {"context": "MessageList && !TextInput", "bindings": {"y": "zmail::Reply"}}
+                    ]"#,
+                    "the only key with secondary-, ctrl- or alt- of zmail::Reply",
                 ),
             ] {
                 let error = parse_user_keymap(source, cx).expect_err(source);
