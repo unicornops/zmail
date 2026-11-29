@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.54.0](https://github.com/unicornops/zmail/compare/v0.53.0...v0.54.0) (2026-11-29)
+
+
+### Features
+
+* **compose:** message templates kept on this device ([#609](https://github.com/unicornops/zmail/issues/609)) ([5384a28](https://github.com/unicornops/zmail/commit/5384a286967e3894bde3f782f0a635c96a210727))
+
 ## [0.53.0](https://github.com/unicornops/zmail/compare/v0.52.1...v0.53.0) (2026-11-29)
 
 
