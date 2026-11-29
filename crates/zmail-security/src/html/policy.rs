@@ -111,10 +111,7 @@ impl UrlPolicy {
             return (used_as == ResourceUse::Image && is_allowed_data_image(value))
                 .then(|| value.to_owned());
         }
-        let url = Url::parse(value).ok()?;
-        if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
-            return None;
-        }
+        let url = remote_address(value)?;
         let address = url.to_string();
         let index = match self.remote_index.get(&address) {
             Some(&index) => index,
@@ -149,6 +146,13 @@ impl UrlPolicy {
             self.remote_index.retain(|_, index| *index < checkpoint.0);
         }
     }
+}
+
+/// A resource address that is remote: an `http:` or `https:` URL with a
+/// host. Its string form is the address [`RemoteResource::url`] records.
+pub(crate) fn remote_address(raw: &str) -> Option<Url> {
+    let url = Url::parse(trim_url(raw)).ok()?;
+    (matches!(url.scheme(), "http" | "https") && url.host().is_some()).then_some(url)
 }
 
 /// The target of an `href`, when it is one a message may link to.

@@ -74,7 +74,7 @@ GPUI (pinned to a Zed stable release, see `docs/upstream/zed.md`) ships AccessKi
 ### Content
 
 - The reader renders message bodies as text, and HTML is converted to text before display.
-- Remote content stays blocked by default (allowed only per message for the session, or always for a sender the user chose, and then only in mail the user's mail server confirms is from that sender's domain, from the topmost `Authentication-Results` only, and only public `https:` addresses; ADR 0006, [Sender checks](./features.md#sender-checks)), and attachments are only saved on explicit user action.
+- Remote content stays blocked by default (allowed only per message for the session, or always for a sender the user chose, and then only in mail the user's mail server confirms is from that sender's domain, from the topmost `Authentication-Results` only, and only public `https:` addresses; ADR 0006, [Sender checks](./features.md#sender-checks)); its notice counts the remote images that look like trackers, judged from the markup without loading anything ([Trackers](./features.md#trackers)), and attachments are only saved on explicit user action.
 - A saved or opened attachment is marked as downloaded from the internet (`AttachmentBlob::save_to` and `save_new`, so every caller gets it): `com.apple.quarantine` on macOS, so Gatekeeper checks it, and a `Zone.Identifier` stream with `ZoneId=3` on Windows, so SmartScreen and Office's Protected View treat it as from the Internet zone. Marking is best effort: on a file system that cannot carry the mark (FAT, many network shares) the file is saved unmarked. Linux has no such mark.
 
 ### Manual screen-reader check

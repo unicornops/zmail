@@ -136,6 +136,10 @@ pub(crate) enum FixtureView {
     ReaderAttachments,
     /// The reader on a conversation whose message could not be downloaded.
     ReaderDownloadFailed,
+    /// The reader on an HTML newsletter whose blocked remote images
+    /// include two that look like trackers (#139): the count in the
+    /// remote-content notice.
+    ReaderTrackers,
     /// The `accounts` view with the command palette open and "arch" typed:
     /// commands and folders across accounts, matched letters highlighted.
     CommandPalette,
@@ -285,6 +289,7 @@ impl FixtureView {
             "reader-safety-dmarc" => Self::ReaderSafetyDmarc,
             "reader-attachments" => Self::ReaderAttachments,
             "reader-download-failed" => Self::ReaderDownloadFailed,
+            "reader-trackers" => Self::ReaderTrackers,
             "command-palette" => Self::CommandPalette,
             "cheat-sheet" => Self::CheatSheet,
             "settings-accounts" => Self::SettingsAccounts,
@@ -389,6 +394,11 @@ pub(crate) fn seed(store: &LocalStore, view: FixtureView, now: u64) -> Result<In
     }
     if let Some(thread) = safety_thread(view, now) {
         snapshot.mailboxes[0].threads.insert(0, thread);
+    }
+    if view == FixtureView::ReaderTrackers {
+        snapshot.mailboxes[0]
+            .threads
+            .insert(0, thread_snapshot(&TRACKERS_THREAD, now));
     }
     let blobs = store
         .sync_target(account_id)?
@@ -596,6 +606,9 @@ pub(crate) fn seed(store: &LocalStore, view: FixtureView, now: u64) -> Result<In
         }
         FixtureView::ReaderAttachments => {
             InitialView::Thread(thread_id(store, account_id, "inbox", ATTACHMENTS_SUBJECT)?)
+        }
+        FixtureView::ReaderTrackers => {
+            InitialView::Thread(thread_id(store, account_id, "inbox", TRACKERS_SUBJECT)?)
         }
         FixtureView::ReaderDownloadFailed => InitialView::ThreadDownloadFailed(thread_id(
             store,
@@ -808,6 +821,38 @@ fn store_attachment_contents(
     }
     Ok(())
 }
+
+/// Subject of the `reader-trackers` view's thread.
+const TRACKERS_SUBJECT: &str = "This week at the Example Market";
+
+/// The `reader-trackers` view's thread: a newsletter with a remote
+/// banner and product picture, a 1x1 open pixel and a hidden one, all
+/// blocked.
+const TRACKERS_THREAD: Thread = Thread {
+    id: "t-trackers",
+    subject: TRACKERS_SUBJECT,
+    flagged: false,
+    messages: &[Message {
+        sender: "Example Market <news@example.org>",
+        minutes_ago: 20,
+        is_read: false,
+        body: "<table width=\"100%\" cellpadding=\"0\" cellspacing=\"0\"><tr>\
+               <td align=\"center\" style=\"padding:16px\">\
+               <img src=\"https://images.example.org/market/banner.png\" width=\"560\" \
+               height=\"120\" alt=\"Example Market\">\
+               <h2 style=\"font-family:Georgia,serif\">Autumn vegetables are in</h2>\
+               <p>Squash, kale and the first leeks of the season, from farms within \
+               fifty miles.</p>\
+               <img src=\"https://images.example.org/market/squash.jpg\" width=\"260\" \
+               alt=\"A box of squash\">\
+               <p><a href=\"https://example.org/market/order\">Order for Saturday</a></p>\
+               <img src=\"https://t.example.org/open/8812.gif\" width=\"1\" height=\"1\" \
+               alt=\"\">\
+               <img src=\"https://t.example.org/beacon?u=8812\" style=\"display:none\" alt=\"\">\
+               </td></tr></table>",
+        attachments: &[],
+    }],
+};
 
 /// Subject of the `reader-attachments` view's thread.
 const ATTACHMENTS_SUBJECT: &str = "Files for Thursday's design review";
@@ -1727,6 +1772,7 @@ fn thread_snapshot(thread: &Thread, now: u64) -> ThreadSnapshot {
                 .body
                 .starts_with('<')
                 .then(|| zmail_security::sanitize_html_for_display(message.body));
+            let has_remote_content = html.as_ref().is_some_and(|html| html.has_remote_content);
             let preview = html
                 .as_ref()
                 .map_or(message.body, |html| html.text.as_str())
@@ -1744,7 +1790,7 @@ fn thread_snapshot(thread: &Thread, now: u64) -> ThreadSnapshot {
                 body_text: html.is_none().then(|| message.body.to_owned()),
                 raw_html: html.is_some().then(|| message.body.to_owned()),
                 sanitized_html: html.map(|html| html.html),
-                has_remote_content: false,
+                has_remote_content,
                 is_read: message.is_read,
                 is_flagged: thread.flagged,
                 received_at: utc_timestamp(now.saturating_sub(message.minutes_ago * 60)),
@@ -1865,6 +1911,7 @@ mod tests {
             "reader-safety-dmarc",
             "reader-attachments",
             "reader-download-failed",
+            "reader-trackers",
             "command-palette",
             "cheat-sheet",
             "settings-accounts",
@@ -2065,6 +2112,27 @@ mod tests {
         let contents = store.attachment_blob(attachment.id)?.read()?;
         assert_eq!(contents.len() as u64, attachment.size_bytes);
         assert!(contents.starts_with(b"q4-roadmap-draft.pdf is a made-up attachment"));
+        Ok(())
+    }
+
+    #[test]
+    fn reader_trackers_opens_a_newsletter_with_two_trackers() -> Result<()> {
+        let (store, initial_view) = seeded(FixtureView::ReaderTrackers)?;
+        let InitialView::Thread(thread_id) = initial_view else {
+            bail!("the reader-trackers fixture should open a thread, not {initial_view:?}");
+        };
+        let thread = store
+            .thread_view(thread_id)?
+            .context("the trackers thread should exist")?;
+        assert_eq!(thread.subject, TRACKERS_SUBJECT);
+        assert!(thread.has_remote_content);
+        let html = store
+            .message_render_parts(thread.messages[0].id)?
+            .and_then(|parts| parts.html)
+            .context("the newsletter keeps its HTML")?;
+        let document = zmail_security::html::sanitize_html(&html, &Default::default());
+        assert_eq!(document.remote.len(), 4);
+        assert_eq!(document.tracker_count(), 2);
         Ok(())
     }
 

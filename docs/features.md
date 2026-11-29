@@ -75,6 +75,18 @@ Which field Zmail trusts, and why:
 - **Proton Mail** shows no sender checks: its header does not say which results Proton's own servers added, so none is shown rather than one that may not be theirs. Mail synced before this release has none either.
 - **Microsoft 365 and Outlook.com** write their field without the server name RFC 8601 requires. Zmail reads it anyway, because which field it trusts depends on its position, not its name; those messages show no "Checked by".
 
+## Trackers
+
+Many newsletters and sales emails carry trackers: remote images whose only job is to be fetched, so the sender learns that you opened the message, when, and from which network. Remote content is blocked until you allow it, so an unloaded tracker tells the sender nothing. When some of a message's remote images look like trackers, its remote-content notice in the reader says how many ("Remote content is blocked in this message to protect your privacy, including 2 images that look like trackers"); it says nothing extra when there are none (#139).
+
+Zmail judges this from the message's HTML alone and never loads anything to decide. An image with a remote address counts when:
+
+- **it is tiny:** every side it gives is at most 2 pixels (in its `width` and `height` or its inline style), or a side is 0. A 600 by 1 divider line or a 1 by 40 spacer is not counted;
+- **it is hidden** by its own markup: `display:none` or `visibility:hidden` in its inline style, or the `hidden` attribute;
+- **its address is a well-known open-tracking address** of an email service: Mailchimp, Twilio SendGrid, Salesforce Marketing Cloud, Constant Contact, Amazon SES, Mailtrack, Streak or Yesware. Only the address each uses for opens counts, never the same services' ordinary images or links.
+
+Each address counts once, and the rules lean towards missing a tracker rather than accusing an ordinary image. Load remote content still loads every allowed image, trackers included, and the notice then says how many of them looked like trackers. The terminal UI never shows remote images, so it shows no count.
+
 ## Your own keys in the desktop app
 
 The desktop app reads a keymap file of your own, `keymap.json` in the store's folder, beside the terminal UI's `tui-keymap.json` (see [Where Zmail keeps its data](./install.md#where-zmail-keeps-its-data): `~/.local/share/zmail/keymap.json` on Linux, `~/Library/Application Support/zmail/keymap.json` on macOS, `%APPDATA%\zmail\keymap.json` on Windows, or in `ZMAIL_DATA_DIR`). Zmail reads it when it starts, so restart Zmail after changing it; Settings → Keyboard shows where it is, how many shortcuts it adds, or why it isn't used. The format is the one of the keymaps Zmail ships (`crates/zmail-ui/keymaps/default.json` in the source, Zed's format): a JSON array of sections, each with an optional `context` and `bindings` from keys to actions:

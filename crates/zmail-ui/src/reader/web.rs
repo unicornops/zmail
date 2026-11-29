@@ -134,12 +134,19 @@ impl ReaderWeb {
     /// and runs it through `zmail_render::prepare`. Only where the web
     /// renderer runs: elsewhere nothing is prepared and every message
     /// keeps the text view.
+    ///
+    /// Also counts the message's remote images that look like trackers,
+    /// for its remote-content notice: from the prepared message where the
+    /// web renderer runs, otherwise from its HTML (`count_trackers`).
     pub(super) fn prepare_message(&mut self, message: &ThreadMessage) {
-        if !self.formats()
-            || self
-                .prepared
-                .get(&message.id)
-                .is_some_and(|(body, _)| *body == message.rendered_body)
+        if !self.formats() {
+            self.count_trackers(message);
+            return;
+        }
+        if self
+            .prepared
+            .get(&message.id)
+            .is_some_and(|(body, _)| *body == message.rendered_body)
         {
             return;
         }
@@ -166,11 +173,46 @@ impl ReaderWeb {
         if let Err(zmail_render::HtmlUnavailable::TooComplex(reason)) = prepared.html() {
             eprintln!("zmail: message {} shows as text: {reason:?}", message.id);
         }
+        self.trackers.insert(
+            message.id,
+            (
+                message.rendered_body.clone(),
+                prepared.remote.tracker_count(),
+            ),
+        );
         self.prepared.insert(
             message.id,
             (message.rendered_body.clone(), Rc::new(prepared)),
         );
         self.documents.remove(&message.id);
+    }
+
+    /// Counts `message`'s remote images that look like trackers from its
+    /// HTML, once per body, when it shows as text. Only a message whose
+    /// stored flag says it has remote content is read; the count is 0 when
+    /// its HTML cannot be read.
+    fn count_trackers(&mut self, message: &ThreadMessage) {
+        if !message.has_remote_content
+            || self
+                .trackers
+                .get(&message.id)
+                .is_some_and(|(body, _)| *body == message.rendered_body)
+        {
+            return;
+        }
+        let count = match render_source(&self.store, message.id) {
+            Ok(Some(source)) => zmail_render::tracker_count(&source),
+            Ok(None) => 0,
+            Err(error) => {
+                eprintln!(
+                    "zmail: message {}'s trackers are not counted: its HTML could not be read: {error:#}",
+                    message.id
+                );
+                0
+            }
+        };
+        self.trackers
+            .insert(message.id, (message.rendered_body.clone(), count));
     }
 
     /// How many of `message_id`'s remote images look like trackers, once

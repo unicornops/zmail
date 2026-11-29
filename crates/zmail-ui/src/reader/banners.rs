@@ -16,6 +16,12 @@
 //! confirmed mail only), and its notice says why. The text view itself never
 //! loads anything: the choice is what HTML renderers are given.
 //!
+//! The notice also says how many of the message's remote images look
+//! like trackers (#139: tiny or hidden images, or well-known open-tracking
+//! addresses, judged by the sanitiser from the markup alone), quietly and
+//! only when there are any. Trackers load with the rest when the user
+//! allows remote content.
+//!
 //! Sender safety comes from `zmail_security::sender_safety` (#108), and
 //! what the banner says from `zmail_security::sender_warning`, which the
 //! terminal UI shows too. Each message gets at most one banner, at the
@@ -129,24 +135,39 @@ pub(crate) fn remote_content_state(
 pub(crate) fn remote_content_notice(
     message: &ThreadMessage,
     state: RemoteContentState,
-    _trackers: usize,
+    trackers: usize,
 ) -> String {
+    let trackers = trackers_clause(trackers);
     match state {
-        RemoteContentState::Blocked if !sender_is_suspect(message) && !sender_confirmed(message) => {
-            "Remote content is blocked in this message to protect your privacy. The sender isn't confirmed, so it can be loaded for this message only.".to_owned()
+        RemoteContentState::Blocked
+            if !sender_is_suspect(message) && !sender_confirmed(message) =>
+        {
+            format!(
+                "Remote content is blocked in this message to protect your privacy{trackers}. The sender isn't confirmed, so it can be loaded for this message only."
+            )
         }
         RemoteContentState::Blocked => {
-            "Remote content is blocked in this message to protect your privacy.".to_owned()
+            format!("Remote content is blocked in this message to protect your privacy{trackers}.")
         }
         RemoteContentState::AllowedForMessage => {
-            "Remote content is allowed in this message until Zmail quits.".to_owned()
+            format!("Remote content is allowed in this message until Zmail quits{trackers}.")
         }
         RemoteContentState::AllowedForSender => {
             let address = sender_identity(&message.sender)
                 .1
                 .unwrap_or_else(|| sender_identity(&message.sender).0);
-            format!("Remote content from {address} is always allowed.")
+            format!("Remote content from {address} is always allowed{trackers}.")
         }
+    }
+}
+
+/// What the notice's first sentence adds for `count` images that look
+/// like trackers (`zmail_security::html`, #139): nothing for none.
+fn trackers_clause(count: usize) -> String {
+    match count {
+        0 => String::new(),
+        1 => ", including 1 image that looks like a tracker".to_owned(),
+        count => format!(", including {count} images that look like trackers"),
     }
 }
 

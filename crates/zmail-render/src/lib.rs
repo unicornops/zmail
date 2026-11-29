@@ -26,7 +26,9 @@
 //!   keep their address; a renderer may load exactly those, from
 //!   [`RemoteContent::allowed_origins`], and must still refuse any address
 //!   that resolves to a private network ([`is_public_remote_url`] checks
-//!   the address as written).
+//!   the address as written). [`RemoteContent::tracker_count`] says how
+//!   many of the remote images look like trackers (#139), judged from the
+//!   markup by the sanitiser; it never changes what loads.
 //! - **Theme**: a [`ThemeHint`] for the renderer's colours.
 //!
 //! Preparing loads nothing and touches no network.
@@ -228,7 +230,10 @@ impl RemoteContent {
 
     /// How many resources look like trackers, whether or not they load.
     pub fn tracker_count(&self) -> usize {
-        0
+        self.resources
+            .iter()
+            .filter(|resource| resource.tracker)
+            .count()
     }
 }
 
@@ -373,8 +378,18 @@ pub fn prepare(source: &RenderSource, options: &PrepareOptions) -> PreparedMessa
 /// How many remote images in `source`'s HTML look like trackers, as
 /// [`prepare`] would count them; for a frontend that shows the message
 /// without preparing it. Loads nothing.
-pub fn tracker_count(_source: &RenderSource) -> usize {
-    0
+/// A body stored before ADR 0006 has no remote content to count.
+pub fn tracker_count(source: &RenderSource) -> usize {
+    if source.html_is_legacy {
+        return 0;
+    }
+    source
+        .html
+        .as_deref()
+        .filter(|html| !html.trim().is_empty())
+        .map_or(0, |html| {
+            sanitize_html(html, &SanitizeOptions::default()).tracker_count()
+        })
 }
 
 /// The bytes of an inline part the store keeps, decrypted on demand.

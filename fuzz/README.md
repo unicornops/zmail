@@ -9,6 +9,7 @@ hostile input under AddressSanitizer.
 | --- | --- |
 | `zmail_parse` | `zmail_imap::hydrated_body_from_rfc822` (zmail's real parse, body split, HTML sanitiser, attachment extraction and threading headers), the sync-time header reads it mirrors from zmail-imap (`accumulate_fetch`, `conversation_key`), and a sweep of mail-parser's view API over every part and nested message |
 | `authentication_results` | `zmail_security::authentication_results`: the RFC 8601 parser (comments, quoted strings, folding, the limits), the trust rule and the sender checks on a hostile `Authentication-Results` value, and `zmail_core::threading::topmost_authentication_results` keeping only the topmost field |
+| `html_trackers` | `zmail_security::html::sanitize_html` on hostile HTML with remote content blocked and allowed, checking the images that look like trackers (#139): never more than the remote resources, the same either way, always remote addresses, none for mail too complex to sanitise |
 | `encodify_decoders` | encodify's base64, quoted-printable, RFC 2047, UTF-7 and percent decoders and mail-parser's charset and transfer decoding, with checks that `decoded_len` is exact, buffers are never overrun and every string is valid UTF-8 |
 
 The crate is not a workspace member: it needs nightly and has its own

@@ -1,19 +1,20 @@
 //! A tokenizer pass over the original markup before it is parsed into a
 //! tree: it counts elements and approximate nesting against the caps,
-//! collects `<style>` blocks for the CSS pass, and keeps the `<body>` tag's
-//! presentational attributes, which fragment parsing drops.
+//! collects `<style>` blocks for the CSS pass, keeps the `<body>` tag's
+//! presentational attributes, which fragment parsing drops, and notes the
+//! images that look like trackers (`trackers`).
 //!
 //! It runs in linear time and memory whatever the input, so markup that
 //! would make the tree builder slow (deep nesting makes some of its steps
 //! walk the whole stack of open elements) is refused before it is built.
 
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::HashSet};
 
 use html5ever::tokenizer::{Tag, TagKind, Token, TokenSink, TokenSinkResult};
 
 use super::{
     Complexity, MAX_ELEMENTS, MAX_PREPASS_DEPTH, MAX_STYLE_BYTES, elements, elements::OpenElements,
-    text::tokenize,
+    text::tokenize, trackers,
 };
 
 /// What the pre-pass found.
@@ -27,6 +28,9 @@ pub(crate) struct PrePass {
     style_too_large: bool,
     /// The first `<body>` tag's attributes, as (name, value).
     pub(crate) body_attributes: Vec<(String, String)>,
+    /// The addresses of images that look like trackers, as the URL policy
+    /// records them.
+    pub(crate) tracker_addresses: HashSet<String>,
 }
 
 impl PrePass {
@@ -116,6 +120,17 @@ impl State {
                     )
                 })
                 .collect();
+        }
+        // The tree builder reads `<image>` as `<img>`.
+        if matches!(name, "img" | "image") {
+            let attributes: Vec<(&str, &str)> = tag
+                .attrs
+                .iter()
+                .map(|attribute| (&*attribute.name.local, &*attribute.value))
+                .collect();
+            if let Some(address) = trackers::tracker_address(&attributes) {
+                self.found.tracker_addresses.insert(address);
+            }
         }
         if name == "style" {
             // Each block is its own stylesheet: one that ends inside a

@@ -26,6 +26,9 @@
 //! 4. CSS, inline and in `<style>`, goes through the CSS pass (`css`).
 //! 5. The text derivation (`text`) reads the result into the text view's
 //!    paragraphs and link ranges.
+//! 6. Remote images that look like trackers, noted by the pre-pass from
+//!    each `<img>` tag (`trackers`), are marked
+//!    ([`RemoteResource::tracker`]).
 //!
 //! Nothing here loads anything.
 
@@ -469,6 +472,9 @@ fn sanitize(input: &str, mut policy: UrlPolicy) -> SanitizedDocument {
         text::derive(&html, text::Markup::Sanitized)
     };
     fill_link_texts(&mut policy.links, &derived.text, &derived.links);
+    for resource in &mut policy.remote {
+        resource.tracker = prepass.tracker_addresses.contains(&resource.url);
+    }
     let (html, too_complex) = if derived.deepest > MAX_DEPTH {
         (None, Some(Complexity::TooDeep))
     } else {

@@ -171,6 +171,14 @@ Before any engine sees a message:
    owner; until then, remote content stays blocked by default and the
    choice to load it is per message.
 
+   The remote-content notice also says how many remote images look like
+   trackers (#139): tiny, hidden by their own markup, or at a well-known
+   open-tracking address, judged by the sanitiser's pre-pass from the
+   markup alone (`zmail_security::html`, its `trackers` module;
+   `RemoteResource::tracker`). It never changes what loads; whether
+   trackers should stay blocked after "Load remote content" is an open
+   decision for the owner.
+
 ### 3. Web renderer hardening (every OS)
 
 - **JavaScript off for mail content**: `allowsContentJavaScript = false`
