@@ -1,5 +1,6 @@
 //! Real JMAP adapter for Phase 2.
 
+mod auto_reply;
 mod batches;
 mod body_index;
 mod changes;

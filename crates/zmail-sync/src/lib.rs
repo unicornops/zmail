@@ -1,5 +1,7 @@
 //! Background runtime bootstrap and sync supervision for Phase 3.
 
+#[cfg(test)]
+mod auto_reply_tests;
 mod backoff;
 mod identities;
 mod imap_watch;

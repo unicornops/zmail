@@ -1909,3 +1909,155 @@ fn a_refused_password_on_microsofts_servers_says_to_use_oauth() {
     );
     assert!(app.store.list_accounts().expect("accounts").is_empty());
 }
+
+/// Adds a JMAP account, Fastmail, whose automatic replies are on until 31
+/// October (the tests' clock reads 15 October); returns its id.
+fn seed_auto_reply(store: &LocalStore) -> i64 {
+    use zmail_core::{CachePolicySummary, NewAccount, NewIdentity, auto_reply::AutoReply};
+    let jmap = store
+        .insert_account(&NewAccount {
+            display_name: "Fastmail".to_owned(),
+            protocol: ProtocolKind::Jmap,
+            auth: AuthKind::Password,
+            endpoint: "https://api.fast.example/jmap/session".to_owned(),
+            username: "me@fast.example".to_owned(),
+            cache_policy: CachePolicySummary::performance_first(),
+            outgoing: None,
+            identities: vec![NewIdentity {
+                display_name: "Me".to_owned(),
+                email_address: "me@fast.example".to_owned(),
+                signature: String::new(),
+                is_primary: true,
+            }],
+        })
+        .expect("stored");
+    store
+        .record_auto_reply(
+            jmap,
+            Some(&AutoReply {
+                enabled: true,
+                from_date: None,
+                to_date: Some("2026-11-01T00:00:00Z".to_owned()),
+                subject: Some("Away \x1b[2Jnow".to_owned()),
+                text_body: Some("I'm away until November.\nMe".to_owned()),
+                html_body: None,
+            }),
+        )
+        .expect("kept");
+    jmap
+}
+
+#[test]
+fn change_shows_automatic_replies_and_their_form_checks_them() {
+    let store = seeded_store();
+    let jmap = seed_auto_reply(&store);
+    let (mut app, _) = setup_app(store.clone(), environment(), true);
+    keys(&mut app, "sa");
+
+    // An IMAP account: why there are none.
+    keys(&mut app, "c");
+    for _ in 0..crate::accounts::AUTO_REPLY_ROW {
+        key(&mut app, KeyCode::Down);
+    }
+    let text = screen(&mut app, 80, 24);
+    assert!(text.contains("Automatic replies"), "{text}");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(
+        app.status.as_deref(),
+        Some("Not available for this account yet: Zmail sets automatic replies on JMAP accounts only")
+    );
+    assert!(
+        app.edit
+            .as_ref()
+            .is_some_and(|edit| edit.auto_reply_form.is_none())
+    );
+    key(&mut app, KeyCode::Esc);
+
+    // The JMAP account: on until 31 October.
+    let index = app
+        .accounts
+        .iter()
+        .position(|account| account.id == jmap)
+        .expect("listed");
+    for _ in 0..index {
+        key(&mut app, KeyCode::Down);
+    }
+    keys(&mut app, "c");
+    for _ in 0..crate::accounts::AUTO_REPLY_ROW {
+        key(&mut app, KeyCode::Down);
+    }
+    let text = screen(&mut app, 80, 24);
+    assert!(text.contains("On until 31 Oct"), "{text}");
+    assert_snapshot("account-auto-reply-80x24", &draw(&mut app, 80, 24));
+
+    // Ret opens the form, filtered for the terminal.
+    key(&mut app, KeyCode::Enter);
+    assert!(
+        app.edit
+            .as_ref()
+            .is_some_and(|edit| edit.auto_reply_form.is_some())
+    );
+    for (width, height) in [(80, 24), (160, 48)] {
+        let text = screen(&mut app, width, height);
+        assert!(text.contains("AUTOMATIC REPLIES"), "{text}");
+        assert!(text.contains("2026-10-31"), "{text}");
+        assert!(text.contains("I'm away until November."), "{text}");
+        assert_snapshot(
+            &format!("auto-reply-form-{width}x{height}"),
+            &draw(&mut app, width, height),
+        );
+    }
+
+    // ^X with nothing changed sends nothing.
+    control(&mut app, 'x');
+    assert_eq!(app.status.as_deref(), Some("Nothing changed"));
+    assert!(
+        app.edit
+            .as_ref()
+            .is_some_and(|edit| edit.auto_reply_form.is_none())
+    );
+
+    // A date Zmail can't read keeps the form open, saying why.
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Tab);
+    keys(&mut app, "next week");
+    control(&mut app, 'x');
+    assert_eq!(
+        app.status.as_deref(),
+        Some("First day: Enter a date like 2026-12-24, or leave it empty")
+    );
+    assert!(screen(&mut app, 80, 24).contains("Enter a date like"));
+    assert!(
+        app.edit
+            .as_ref()
+            .is_some_and(|edit| edit.auto_reply_form.is_some())
+    );
+    control(&mut app, 'c');
+    assert!(
+        app.edit
+            .as_ref()
+            .is_some_and(|edit| edit.auto_reply_form.is_none())
+    );
+
+    // Space on the switch turns them off; sending needs the sync service,
+    // which tests lack, and the stored reply stays as it was.
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Char(' '));
+    assert!(
+        app.edit
+            .as_ref()
+            .and_then(|edit| edit.auto_reply_form.as_ref())
+            .is_some_and(|form| !form.enabled())
+    );
+    control(&mut app, 'x');
+    assert_eq!(
+        app.status.as_deref(),
+        Some("This Zmail can't reach the server right now")
+    );
+    assert!(
+        store
+            .auto_reply(jmap)
+            .expect("reads")
+            .is_some_and(|reply| reply.enabled)
+    );
+}

@@ -1988,6 +1988,119 @@ fn jmap_identities_import_keep_local_edits_and_push_back() -> Result<()> {
     Ok(())
 }
 
+/// Switches James's automatic reply off again when a test ends, however it
+/// ends, so it never answers mail another test sends.
+struct AutoReplyOff;
+
+impl Drop for AutoReplyOff {
+    fn drop(&mut self) {
+        let _ = jmap_call(
+            "VacationResponse/set",
+            serde_json::json!({"update": {"singleton": {"isEnabled": false}}}),
+        );
+    }
+}
+
+/// The same instant, however the server writes it.
+fn same_instant(server: &serde_json::Value, sent: &str) -> bool {
+    let parse = zmail_core::time::parse_timestamp;
+    server
+        .as_str()
+        .and_then(parse)
+        .is_some_and(|instant| Some(instant) == parse(sent))
+}
+
+#[test]
+#[ignore = "requires docker compose and the Phase 2b live mail harness"]
+fn automatic_replies_are_read_and_set_on_james() -> Result<()> {
+    use zmail_core::auto_reply::{AutoReply, AutoReplyChange, AutoReplyPhase};
+
+    let _harness_lock = live_harness_lock();
+    let _harness = DockerMailHarness::start()?;
+    let _off = AutoReplyOff;
+    let store = Arc::new(LocalStore::open_ephemeral()?);
+    let account_id = store.insert_account(&jmap_account())?;
+    let secrets: Arc<dyn SecretStore> = InMemorySecretStore::shared();
+    secrets.set_account_secret(account_id, MAIL_HARNESS_JMAP_PASSWORD)?;
+    let runtime = BackgroundRuntime::start(2)?;
+    let sync_service = SyncService::new(runtime.handle().clone(), store.clone(), secrets);
+
+    // James offers VacationResponse; a sync reads it, off to begin with.
+    jmap_call(
+        "VacationResponse/set",
+        serde_json::json!({"update": {"singleton": {"isEnabled": false}}}),
+    )?;
+    sync_service.sync_account_and_wait(account_id)?;
+    let synced = store
+        .auto_reply(account_id)?
+        .context("the sync stores the automatic reply")?;
+    assert!(!synced.enabled, "{synced:?}");
+
+    // Switched on from Zmail, from yesterday until the day after tomorrow.
+    let now = zmail_core::time::Stamp::now().seconds();
+    let day = |offset: i64| {
+        zmail_core::time::Stamp::from_seconds(now + offset * 86_400)
+            .map(|stamp| stamp.format_utc())
+            .context("a date")
+    };
+    let (from, to) = (day(-1)?, day(2)?);
+    let change = AutoReplyChange {
+        enabled: Some(true),
+        from_date: Some(Some(from.clone())),
+        to_date: Some(Some(to.clone())),
+        subject: Some(Some("Away from the harness".to_owned())),
+        text_body: Some(Some("Back soon.\nThe harness".to_owned())),
+        html_body: Some(None),
+    };
+    let saved: AutoReply = runtime
+        .handle()
+        .block_on(sync_service.set_auto_reply_and_wait(account_id, change))?;
+    assert!(saved.enabled, "{saved:?}");
+    assert_eq!(
+        saved.phase_at(zmail_core::time::Stamp::now()),
+        AutoReplyPhase::On
+    );
+    assert_eq!(store.auto_reply(account_id)?, Some(saved.clone()));
+
+    // James holds what was sent.
+    let listed = jmap_call(
+        "VacationResponse/get",
+        serde_json::json!({"ids": ["singleton"]}),
+    )?;
+    let on_server = &listed[1]["list"][0];
+    assert_eq!(on_server["isEnabled"], true, "{listed}");
+    assert!(same_instant(&on_server["fromDate"], &from), "{listed}");
+    assert!(same_instant(&on_server["toDate"], &to), "{listed}");
+    assert_eq!(on_server["subject"], "Away from the harness", "{listed}");
+    assert_eq!(on_server["textBody"], "Back soon.\nThe harness", "{listed}");
+
+    // Changed on the server, as another client would: the next sync
+    // takes it.
+    jmap_call(
+        "VacationResponse/set",
+        serde_json::json!({"update": {"singleton": {"subject": "Changed in webmail"}}}),
+    )?;
+    sync_service.sync_account_and_wait(account_id)?;
+    let resynced = store
+        .auto_reply(account_id)?
+        .context("still stored")?;
+    assert_eq!(resynced.subject.as_deref(), Some("Changed in webmail"));
+    assert!(resynced.enabled);
+
+    // Switched off from Zmail: only the switch is sent, the rest stays.
+    let off = runtime.handle().block_on(sync_service.set_auto_reply_and_wait(
+        account_id,
+        AutoReplyChange {
+            enabled: Some(false),
+            ..AutoReplyChange::default()
+        },
+    ))?;
+    assert!(!off.enabled);
+    assert_eq!(off.subject.as_deref(), Some("Changed in webmail"));
+    assert_eq!(off.text_body.as_deref(), Some("Back soon.\nThe harness"));
+    Ok(())
+}
+
 /// Lets the JMAP account send from `alias` (James's admin API).
 fn add_james_alias(alias: &str) -> Result<()> {
     reqwest::blocking::Client::new()

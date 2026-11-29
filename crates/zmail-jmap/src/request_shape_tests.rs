@@ -25,9 +25,9 @@
 use std::{fmt::Write as _, path::Path};
 
 use jmap_wire::mail::EmailUpdate;
-use zmail_core::{OutgoingMessage, identity_sync::IdentityValues};
+use zmail_core::{OutgoingMessage, auto_reply::AutoReplyChange, identity_sync::IdentityValues};
 
-use crate::{identities, write_characterisation_tests::canonical};
+use crate::{auto_reply, identities, write_characterisation_tests::canonical};
 
 const ACCOUNT: &str = "a1";
 
@@ -84,6 +84,39 @@ fn every_request_is_the_json_it_was() {
     pin(
         "Identity/set destroy",
         &identities::destroy_request(ACCOUNT, "i1").expect("builds"),
+    );
+
+    // Automatic replies (#138): the singleton, read on its own and after
+    // a change, which names only what the user changed.
+    pin(
+        "VacationResponse/get",
+        &auto_reply::get_request(ACCOUNT).expect("builds"),
+    );
+    pin(
+        "VacationResponse/set then /get, every property",
+        &auto_reply::set_request(
+            ACCOUNT,
+            &AutoReplyChange {
+                enabled: Some(true),
+                from_date: Some(Some("2026-12-19T23:00:00Z".to_owned())),
+                to_date: Some(None),
+                subject: Some(Some("Away".to_owned())),
+                text_body: Some(Some("Back on 5 January.".to_owned())),
+                html_body: Some(None),
+            },
+        )
+        .expect("builds"),
+    );
+    pin(
+        "VacationResponse/set then /get, switched off",
+        &auto_reply::set_request(
+            ACCOUNT,
+            &AutoReplyChange {
+                enabled: Some(false),
+                ..AutoReplyChange::default()
+            },
+        )
+        .expect("builds"),
     );
 
     // Sending.

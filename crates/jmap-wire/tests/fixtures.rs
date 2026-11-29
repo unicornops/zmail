@@ -10,7 +10,7 @@ use jmap_wire::{
     event_source::{EventSourceEvent, EventStreamParser},
     mail::{
         AsRaw, AsUrls, EmailImportResponse, EmailRecord, EmailSubmissionRecord, IdentityRecord,
-        MailboxRecord, Role, ThreadRecord,
+        MailboxRecord, Role, ThreadRecord, VacationResponseRecord,
     },
     websocket::WebSocketMessage,
 };
@@ -89,6 +89,9 @@ fn decode_method_response(path: &Path, name: &str, arguments: &Value) -> bool {
         "Identity/get" => {
             typed::<GetResponse<IdentityRecord>>(path, name, arguments);
         }
+        "VacationResponse/get" => {
+            typed::<GetResponse<VacationResponseRecord>>(path, name, arguments);
+        }
         "Mailbox/changes" | "Thread/changes" | "Email/changes" => {
             typed::<ChangesResponse>(path, name, arguments);
         }
@@ -100,6 +103,10 @@ fn decode_method_response(path: &Path, name: &str, arguments: &Value) -> bool {
         }
         "Identity/set" => {
             serde_json::from_value::<SetResponse<IdentityRecord>>(arguments.clone())
+                .unwrap_or_else(|error| panic!("{path:?}: {name}: {error}"));
+        }
+        "VacationResponse/set" => {
+            serde_json::from_value::<SetResponse<VacationResponseRecord>>(arguments.clone())
                 .unwrap_or_else(|error| panic!("{path:?}: {name}: {error}"));
         }
         "EmailSubmission/set" => {
@@ -247,6 +254,8 @@ fn every_fixture_of_every_server_decodes() {
                         "identity-get" => "Identity/get",
                         "identity-set" => "Identity/set",
                         "emailsubmission-set" => "EmailSubmission/set",
+                        "vacationresponse-get" => "VacationResponse/get",
+                        "vacationresponse-set" => "VacationResponse/set",
                         "chained" => first.name.as_str(),
                         other => panic!("{path:?}: no decoder for fixtures named {other}"),
                     };

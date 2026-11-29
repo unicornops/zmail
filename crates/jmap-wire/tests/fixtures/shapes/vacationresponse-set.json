@@ -1,0 +1,36 @@
+{
+  "methodResponses": [
+    [
+      "VacationResponse/set",
+      {
+        "accountId": "a1",
+        "oldState": "v1",
+        "newState": "v2",
+        "created": null,
+        "updated": {"singleton": null},
+        "destroyed": null,
+        "notCreated": {
+          "k0": {"type": "singleton", "description": "There is only one VacationResponse"}
+        },
+        "notUpdated": null,
+        "notDestroyed": {
+          "singleton": {"type": "singleton"}
+        }
+      },
+      "c0"
+    ],
+    [
+      "VacationResponse/set",
+      {
+        "accountId": "a1",
+        "oldState": "v2",
+        "newState": "v2",
+        "notUpdated": {
+          "singleton": {"type": "invalidProperties", "properties": ["toDate"], "description": "toDate is before fromDate"}
+        }
+      },
+      "c1"
+    ]
+  ],
+  "sessionState": "s1"
+}

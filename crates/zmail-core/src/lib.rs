@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+pub mod auto_reply;
 pub mod fuzzy;
 pub mod identity_sync;
 pub mod key_change;

@@ -28,6 +28,7 @@
 //!   (`zmail_security::terminal::sanitize`).
 
 pub mod accounts;
+pub mod auto_reply;
 pub mod check;
 pub mod discovery;
 pub mod form;

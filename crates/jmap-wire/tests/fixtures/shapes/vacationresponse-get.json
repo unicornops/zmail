@@ -1,0 +1,38 @@
+{
+  "methodResponses": [
+    [
+      "VacationResponse/get",
+      {
+        "accountId": "a1",
+        "state": "v1",
+        "list": [
+          {
+            "id": "singleton",
+            "isEnabled": true,
+            "fromDate": "2026-12-20T00:00:00Z",
+            "toDate": null,
+            "subject": null,
+            "textBody": "Away until January.",
+            "htmlBody": "<p>Away until <b>January</b>.</p>",
+            "replyOnce": true
+          }
+        ],
+        "notFound": null
+      },
+      "c0"
+    ],
+    [
+      "VacationResponse/get",
+      {
+        "accountId": "a1",
+        "state": "v1",
+        "list": [
+          {"id": "singleton", "isEnabled": "yes", "fromDate": 20261220}
+        ],
+        "notFound": []
+      },
+      "c1"
+    ]
+  ],
+  "sessionState": "s1"
+}

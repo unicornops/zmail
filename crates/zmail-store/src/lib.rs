@@ -35,6 +35,8 @@ pub use zmail_security::vault::{
 
 mod account_secrets;
 mod address_history;
+#[cfg(test)]
+mod auto_replies_tests;
 mod connection;
 mod encryption;
 mod identities;

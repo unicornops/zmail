@@ -31,6 +31,7 @@ use crate::{DetailMode, InitialView, ListMode, WorkspaceView};
 
 mod a11y;
 mod attaching;
+mod auto_reply;
 mod cheat_sheet;
 mod compose;
 mod deletes;
