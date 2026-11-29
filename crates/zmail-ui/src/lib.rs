@@ -291,6 +291,7 @@ pub fn run_unlocking(
             keychain.clone(),
             move |store, notice, cx| {
                 let started = start(store.clone())?;
+                signal_wake_on_system_wake(&started.sync_service, cx);
                 // The keymap the store's preferences pick, now they can
                 // be read, and the user's keymap file beside the store;
                 // the menu bar shows their shortcuts.
@@ -324,6 +325,28 @@ pub fn run_unlocking(
         store_unlock::start(unlocker, cx);
     });
 }
+
+/// Raises the sync service's wake signal when the system wakes from sleep
+/// (#171), through GPUI's `App::on_system_wake`, so the mail watchers
+/// reconnect at once instead of on the clock watchdog's next tick.
+///
+/// macOS (NSWorkspace's wake notification) and Windows
+/// (`PBT_APMRESUMEAUTOMATIC`) only. On Linux, GPUI's hook listens to the
+/// same logind signal as `zmail-app`'s own D-Bus watcher, which also
+/// serves the terminal UI and watches NetworkManager, so using both would
+/// signal every resume twice.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn signal_wake_on_system_wake(sync_service: &SyncService, cx: &mut App) {
+    let sync_service = sync_service.clone();
+    // For the app's lifetime: one wake signal per system wake, which the
+    // platform sends once per resume.
+    cx.on_system_wake(move |_| sync_service.signal_wake())
+        .detach();
+}
+
+/// See the macOS and Windows version: Linux has `zmail-app`'s watcher.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn signal_wake_on_system_wake(_sync_service: &SyncService, _cx: &mut App) {}
 
 /// Opens only the unlock window, on `phase`, for the screenshot fixture.
 pub fn run_unlock_fixture(
