@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.49.1](https://github.com/unicornops/zmail/compare/v0.49.0...v0.49.1) (2026-11-29)
+
+
+### Bug Fixes
+
+* **proton:** move to Bridge v3.27.2 and send its app version ([#591](https://github.com/unicornops/zmail/issues/591)) ([0d57bf9](https://github.com/unicornops/zmail/commit/0d57bf9d6597be8a84a4d21c654c36bf2bcbe8f9))
+
 ## [0.49.0](https://github.com/unicornops/zmail/compare/v0.48.1...v0.49.0) (2026-11-29)
 
 
