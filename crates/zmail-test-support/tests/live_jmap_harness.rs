@@ -1449,10 +1449,13 @@ impl James {
             .post(&self.api_url)
             .basic_auth(self.user, Some(self.password))
             .json(&serde_json::json!({
+                // James offers all of these; a call outside its
+                // capability's `using` is refused as an unknown method.
                 "using": [
                     "urn:ietf:params:jmap:core",
                     "urn:ietf:params:jmap:mail",
                     "urn:ietf:params:jmap:submission",
+                    "urn:ietf:params:jmap:vacationresponse",
                 ],
                 "methodCalls": [[method, arguments, "c1"]],
             }))
