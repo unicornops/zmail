@@ -1007,6 +1007,69 @@ mod tests {
         );
     }
 
+    /// Privacy mode (ADR 0010): a hidden row keeps its markers and date
+    /// and drops every text it would lay out, read out or show in a
+    /// tooltip.
+    #[test]
+    fn a_hidden_row_keeps_its_markers_and_drops_its_text() {
+        let mut row = row(&thread(
+            3,
+            "Priya Raman <priya.raman@example.org>, Me <me@example.org>",
+        ));
+        row.label = Some("Archive".to_owned());
+        row.account = Some(RowAccount {
+            id: 4,
+            name: "Work".to_owned(),
+            color: AccountColor::Violet,
+        });
+        let date = row.date.clone();
+        let hidden = row.clone().hidden_when(true);
+        assert!(hidden.hidden);
+        for text in [
+            &hidden.sender,
+            &hidden.avatar_name,
+            &hidden.subject,
+            &hidden.snippet,
+        ] {
+            assert!(text.is_empty(), "{text:?} is dropped");
+        }
+        assert_eq!(hidden.avatar_address, None);
+        assert_eq!(hidden.label, None);
+        assert_eq!(hidden.message_count, 0, "the thread count is text too");
+        assert_eq!(hidden.matches, RowMatches::default());
+        let account = hidden.account.clone().expect("the account's colour stays");
+        assert_eq!(
+            (account.id, account.color, account.name.as_str()),
+            (4, AccountColor::Violet, "")
+        );
+        assert_eq!(hidden.date_tooltip, date, "the tooltip is the date");
+        assert!(hidden.unread && hidden.is_flagged && hidden.has_attachments);
+        assert_eq!(
+            hidden.accessible_label(),
+            format!("Hidden message, unread, flagged, {date}, has attachments")
+        );
+        assert_eq!(
+            row.clone().hidden_when(false),
+            row,
+            "shown rows are untouched"
+        );
+    }
+
+    /// An Outbox row's tooltip is the server's error, which can name a
+    /// recipient: a hidden row's is its date.
+    #[test]
+    fn a_hidden_outbox_row_keeps_the_error_out_of_its_tooltip() {
+        let now = zmail_core::time::now();
+        let mut job = job(OutboxJobState::Failed, None);
+        job.last_error_message = Some("550 ana.lawyer@example.org: no such user".to_owned());
+        let row = MessageRow::outbox_job("outbox-row-1".into(), &job, None, &now, HourCycle::H24);
+        assert!(row.date_tooltip.contains("ana.lawyer"));
+        let hidden = row.hidden_when(true);
+        assert!(!hidden.date_tooltip.contains("ana.lawyer"));
+        assert!(!hidden.accessible_label().contains("ana.lawyer"));
+        assert!(hidden.accessible_label().contains("needs attention"));
+    }
+
     /// The announcement from UI plan §4, Phase 8, built from a stored
     /// thread summary as the list builds it.
     #[test]

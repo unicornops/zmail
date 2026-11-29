@@ -487,6 +487,10 @@ mod tests {
                 ascii: true,
                 external_editor: true,
             },
+            privacy: PrivacyPreferences {
+                on: true,
+                start_on: true,
+            },
         }
     }
 
@@ -553,6 +557,20 @@ mod tests {
         assert_eq!(prefs.copy_clipboard, CopyClipboard::Primary);
         assert!(!prefs.bell);
         assert_eq!(prefs.copy_command, None);
+    }
+
+    #[test]
+    fn privacy_mode_is_off_by_default_and_falls_back_one_by_one() {
+        let prefs = UiPreferences::default().privacy;
+        assert!(!prefs.on && !prefs.start_on);
+        assert!(!prefs.starts_on());
+        let prefs = UiPreferences::from_json(r#"{"privacy":{"on":"yes","start_on":true}}"#).privacy;
+        assert!(!prefs.on, "a bad value keeps it off");
+        assert!(prefs.start_on);
+        // Either switch starts a session in it.
+        for (on, start_on) in [(true, false), (false, true), (true, true)] {
+            assert!(PrivacyPreferences { on, start_on }.starts_on());
+        }
     }
 
     #[test]

@@ -36,7 +36,7 @@ fn wait(duration: Duration, cx: &mut VisualTestContext) {
 }
 
 /// Reads something from a compose view's open draft.
-fn state<T>(
+pub(super) fn state<T>(
     compose: &Entity<ComposeView>,
     cx: &mut VisualTestContext,
     read: impl FnOnce(&ComposeState, &gpui::App) -> T,
@@ -79,7 +79,10 @@ fn chips(field: &Entity<RecipientField>, cx: &mut VisualTestContext) -> Vec<(Str
     })
 }
 
-fn suggestions(field: &Entity<RecipientField>, cx: &mut VisualTestContext) -> Vec<String> {
+pub(super) fn suggestions(
+    field: &Entity<RecipientField>,
+    cx: &mut VisualTestContext,
+) -> Vec<String> {
     cx.read_entity(field, |field, _| {
         field
             .suggestions()
@@ -92,7 +95,7 @@ fn suggestions(field: &Entity<RecipientField>, cx: &mut VisualTestContext) -> Ve
 /// Opens a new message, which opens in a compose window with focus in
 /// To. Returns the main window's context and the compose window's editor
 /// and context.
-fn new_draft(
+pub(super) fn new_draft(
     setup: Setup,
     cx: &mut TestAppContext,
 ) -> (

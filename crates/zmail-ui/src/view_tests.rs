@@ -48,6 +48,7 @@ mod open_urls;
 mod outbox;
 mod palette;
 mod perf;
+mod privacy;
 mod reader;
 mod reader_attachments;
 mod reader_long;

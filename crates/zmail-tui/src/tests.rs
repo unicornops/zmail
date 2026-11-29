@@ -33,6 +33,7 @@ mod attachments;
 mod compose;
 mod keymap;
 mod palette;
+mod privacy;
 mod screenshot;
 mod screenshots;
 #[cfg(feature = "proton")]

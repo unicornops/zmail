@@ -1759,6 +1759,7 @@ mod tests {
             "sidebar",
             "accounts",
             "multi-select",
+            "privacy-mode",
             "delete-for-good",
             "search",
             "search-filters",
@@ -2291,6 +2292,23 @@ mod tests {
         let (store, initial_view) = seeded(FixtureView::MultiSelect)?;
         assert_eq!(initial_view, InitialView::MultiSelect);
         assert_eq!(store.list_accounts()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn privacy_mode_opens_the_reader_with_privacy_mode_on() -> Result<()> {
+        let (store, initial_view) = seeded(FixtureView::PrivacyMode)?;
+        let InitialView::Thread(thread) = initial_view else {
+            panic!("the reader opens, not {initial_view:?}");
+        };
+        let account = store.list_accounts()?.remove(0);
+        assert_eq!(
+            thread,
+            thread_id(&store, account.id, "inbox", "Q4 roadmap review")?
+        );
+        assert!(store.ui_preferences()?.privacy.on);
+        let (store, _) = seeded(FixtureView::Reader)?;
+        assert!(!store.ui_preferences()?.privacy.on);
         Ok(())
     }
 
