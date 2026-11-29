@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.52.0](https://github.com/unicornops/zmail/compare/v0.51.0...v0.52.0) (2026-11-29)
+
+
+### Features
+
+* **privacy:** count images that look like trackers in the reader ([#605](https://github.com/unicornops/zmail/issues/605)) ([1724848](https://github.com/unicornops/zmail/commit/1724848c96a400359e63428495cf481d6a0a7388))
+
 ## [0.51.0](https://github.com/unicornops/zmail/compare/v0.50.0...v0.51.0) (2026-11-29)
 
 
