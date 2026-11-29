@@ -94,9 +94,12 @@ still open.
 The divan benchmarks in `crates/zmail-store/benches/store.rs` (see
 [`benches/README.md`](../benches/README.md)) include the store side of the
 budgets over the same 100k Inbox: a list page at three depths
-(`large_mailbox_page`), the counts every refresh after a change reads
-(`large_mailbox_refresh_counts`), and loading each stress conversation
-(`thread_view_stress`).
+(`large_mailbox_page`), the first deep page after a change, when its
+anchor has to be found again (`large_mailbox_page_first`), the pages a
+scrollbar drag reads, each 7,919 rows on from the last as in
+`performance_budgets` (`large_mailbox_page_jump`), the counts every
+refresh after a change reads (`large_mailbox_refresh_counts`), and
+loading each stress conversation (`thread_view_stress`).
 
 ```sh
 cargo bench -p zmail-store --bench store -- large_mailbox thread_view_stress
@@ -253,7 +256,8 @@ From the run above (`main` at dfd386a):
   (about 8 ms at the end). Wheel and keyboard scrolling stay within budget
   at any depth, apart from a frame now and then that reads the next page
   (p95 7–9 ms). Tracked in #242, which proposes seeking pages by a
-  position index.
+  position index; see [Seeking deep pages from anchors](#seeking-deep-pages-from-anchors-2026-11-29-242)
+  for what that changed.
 - **A short word typed after a full one** in a 100k folder: `budget r`
   took 107.6 ms after the debounce (the store read alone 102 ms, and
   `budget re` 82 ms), against 100 ms; it is the only search sample over
@@ -530,3 +534,64 @@ labels again for every stretch (4 of the 13 requests; label and address
 changes arrive as events), more pages per stretch, or a shorter pause.
 Bridge's own metadata stage lists sequential pages of 128 too, so
 listing in parallel is out. None of these is changed yet.
+
+## Seeking deep pages from anchors (2026-11-29, #242)
+
+A page of the thread list deep in a large mailbox found its first row
+with `LIMIT … OFFSET`, which walks the mailbox's order index entry by
+entry up to it: about 3 ms at row 100,000 on the encrypted store, paid on
+every frame of a scrollbar drag, since each frame lands on a new page.
+
+Each store connection now keeps the sort key (`latest_message_at`, `id`)
+of rows at multiples of 1,000 of each list it reads, per selection and
+filter: its anchors (`crates/zmail-store/src/list_anchors.rs`). A page at
+row N seeks to the anchor at row ⌊N/1000⌋ × 1000 and walks fewer than
+1,000 rows from there. An anchor is found the first time a page needs
+it, by one walk from the nearest anchor above it or from the top, so the
+first deep page costs what the `OFFSET` walk did and later ones less. No
+schema or UI change.
+
+The anchors are kept only while the database is exactly as it was when
+they were found. Each read takes a stamp of two counters SQLite keeps for
+the connection: `PRAGMA data_version`, which changes when any other
+connection, in this process or another, commits, and `total_changes()`,
+the rows the connection has changed itself. Any difference, from a change
+to any table, drops every anchor the connection holds. The stamp is the
+first read of the read transaction that then finds the anchor and reads
+the page, and a read transaction sees one snapshot from its first read,
+so a sync write that lands meanwhile shows in this read's stamp or the
+next one's: a stale anchor costs a walk, never a wrong page. The tests
+compare pages read this way with the `OFFSET` query under random
+changes written from the same thread, another connection and another
+thread (`src/list_page_tests.rs`).
+
+An anchor takes about 72 bytes (the timestamp string and the id), so a
+100,000-thread list holds about 7 KB of them once every anchor is found;
+a connection keeps the anchors of at most eight lists.
+
+`main` at 874a17e against the change, the same machine, release profile,
+run alternately twice each with the load average between 2.6 and 4.4:
+
+| Measurement | Budget | Before | After |
+|---|---|---|---|
+| Scroll frame, scrollbar jump: median | 8.33 ms | 12.13–12.31 ms | 10.01–10.95 ms |
+| Scroll frame, scrollbar jump: p95 | 8.33 ms | 14.07–14.68 ms | 11.65–12.16 ms |
+| Scroll frame, scrollbar jump: max | 8.33 ms | 16.27–23.17 ms | 13.08–20.54 ms |
+| Scroll frame, flick (top / middle / end): median | 8.33 ms | 4.9–5.1 ms | 4.8–5.6 ms |
+
+| Store benchmark | Before | After |
+|---|---|---|
+| `large_mailbox_page` at row 0 | 0.22 ms | 0.21 ms |
+| `large_mailbox_page` at row 50,000 | 1.62 ms | 0.22 ms |
+| `large_mailbox_page` at row 99,850 | 3.04 ms | 0.28 ms |
+| `large_mailbox_page_first` at row 50,000 / 99,850 | (as above) | 1.62 / 3.07 ms |
+| `large_mailbox_page_jump` | 2.49 ms | 1.21 ms |
+
+The drag is still over budget: about 2 ms faster, at 10–11 ms a frame.
+Finding the page's first row now takes about 0.15 ms of a frame. What is
+left, measured with a temporary trace of the store call in
+`performance_budgets`: about 3 ms reading the page's 110 rows (the
+visible rows and 50 either side) with their latest message and mailbox
+from database pages not yet in the cache, so decrypted on the way, and
+about 7 ms rendering a list whose rows are all new (a wheel-scroll frame,
+which mostly redraws rows already laid out, takes 5 ms in all).
