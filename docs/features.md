@@ -72,7 +72,7 @@ Which field Zmail trusts, and why:
 - **Nothing raises trust without a result.** A missing field, one that does not parse (comments, quoted strings and folded lines are read; anything else unusual rejects the whole field), one longer than 16 KiB or with an unknown version gives no result: no checks are shown and the sender is not confirmed.
 - **When the topmost could be the sender's.** A server that adds no field of its own leaves the sender's on top. A forged pass then confirms the sender for Always for this sender, which before sender checks applied to every message from the address anyway; a forged fail only warns about the forger's own mail.
 - **Proton Mail** shows no sender checks: its header does not say which results Proton's own servers added, so none is shown rather than one that may not be theirs. Mail synced before this release has none either.
-- **Microsoft 365 and Outlook.com** write their field without the server name RFC 8601 requires, so Zmail cannot read it and shows no checks for it.
+- **Microsoft 365 and Outlook.com** write their field without the server name RFC 8601 requires. Zmail reads it anyway, because which field it trusts depends on its position, not its name; those messages show no "Checked by".
 
 ## Your own keys in the desktop app
 

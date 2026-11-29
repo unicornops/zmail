@@ -213,7 +213,9 @@ fn describe(
         && let Some(summary) = checks.summary()
     {
         details.push(("Sender checks", summary));
-        details.push(("Checked by", checks.checked_by.clone()));
+        if let Some(checked_by) = &checks.checked_by {
+            details.push(("Checked by", checked_by.clone()));
+        }
     }
     Some(SenderWarning {
         tier,
@@ -279,6 +281,28 @@ mod tests {
         );
         // Caution always shows.
         assert!(shows(warning.tier, SenderWarnings::Fewer));
+    }
+
+    #[test]
+    fn a_microsoft_dmarc_fail_names_no_server() {
+        let warning = checked_warning(
+            "Bank <alerts@bank.example>",
+            None,
+            "spf=fail (sender IP is 1.2.3.4) smtp.mailfrom=evil.example; dkim=none (message not signed) header.d=none;dmarc=fail action=quarantine header.from=bank.example;compauth=fail reason=000",
+        )
+        .expect("the failed check is shown");
+        assert_eq!(warning.tier, SafetyTier::Caution);
+        assert_eq!(warning.title, "Sender check failed");
+        assert_eq!(
+            warning.details,
+            vec![
+                ("From", "alerts@bank.example".to_owned()),
+                (
+                    "Sender checks",
+                    "SPF fail, DKIM none, DMARC fail".to_owned()
+                ),
+            ]
+        );
     }
 
     #[test]

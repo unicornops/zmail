@@ -8,7 +8,8 @@
 //! the rest is the field's value. Besides the sanitizer, it checks that:
 //! * the parser keeps within its limits and lowercases every keyword;
 //! * the trust rule agrees with the parser, and a known authserv-id that
-//!   the field does not name gives no result;
+//!   the field does not name (or a field naming none, as Microsoft's)
+//!   gives no result;
 //! * a fail is never reported as confirmed, and nothing is confirmed
 //!   without a From domain;
 //! * only the topmost of several values is ever kept.
@@ -38,7 +39,9 @@ fuzz_target!(|data: &[u8]| {
     match parse(&value) {
         Ok(results) => {
             assert!(value.len() <= MAX_AUTHENTICATION_RESULTS_LEN);
-            assert!(!results.authserv_id.trim().is_empty());
+            if let Some(authserv_id) = &results.authserv_id {
+                assert!(!authserv_id.trim().is_empty());
+            }
             assert!(results.results.len() <= MAX_RESULTS);
             for result in &results.results {
                 assert!(result.properties.len() <= MAX_PROPERTIES);
@@ -58,7 +61,9 @@ fuzz_target!(|data: &[u8]| {
 
             assert_eq!(trusted(Some(&value), None).as_ref(), Some(&results));
             if control & 4 != 0 {
-                let other = format!("{}.other", results.authserv_id);
+                // A known authserv-id the field does not name, or a field
+                // that names none: no result.
+                let other = format!("{}.other", results.authserv_id.as_deref().unwrap_or("mx"));
                 assert_eq!(trusted(Some(&value), Some(&other)), None);
             }
             if let Some(from) = from {

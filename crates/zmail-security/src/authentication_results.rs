@@ -13,7 +13,14 @@
 //! the IMAP and JMAP adapters) and never looks at another one, even when
 //! the topmost cannot be read. When the account's authserv-id (the name
 //! the server writes first in its fields) is known, the topmost must also
-//! carry it ([`trusted`]).
+//! carry it ([`trusted`]); a field without one does not match.
+//!
+//! Microsoft 365 and Outlook.com write their field without an authserv-id
+//! (`spf=pass (sender IP is …) smtp.mailfrom=…; dkim=…;dmarc=pass
+//! action=none header.from=…`), which RFC 8601 does not allow. Zmail reads
+//! it anyway: trust here comes from the field's position, not its name,
+//! and no account has a known authserv-id yet, so refusing it would only
+//! take the checks away from everyone on those services.
 //!
 //! A server that adds no field leaves the sender's own on top. That is why
 //! a result may only lower trust or show a status, never raise trust above
@@ -33,7 +40,8 @@
 //!
 //! The parser follows RFC 8601's grammar with comments (nested, with
 //! quoted pairs), quoted strings and folded lines, and is lenient only
-//! where real servers are: a `key=value` without a property type
+//! where real servers are: a field that starts with a result has no
+//! authserv-id (Microsoft's), a `key=value` without a property type
 //! (Microsoft's `action=none`) is skipped, and a property value runs to
 //! the next space, `;` or comment, so `header.b=AbC+/1==` reads whole.
 //! Anything else it cannot read rejects the whole field. It runs in one
@@ -57,8 +65,9 @@ pub const MAX_COMMENT_DEPTH: usize = 16;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticationResults {
     /// The authserv-id: the name of the server that did the checks, as
-    /// written (unquoted).
-    pub authserv_id: String,
+    /// written (unquoted); `None` for a field that starts with its first
+    /// result, as Microsoft's do.
+    pub authserv_id: Option<String>,
     /// The results, in the order the field has them; empty for `none`.
     pub results: Vec<MethodResult>,
 }
@@ -133,8 +142,9 @@ pub enum ParseError {
 /// checks the banner shows, and what they mean for the From domain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SenderChecks {
-    /// The server that did the checks (the authserv-id).
-    pub checked_by: String,
+    /// The server that did the checks (the authserv-id), when the field
+    /// names one.
+    pub checked_by: Option<String>,
     /// The SPF results, distinct, in order.
     pub spf: Vec<String>,
     /// The DKIM results, distinct, in order.
@@ -189,35 +199,47 @@ pub fn parse(value: &str) -> Result<AuthenticationResults, ParseError> {
     }
     let mut cursor = Cursor { text: value, at: 0 };
     cursor.skip_cfws()?;
-    let authserv_id = if cursor.peek() == Some(b'"') {
-        cursor.quoted()?
+    let authserv_id = if cursor.starts_with_result() {
+        // Microsoft's shape: no authserv-id, straight to the first result.
+        None
     } else {
-        cursor.token().to_owned()
-    };
-    if authserv_id.trim().is_empty() {
-        return Err(ParseError::MissingAuthservId);
-    }
-    cursor.skip_cfws()?;
-    if cursor.peek().is_some_and(|byte| byte.is_ascii_digit()) {
-        let version = cursor.take_while(|byte| byte.is_ascii_digit());
-        if version != "1" {
-            return Err(ParseError::UnsupportedVersion);
+        let authserv_id = if cursor.peek() == Some(b'"') {
+            cursor.quoted()?
+        } else {
+            cursor.token().to_owned()
+        };
+        if authserv_id.trim().is_empty() {
+            return Err(ParseError::MissingAuthservId);
         }
-    }
+        cursor.skip_cfws()?;
+        if cursor.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+            let version = cursor.take_while(|byte| byte.is_ascii_digit());
+            if version != "1" {
+                return Err(ParseError::UnsupportedVersion);
+            }
+        }
+        Some(authserv_id)
+    };
 
     let mut results = Vec::new();
     let mut no_result = false;
+    // Without an authserv-id the first result has no `;` before it.
+    let mut separated = authserv_id.is_none();
     loop {
         cursor.skip_cfws()?;
-        match cursor.peek() {
-            None => break,
-            Some(b';') => cursor.at += 1,
-            Some(_) => return Err(ParseError::Malformed),
-        }
-        cursor.skip_cfws()?;
-        if cursor.peek().is_none() {
-            // A trailing `;`.
-            break;
+        if separated {
+            separated = false;
+        } else {
+            match cursor.peek() {
+                None => break,
+                Some(b';') => cursor.at += 1,
+                Some(_) => return Err(ParseError::Malformed),
+            }
+            cursor.skip_cfws()?;
+            if cursor.peek().is_none() {
+                // A trailing `;`.
+                break;
+            }
         }
         if no_result {
             return Err(ParseError::Malformed);
@@ -303,12 +325,23 @@ pub fn parse(value: &str) -> Result<AuthenticationResults, ParseError> {
 /// A position in the value being parsed. It only ever stops on an ASCII
 /// byte or at the end, so slicing the text there is always on a character
 /// boundary.
+#[derive(Clone)]
 struct Cursor<'a> {
     text: &'a str,
     at: usize,
 }
 
 impl<'a> Cursor<'a> {
+    /// Whether a method result (`spf=pass`, `dkim/1=pass`) starts here,
+    /// rather than an authserv-id: a keyword followed by `=` or `/`. Looks
+    /// ahead without moving.
+    fn starts_with_result(&self) -> bool {
+        let mut ahead = self.clone();
+        ahead.keyword().is_ok()
+            && ahead.skip_cfws().is_ok()
+            && matches!(ahead.peek(), Some(b'=' | b'/'))
+    }
+
     fn peek(&self) -> Option<u8> {
         self.text.as_bytes().get(self.at).copied()
     }
@@ -464,7 +497,15 @@ impl<'a> Cursor<'a> {
 pub fn trusted(topmost: Option<&str>, authserv_id: Option<&str>) -> Option<AuthenticationResults> {
     let results = parse(topmost?).ok()?;
     match authserv_id {
-        Some(expected) if !results.authserv_id.eq_ignore_ascii_case(expected.trim()) => None,
+        // A field naming no server never matches a known one.
+        Some(expected)
+            if !results
+                .authserv_id
+                .as_deref()
+                .is_some_and(|named| named.eq_ignore_ascii_case(expected.trim())) =>
+        {
+            None
+        }
         _ => Some(results),
     }
 }
@@ -605,7 +646,7 @@ mod tests {
     #[test]
     fn reads_a_gmail_style_field() {
         let results = parsed(GMAIL);
-        assert_eq!(results.authserv_id, "mx.google.com");
+        assert_eq!(results.authserv_id.as_deref(), Some("mx.google.com"));
         assert_eq!(
             methods(&results),
             [("dkim", "pass"), ("spf", "pass"), ("dmarc", "pass")]
@@ -625,26 +666,78 @@ mod tests {
         );
     }
 
+    /// Microsoft 365 and Outlook.com's field, on one line as they write it.
+    const MICROSOFT_ONE_LINE: &str = "spf=pass (sender IP is 1.2.3.4) smtp.mailfrom=example.com; dkim=pass (signature was verified) header.d=example.com;dmarc=pass action=none header.from=example.com;compauth=pass reason=100";
+
     #[test]
-    fn reads_a_microsoft_style_field_skipping_bare_keys() {
-        // Microsoft writes no authserv-id of its own in front: its field
-        // starts with the first result, which RFC 8601 does not allow.
-        assert_eq!(parse(MICROSOFT), Err(ParseError::Malformed));
-        let results = parsed(&format!("mx.outlook.example; {MICROSOFT}"));
+    fn reads_a_microsoft_field_without_an_authserv_id() {
+        // Microsoft writes no authserv-id: its field starts with the first
+        // result. Trust comes from the field being topmost, so it is read.
+        for value in [MICROSOFT, MICROSOFT_ONE_LINE] {
+            let results = parsed(value);
+            assert_eq!(results.authserv_id, None, "{value}");
+            assert_eq!(
+                methods(&results),
+                [
+                    ("spf", "pass"),
+                    ("dkim", "pass"),
+                    ("dmarc", "pass"),
+                    ("compauth", "pass")
+                ]
+            );
+            assert_eq!(
+                results.results[2].property("header", "from"),
+                Some("example.com")
+            );
+            assert_eq!(results.results[3].reason.as_deref(), Some("100"));
+            let checks = sender_checks(&results, Some("example.com"));
+            assert_eq!(checks.from_domain, FromDomainCheck::Confirmed);
+            assert_eq!(checks.checked_by, None);
+            assert_eq!(
+                checks.summary().as_deref(),
+                Some("SPF pass, DKIM pass, DMARC pass")
+            );
+        }
+        assert!(sender_confirmed(
+            "Kai <kai@example.com>",
+            Some(MICROSOFT_ONE_LINE)
+        ));
+        // With an authserv-id in front it reads the same, and names it.
+        let named = parsed(&format!("mx.outlook.example; {MICROSOFT}"));
+        assert_eq!(named.authserv_id.as_deref(), Some("mx.outlook.example"));
+        assert_eq!(named.results, parsed(MICROSOFT).results);
+        // A method with a version starts a result too.
         assert_eq!(
-            methods(&results),
-            [
-                ("spf", "pass"),
-                ("dkim", "pass"),
-                ("dmarc", "pass"),
-                ("compauth", "pass")
-            ]
+            methods(&parsed("dkim/1=pass header.d=example.com")),
+            [("dkim", "pass")]
         );
+    }
+
+    #[test]
+    fn a_microsoft_dmarc_fail_is_a_fail() {
+        let failed = "spf=fail (sender IP is 1.2.3.4) smtp.mailfrom=evil.example; dkim=none (message not signed) header.d=none;dmarc=fail action=quarantine header.from=example.com;compauth=fail reason=000";
+        let results = parsed(failed);
+        assert_eq!(results.authserv_id, None);
         assert_eq!(
-            results.results[2].property("header", "from"),
-            Some("example.com")
+            sender_checks(&results, Some("example.com")).from_domain,
+            FromDomainCheck::Failed
         );
-        assert_eq!(results.results[3].reason.as_deref(), Some("100"));
+        assert!(!sender_confirmed("Kai <kai@example.com>", Some(failed)));
+    }
+
+    #[test]
+    fn a_field_without_an_authserv_id_never_matches_a_known_one() {
+        assert!(trusted(Some(MICROSOFT_ONE_LINE), None).is_some());
+        assert_eq!(
+            trusted(Some(MICROSOFT_ONE_LINE), Some("mx.outlook.example")),
+            None
+        );
+        // Nor does something that only looks like a server's name.
+        assert_eq!(parse("spf"), Err(ParseError::Malformed));
+        assert_eq!(
+            parse("spf=pass smtp.mailfrom=example.com").map(|r| r.authserv_id),
+            Ok(None)
+        );
     }
 
     #[test]
@@ -652,7 +745,7 @@ mod tests {
         let results = parsed(
             "\"mx.example.net\" (a (nested \\) comment) here)\r\n\t1;\r\n spf = pass\r\n (sender (ok)) smtp . mailfrom = \"a;dmarc=pass b\"@evil.example;\r\n dkim/1=fail reason=\"bad signature; really\" header.d=example.com",
         );
-        assert_eq!(results.authserv_id, "mx.example.net");
+        assert_eq!(results.authserv_id.as_deref(), Some("mx.example.net"));
         assert_eq!(methods(&results), [("spf", "pass"), ("dkim", "fail")]);
         assert_eq!(
             results.results[0].property("smtp", "mailfrom"),
@@ -667,7 +760,7 @@ mod tests {
     #[test]
     fn keywords_are_lowercased_and_none_has_no_results() {
         let results = parsed("MX.Example.NET; SPF=Pass Smtp.MailFrom=A@Example.COM");
-        assert_eq!(results.authserv_id, "MX.Example.NET");
+        assert_eq!(results.authserv_id.as_deref(), Some("MX.Example.NET"));
         assert_eq!(methods(&results), [("spf", "pass")]);
         assert_eq!(
             results.results[0].property("smtp", "mailfrom"),
@@ -760,7 +853,7 @@ mod tests {
         assert_eq!(trusted(None, None), None);
         assert_eq!(trusted(Some("mx.example.net; spf"), None), None);
         assert_eq!(
-            trusted(Some(field), None).map(|results| results.authserv_id),
+            trusted(Some(field), None).and_then(|results| results.authserv_id),
             Some("mx.example.net".to_owned())
         );
         assert!(trusted(Some(field), Some("MX.Example.Net")).is_some());
@@ -778,7 +871,7 @@ mod tests {
             "example.com",
         );
         assert_eq!(confirmed.from_domain, FromDomainCheck::Confirmed);
-        assert_eq!(confirmed.checked_by, "mx.example.net");
+        assert_eq!(confirmed.checked_by.as_deref(), Some("mx.example.net"));
         assert_eq!(
             confirmed.summary().as_deref(),
             Some("SPF pass, DKIM pass, DMARC pass")
