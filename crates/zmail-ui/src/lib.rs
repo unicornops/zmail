@@ -148,6 +148,9 @@ pub enum InitialView {
     /// This stored draft in a compose window with Send pressed, showing
     /// what Send checks first.
     DraftSend(i64),
+    /// This stored draft in a compose window with Insert Template's
+    /// picker open.
+    DraftTemplates(i64),
     /// This stored draft just sent from the compose pane, with the Undo
     /// Send toast showing.
     Sending(i64),
@@ -214,6 +217,9 @@ pub enum InitialView {
         /// Open the remove confirmation instead of the editor.
         remove: bool,
     },
+    /// The inbox, with Settings → Templates open and its editor open on
+    /// this template, or to add one when it is `None`.
+    SettingsTemplate(Option<i64>),
 }
 
 /// Runs the native Phase 4 shell on an open store.

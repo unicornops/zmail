@@ -191,6 +191,13 @@ pub(crate) enum FixtureView {
     SettingsPrivacySenders,
     /// The Settings window on Sending.
     SettingsSending,
+    /// Settings → Templates listing three templates (#138).
+    SettingsTemplates,
+    /// Settings → Templates with the editor open on one of them.
+    SettingsTemplateEdit,
+    /// A new message in its compose window with Insert Template's picker
+    /// open over the three templates.
+    ComposeTemplates,
     /// The Settings window on About & Diagnostics, with three accounts,
     /// outbox jobs and two changes the server refused.
     SettingsAbout,
@@ -311,6 +318,9 @@ impl FixtureView {
             "settings-privacy" => Self::SettingsPrivacy,
             "settings-privacy-senders" => Self::SettingsPrivacySenders,
             "settings-sending" => Self::SettingsSending,
+            "settings-templates" => Self::SettingsTemplates,
+            "settings-template-edit" => Self::SettingsTemplateEdit,
+            "compose-templates" => Self::ComposeTemplates,
             "settings-about" => Self::SettingsAbout,
             "unlock-encrypting" => Self::Unlock(UnlockFixture::Encrypting),
             "unlock-keychain" => Self::Unlock(UnlockFixture::Keychain),
@@ -537,6 +547,32 @@ pub(crate) fn seed(store: &LocalStore, view: FixtureView, now: u64) -> Result<In
             InitialView::Settings(SettingsSection::Privacy)
         }
         FixtureView::SettingsSending => InitialView::Settings(SettingsSection::Sending),
+        FixtureView::SettingsTemplates => {
+            seed_templates(store)?;
+            InitialView::Settings(SettingsSection::Templates)
+        }
+        FixtureView::SettingsTemplateEdit => {
+            InitialView::SettingsTemplate(Some(seed_templates(store)?))
+        }
+        FixtureView::ComposeTemplates => {
+            seed_templates(store)?;
+            let identity = store
+                .list_identities(account_id)?
+                .into_iter()
+                .next()
+                .context("the fixture account has no identity")?;
+            let draft_id = store.create_draft(&NewDraft {
+                account_id,
+                identity_id: identity.id,
+                to: vec!["Priya Raman <priya.raman@example.org>".to_owned()],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject: String::new(),
+                body: "Hi Priya,\n\n".to_owned(),
+                threading: Default::default(),
+            })?;
+            InitialView::DraftTemplates(draft_id)
+        }
         FixtureView::SettingsAbout => {
             seed_more_accounts(store, account_id, now)?;
             seed_outbox(store, account_id)?;
@@ -773,6 +809,39 @@ pub(crate) fn seed(store: &LocalStore, view: FixtureView, now: u64) -> Result<In
 }
 
 /// The id of the thread called `subject` in the mailbox with `role`.
+/// Three templates, as Settings → Templates stores them; returns the id of
+/// the first, which the editor state opens.
+fn seed_templates(store: &LocalStore) -> Result<i64> {
+    let mut first = None;
+    for (name, subject, body) in [
+        (
+            "Thanks for your order",
+            "Your order",
+            "Hi,\n\nThanks for your order. It ships within two working days, \
+             and we will email you the tracking number.\n\nSam",
+        ),
+        (
+            "Out of office",
+            "",
+            "I'm away until Monday 9 November with no access to email. \
+             For anything urgent, please write to support@example.com.",
+        ),
+        (
+            "Meeting follow-up",
+            "Notes from today",
+            "Thanks for your time today. The notes and actions are below.\n\n",
+        ),
+    ] {
+        let id = store.create_template(&zmail_store::TemplateFields {
+            name: name.to_owned(),
+            subject: subject.to_owned(),
+            body: body.to_owned(),
+        })?;
+        first.get_or_insert(id);
+    }
+    first.context("no fixture template stored")
+}
+
 /// "Always for this sender" on the Work invoice and newsletter and the
 /// Personal ferry booking, as the reader stores it.
 fn seed_allowed_senders(store: &LocalStore, work_id: i64, now: u64) -> Result<()> {
@@ -1930,6 +1999,9 @@ mod tests {
             "compose-no-subject",
             "compose-reply-to",
             "compose-recipients",
+            "compose-templates",
+            "settings-templates",
+            "settings-template-edit",
             "undo-send",
             "account-setup",
             "sidebar",
@@ -1990,6 +2062,31 @@ mod tests {
         assert_eq!(parse_text_size(Some("200"))?, Some(200));
         assert!(parse_text_size(Some("120")).is_err());
         assert!(parse_text_size(Some("big")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn the_template_states_seed_three_templates() -> Result<()> {
+        for view in [
+            FixtureView::SettingsTemplates,
+            FixtureView::SettingsTemplateEdit,
+            FixtureView::ComposeTemplates,
+        ] {
+            let (store, initial_view) = seeded(view)?;
+            assert_eq!(store.list_templates()?.len(), 3);
+            match (view, initial_view) {
+                (FixtureView::SettingsTemplates, InitialView::Settings(section)) => {
+                    assert_eq!(section, SettingsSection::Templates)
+                }
+                (FixtureView::SettingsTemplateEdit, InitialView::SettingsTemplate(Some(id))) => {
+                    assert!(store.template(id)?.is_some())
+                }
+                (FixtureView::ComposeTemplates, InitialView::DraftTemplates(draft_id)) => {
+                    assert!(store.draft_detail(draft_id)?.is_some())
+                }
+                (view, initial_view) => bail!("{view:?} opened {initial_view:?}"),
+            }
+        }
         Ok(())
     }
 

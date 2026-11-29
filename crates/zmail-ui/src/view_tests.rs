@@ -59,6 +59,7 @@ mod send_checks;
 mod settings;
 mod silent_failures;
 mod store_unlock;
+mod templates;
 mod text_scale;
 mod unsubscribe;
 mod user_keymap;

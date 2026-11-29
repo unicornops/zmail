@@ -312,12 +312,14 @@ mod tests {
         assert_eq!(row("Delete").1.as_deref(), Some("ctrl-backspace"));
         assert!(!row("Reply").2, "the root handles Reply");
         assert!(row("Send").2, "nothing outside compose handles Send");
-        // Unsubscribe… has no key (`ACTIONS_WITHOUT_KEYS`): it is rare and
-        // always asks first.
+        // Unsubscribe… and Save as Template… have no key
+        // (`ACTIONS_WITHOUT_KEYS`): they are rare; Unsubscribe… always asks
+        // first, and the template picker offers Save as Template… too.
         assert_eq!(row("Unsubscribe…").1, None);
+        assert_eq!(row("Save as Template…").1, None);
         assert!(
             rows.iter()
-                .filter(|row| row.0 != "Unsubscribe…")
+                .filter(|row| row.0 != "Unsubscribe…" && row.0 != "Save as Template…")
                 .all(|row| row.1.is_some()),
             "every other Message command shows a shortcut: {rows:?}"
         );

@@ -101,6 +101,8 @@ MATRIX=(
   "compose-reply-to-light compose-reply-to light 760 680"
   "compose-recipients-dark compose-recipients dark 760 680"
   "compose-recipients-light compose-recipients light 760 680"
+  "compose-templates-dark compose-templates dark 760 680"
+  "compose-templates-light compose-templates light 760 680"
   "undo-send-dark undo-send dark 1440 920"
   "undo-send-light undo-send light 1440 920"
   "account-setup-dark account-setup dark 640 780"
@@ -203,6 +205,10 @@ MATRIX=(
   "settings-privacy-senders-light settings-privacy-senders light 820 900"
   "settings-sending-dark settings-sending dark 820 600"
   "settings-sending-light settings-sending light 820 600"
+  "settings-templates-dark settings-templates dark 820 600"
+  "settings-templates-light settings-templates light 820 600"
+  "settings-template-edit-dark settings-template-edit dark 820 700"
+  "settings-template-edit-light settings-template-edit light 820 700"
   "settings-about-dark settings-about dark 820 900"
   "settings-about-light settings-about light 820 900"
   "unlock-encrypting-dark unlock-encrypting dark 560 460"
@@ -279,6 +285,7 @@ window_title_for() {
     compose-no-subject) echo "New Message" ;;
     compose-reply-to) echo "Your support request" ;;
     compose-recipients) echo "Team offsite" ;;
+    compose-templates) echo "New Message" ;;
     account-setup) echo "Add Account" ;;
     settings-*) echo "Settings" ;;
     *) echo "${WINDOW_TITLE}" ;;

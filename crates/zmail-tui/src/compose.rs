@@ -16,6 +16,11 @@
 //! - **Attachments** are copied into the store's encrypted draft copies
 //!   (`add_draft_attachment`), by a typed path with Tab completion or the
 //!   `^T` file browser, and shown with their filtered names and sizes.
+//! - **Templates** (#138): `^T` in the message text lists the templates
+//!   made in the desktop app, and Enter inserts one as the desktop app
+//!   does ([`zmail_actions::templates`]): at the cursor, or in place of an
+//!   empty message, with its subject when the message has none. Templates
+//!   are made and changed in the desktop app's Settings only.
 
 use std::{
     path::{Path, PathBuf},
@@ -25,7 +30,7 @@ use std::{
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::Style;
 use ratatui_textarea::{CursorMove, DataCursor, Input, Key, TextArea, WrapMode};
-use zmail_actions::{AUTOSAVE_DELAY, MailEvent, StartedDraft, reply};
+use zmail_actions::{AUTOSAVE_DELAY, MailEvent, StartedDraft, reply, templates};
 use zmail_core::{
     DraftAttachment, DraftDetail, DraftState, DraftUpdate, IdentitySummary, MessageHeaders,
     NewDraft, ThreadMessage,
@@ -50,6 +55,13 @@ const READ_FILE_LIMIT: u64 = 1024 * 1024;
 const COMPLETIONS: usize = 8;
 /// Addresses the `^T` address book lists.
 const ADDRESS_BOOK_SIZE: usize = 200;
+
+/// Stubbed until the implementation lands.
+const STUB_TEMPLATES: bool = true;
+
+/// What `^T` in the message text says when there are no templates.
+pub(crate) const NO_TEMPLATES: &str =
+    "No templates yet: make them in the Zmail window, in Settings, Templates";
 
 /// What Tab and `^T` in an address field say in privacy mode.
 pub(crate) const PRIVATE_ADDRESSES: &str =
@@ -121,7 +133,7 @@ pub enum Pico {
     ReadFile,
     /// `^W`: find text in the body.
     WhereIs,
-    /// `^T`: the address book, or the file browser.
+    /// `^T`: the address book, the file browser, or the templates.
     Browse,
     /// Tab: complete the address.
     Complete,
@@ -178,6 +190,9 @@ pub enum PickerKind {
         /// Read the file into the body rather than attach it.
         read: bool,
     },
+    /// The templates, by name, to insert into the message text; their
+    /// ids in the entries' order.
+    Templates(Vec<i64>),
 }
 
 /// The `^T` list over the Compose screen.
@@ -1283,9 +1298,13 @@ impl App {
             }
             Pico::Browse if focus.is_address() => self.open_address_book(focus),
             Pico::Browse if focus == Field::Attachments => self.open_file_browser(None, false),
+            Pico::Browse if focus == Field::Body => self.open_templates(),
             Pico::Browse => {
-                self.status =
-                    Some("^T lists addresses in To, Cc and Bcc, and files in Attchmnt".to_owned());
+                self.status = Some(
+                    "^T lists addresses in To, Cc and Bcc, files in Attchmnt, and templates in \
+                     the message text"
+                        .to_owned(),
+                );
             }
             Pico::Complete if focus.is_address() => self.complete_address(true),
             Pico::Complete => {}
@@ -1483,6 +1502,75 @@ impl App {
     }
 
     // ------------------------------------------------------------------
+    // Templates
+    // ------------------------------------------------------------------
+
+    /// `^T` in the message text: the templates, by name.
+    fn open_templates(&mut self) {
+        if STUB_TEMPLATES {
+            return;
+        }
+        let templates = match self.store.list_templates() {
+            Ok(templates) => templates,
+            Err(error) => return self.report(error),
+        };
+        if templates.is_empty() {
+            self.status = Some(NO_TEMPLATES.to_owned());
+            return;
+        }
+        let entries = templates
+            .iter()
+            .map(|template| BrowserEntry {
+                label: sanitize_line(&template.name),
+                path: PathBuf::new(),
+                folder: false,
+            })
+            .collect();
+        let ids = templates.iter().map(|template| template.id).collect();
+        if let Some(compose) = self.compose.as_mut() {
+            compose.picker = Some(Picker {
+                kind: PickerKind::Templates(ids),
+                entries,
+                cursor: 0,
+            });
+        }
+    }
+
+    /// Enter on a template: its text goes in at the cursor, over any
+    /// selection, or in place of an empty message, and its subject fills
+    /// an empty Subject ([`templates::insertion`]).
+    pub(crate) fn insert_template(&mut self, template_id: i64) {
+        let template = match self.store.template(template_id) {
+            Ok(Some(template)) => template,
+            Ok(None) => {
+                self.status = Some("That template no longer exists".to_owned());
+                return;
+            }
+            Err(error) => return self.report(error),
+        };
+        let Some(compose) = self.compose.as_mut() else {
+            return;
+        };
+        let body = compose.text(Field::Body);
+        let subject = compose.text(Field::Subject);
+        let change = templates::insertion(&template, &subject, &body, 0..0);
+        let text = sanitize(&change.text);
+        compose.focus = Field::Body;
+        if body.trim().is_empty() {
+            compose.body = body_editor(&text);
+            compose.body.move_cursor(CursorMove::Bottom);
+            compose.body.move_cursor(CursorMove::End);
+        } else {
+            compose.body.insert_str(&text);
+        }
+        if let Some(subject) = change.subject {
+            compose.set_line(Field::Subject, &sanitize_line(&subject));
+        }
+        compose.edited();
+        self.status = Some(format!("Inserted {}", sanitize_line(&template.name)));
+    }
+
+    // ------------------------------------------------------------------
     // Files
     // ------------------------------------------------------------------
 
@@ -1587,6 +1675,12 @@ impl App {
                 };
                 compose.set_line(field, &joined);
                 compose.edited();
+            }
+            PickerKind::Templates(ids) => {
+                compose.picker = None;
+                if let Some(&template_id) = ids.get(picker.cursor) {
+                    self.insert_template(template_id);
+                }
             }
             PickerKind::Files { read, .. } if entry.folder => {
                 self.open_file_browser(Some(entry.path), read);
@@ -1999,6 +2093,7 @@ impl App {
                 entries.extend([
                     pico("^R", "Read File", Pico::ReadFile),
                     pico("^W", "Where is", Pico::WhereIs),
+                    pico("^T", "Template", Pico::Browse),
                     pico("^K", "Cut Line", Pico::Cut),
                     pico("^U", "UnCut", Pico::Uncut),
                     pico("^O", "Postpone", Pico::Postpone),

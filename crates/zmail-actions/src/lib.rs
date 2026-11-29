@@ -42,6 +42,7 @@ use zmail_core::{
 use zmail_store::{LocalStore, ThreadBatch};
 
 pub mod reply;
+pub mod templates;
 
 /// How many undo entries are kept; older ones are dropped.
 pub const UNDO_LIMIT: usize = 50;

@@ -131,7 +131,8 @@
       "secondary-shift-backspace": "zmail::DiscardDraft",
       "secondary-shift-c": "zmail::ShowCc",
       "secondary-shift-b": "zmail::ShowBcc",
-      "secondary-shift-a": "zmail::AddAttachment"
+      "secondary-shift-a": "zmail::AddAttachment",
+      "secondary-shift-i": "zmail::InsertTemplate"
     }
   },
   {

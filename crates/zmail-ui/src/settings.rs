@@ -13,6 +13,7 @@
 //! | `keyboard` | Standard or Gmail shortcuts, and the shortcut list with search |
 //! | `privacy` | remote content (blocked until allowed) and the senders always allowed, the sender-warning level |
 //! | `sending` | the undo-send delay |
+//! | `templates` | the templates compose inserts (#138): new, edit (and rename), delete |
 //! | `about` | version, upstream pins, queues, undelivered changes, Copy diagnostics |
 //!
 //! Settings are local-first like the rest of the UI: sections read the
@@ -31,6 +32,7 @@ mod keyboard;
 mod mail;
 mod privacy;
 mod sending;
+mod templates;
 
 use std::{sync::Arc, time::Duration};
 
@@ -53,6 +55,9 @@ use self::keyboard::KeyboardSettings;
 use self::mail::MailSettings;
 use self::privacy::PrivacySettings;
 use self::sending::SendingSettings;
+#[cfg(test)]
+pub(crate) use self::templates::TemplateEditing;
+pub(crate) use self::templates::TemplatesSettings;
 use crate::WorkspaceView;
 use crate::a11y::{AccessibleExt, readable};
 use crate::actions::{SelectNext, SelectPrevious};
@@ -108,19 +113,22 @@ pub enum SettingsSection {
     Privacy,
     /// The undo-send delay.
     Sending,
+    /// The templates compose inserts.
+    Templates,
     /// Version, queues, undelivered changes and diagnostics.
     About,
 }
 
 impl SettingsSection {
     /// Every section, in list order.
-    pub(crate) const ALL: [SettingsSection; 7] = [
+    pub(crate) const ALL: [SettingsSection; 8] = [
         SettingsSection::Accounts,
         SettingsSection::Appearance,
         SettingsSection::Mail,
         SettingsSection::Keyboard,
         SettingsSection::Privacy,
         SettingsSection::Sending,
+        SettingsSection::Templates,
         SettingsSection::About,
     ];
 
@@ -133,6 +141,7 @@ impl SettingsSection {
             Self::Keyboard => "Keyboard",
             Self::Privacy => "Privacy",
             Self::Sending => "Sending",
+            Self::Templates => "Templates",
             Self::About => "About & Diagnostics",
         }
     }
@@ -145,6 +154,7 @@ impl SettingsSection {
             Self::Keyboard => "keyboard",
             Self::Privacy => "shield",
             Self::Sending => "send",
+            Self::Templates => "file-text",
             Self::About => "info",
         }
     }
@@ -157,6 +167,7 @@ impl SettingsSection {
             Self::Keyboard => "keyboard",
             Self::Privacy => "privacy",
             Self::Sending => "sending",
+            Self::Templates => "templates",
             Self::About => "about",
         }
     }
@@ -267,6 +278,19 @@ pub(crate) fn open_identity(account_id: i64, identity_id: Option<i64>, remove: b
     }
 }
 
+/// Opens Settings → Templates with its editor on `template_id`, or to
+/// add one: for the UI fixture's screenshots.
+pub(crate) fn open_template(template_id: Option<i64>, cx: &mut App) {
+    open(Some(SettingsSection::Templates), cx);
+    if let Some(handle) = window(cx) {
+        let _ = handle.update(cx, |root, window, cx| {
+            root.templates.update(cx, |templates, cx| {
+                templates.open_editor(template_id, window, cx)
+            });
+        });
+    }
+}
+
 /// Opens Settings → Accounts on `account_id` and starts signing it in
 /// again: an Outbox message refused for the account's sign-in.
 pub(crate) fn reauthenticate_account(account_id: i64, cx: &mut App) {
@@ -347,6 +371,7 @@ pub(crate) struct SettingsWindow {
     keyboard: Entity<KeyboardSettings>,
     privacy: Entity<PrivacySettings>,
     sending: Entity<SendingSettings>,
+    templates: Entity<TemplatesSettings>,
     about: Entity<AboutSettings>,
     toasts: Entity<ToastHost>,
     scroll: ScrollHandle,
@@ -392,6 +417,7 @@ impl SettingsWindow {
         let keyboard = cx.new(KeyboardSettings::new);
         let privacy = cx.new(PrivacySettings::new);
         let sending = cx.new(SendingSettings::new);
+        let templates = cx.new(|cx| TemplatesSettings::new(window, cx));
         let about = cx.new(AboutSettings::new);
         let toasts = cx.new(|_| ToastHost::new());
         let subscriptions = vec![
@@ -401,6 +427,7 @@ impl SettingsWindow {
             cx.subscribe(&sending, Self::on_section_event),
             cx.subscribe(&keyboard, Self::on_section_event),
             cx.subscribe(&privacy, Self::on_section_event),
+            cx.subscribe(&templates, Self::on_section_event),
             cx.subscribe(&about, Self::on_section_event),
         ];
         let nav_focus = cx.focus_handle();
@@ -429,6 +456,7 @@ impl SettingsWindow {
             keyboard,
             privacy,
             sending,
+            templates,
             about,
             toasts,
             scroll: ScrollHandle::new(),
@@ -473,6 +501,9 @@ impl SettingsWindow {
                 .update(cx, |accounts, cx| accounts.refresh(cx)),
             SettingsSection::About => self.about.update(cx, |about, cx| about.refresh(cx)),
             SettingsSection::Privacy => self.privacy.update(cx, |privacy, cx| privacy.refresh(cx)),
+            SettingsSection::Templates => self
+                .templates
+                .update(cx, |templates, cx| templates.refresh(cx)),
             SettingsSection::Appearance
             | SettingsSection::Mail
             | SettingsSection::Keyboard
@@ -514,6 +545,12 @@ impl SettingsWindow {
     #[cfg(test)]
     pub(crate) fn sending(&self) -> &Entity<SendingSettings> {
         &self.sending
+    }
+
+    /// The Templates section.
+    #[cfg(test)]
+    pub(crate) fn templates(&self) -> &Entity<TemplatesSettings> {
+        &self.templates
     }
 
     /// The About & Diagnostics section.
@@ -642,6 +679,7 @@ impl SettingsWindow {
             SettingsSection::Keyboard => self.keyboard.clone().into(),
             SettingsSection::Privacy => self.privacy.clone().into(),
             SettingsSection::Sending => self.sending.clone().into(),
+            SettingsSection::Templates => self.templates.clone().into(),
             SettingsSection::About => self.about.clone().into(),
         }
     }
@@ -820,4 +858,5 @@ impl EventEmitter<SettingsEvent> for MailSettings {}
 impl EventEmitter<SettingsEvent> for KeyboardSettings {}
 impl EventEmitter<SettingsEvent> for PrivacySettings {}
 impl EventEmitter<SettingsEvent> for SendingSettings {}
+impl EventEmitter<SettingsEvent> for TemplatesSettings {}
 impl EventEmitter<SettingsEvent> for AboutSettings {}

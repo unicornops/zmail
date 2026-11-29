@@ -1,8 +1,8 @@
 //! `ComposeWindow`: a window of its own for one draft.
 //!
 //! New mail opens here, one window per draft. The window's title bar shows
-//! the draft's subject (or "New Message") and, on macOS and Linux, Attach
-//! and Send at its trailing end; Windows puts Send at the bottom-left of
+//! the draft's subject (or "New Message") and, on macOS and Linux, Attach,
+//! Templates and Send at its trailing end; Windows puts Send at the bottom-left of
 //! the compose body instead ([`PlatformStyle::send_button`]).
 //!
 //! Escape, the window's close button, sending or discarding closes the
@@ -23,7 +23,7 @@ use zmail_store::LocalStore;
 use zmail_sync::SyncService;
 
 use super::{ComposeEvent, ComposeView, Presentation};
-use crate::actions::{AddAttachment, Cancel, DiscardDraft, Send};
+use crate::actions::{AddAttachment, Cancel, DiscardDraft, InsertTemplate, Send};
 use crate::components::title_bar::TRAFFIC_LIGHT_POSITION;
 use crate::components::{
     ComponentTheme, IconButton, TitleBar, Toast, ToastHost, ToastKind, window_frame,
@@ -248,6 +248,19 @@ impl ComposeWindow {
                         IconButton::new("compose-window-attach", "paperclip", "Attach files")
                             .on_click(dispatch_from(&focus_handle, AddAttachment)),
                     ),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "compose-window-templates".into())
+                        .occlude()
+                        .child(
+                            IconButton::new(
+                                "compose-window-templates",
+                                "file-text",
+                                "Insert a template",
+                            )
+                            .on_click(dispatch_from(&focus_handle, InsertTemplate)),
+                        ),
                 )
                 .child(
                     div()

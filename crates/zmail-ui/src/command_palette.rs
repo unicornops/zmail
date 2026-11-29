@@ -8,7 +8,9 @@
 //! - every folder of every account ("Go to Archive", the account named
 //!   beside it when there is more than one), plus the Unified Inbox,
 //!   Flagged and Sent across accounts;
-//! - every account (opening it opens its Inbox).
+//! - every account (opening it opens its Inbox);
+//! - while a draft has focus, every template ("Insert Template: Thanks",
+//!   #138), which goes into that draft ([`template_entries`]).
 //!
 //! Typing filters them with the in-house [fuzzy matcher](zmail_core::fuzzy) and
 //! highlights the matched letters. Recently used entries (kept in the UI
@@ -28,12 +30,13 @@ use gpui::{
     uniform_list,
 };
 use zmail_core::{AccountSummary, MailboxRole, MailboxSummary, VirtualMailbox, fuzzy::fuzzy_match};
+use zmail_store::MessageTemplate;
 
 use crate::WorkspaceView;
 use crate::a11y::{
     AccessibleExt, Politeness, announcement_key, highlight_announcement, live_region,
 };
-use crate::actions::ToggleCommandPalette;
+use crate::actions::{ApplyTemplate, InsertTemplate, ToggleCommandPalette};
 use crate::components::actions::{SelectFirst, SelectLast, SelectNext, SelectPrevious};
 use crate::components::kbd::spoken_keystrokes;
 use crate::components::{ComponentTheme, HitTargetExt, Kbd, Modal, TextInput, TextInputEvent};
@@ -209,6 +212,25 @@ pub(crate) fn entries(
         });
     }
     entries
+}
+
+/// An "Insert Template: …" entry for each template, run in the draft
+/// that had focus.
+pub(crate) fn template_entries(templates: &[MessageTemplate]) -> Vec<PaletteEntry> {
+    templates
+        .iter()
+        .map(|template| PaletteEntry {
+            key: format!("template:{}", template.id),
+            label: format!("Insert Template: {}", template.name).into(),
+            detail: (!template.subject.trim().is_empty())
+                .then(|| SharedString::from(template.subject.trim().to_owned())),
+            icon: "file-text",
+            shortcut: None,
+            target: PaletteTarget::Action(Box::new(ApplyTemplate {
+                template_id: template.id,
+            })),
+        })
+        .collect()
 }
 
 fn virtual_entry(
@@ -644,13 +666,18 @@ impl WorkspaceView {
             .focused(cx)
             .unwrap_or_else(|| self.focus_handle.clone());
         let keymap = cx.key_bindings();
-        let entries = entries(
+        let mut entries = entries(
             &MenuModel::new(Platform::current()),
             &keymap.borrow(),
             |action, app_wide| app_wide || window.is_action_available_in(action, &origin),
             &self.accounts,
             &self.all_mailboxes,
         );
+        if window.is_action_available_in(&InsertTemplate, &origin) {
+            entries.extend(template_entries(
+                &self.store.list_templates().unwrap_or_default(),
+            ));
+        }
         let recent = self
             .store
             .ui_preferences()

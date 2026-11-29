@@ -368,6 +368,7 @@ impl WorkspaceView {
                 | InitialView::Settings(_)
                 | InitialView::SettingsAccount(_)
                 | InitialView::SettingsIdentity { .. }
+                | InitialView::SettingsTemplate(_)
         ) {
             view.restore_last_mailbox(cx);
         }
@@ -393,6 +394,17 @@ impl WorkspaceView {
                     });
                 }
             }),
+            InitialView::DraftTemplates(draft_id) => {
+                cx.defer_in(window, move |view, window, cx| {
+                    view.open_draft_in_window(draft_id, false, window, cx);
+                    if let Some(handle) = view.compose_window(draft_id, cx) {
+                        let _ = handle.update(cx, |root, window, cx| {
+                            root.compose()
+                                .update(cx, |compose, cx| compose.open_template_picker(window, cx))
+                        });
+                    }
+                })
+            }
             InitialView::Reply(thread_id) => {
                 if let Ok(Some(thread)) = view.store.thread_view(thread_id) {
                     view.show_thread(thread_id, thread.mailbox_id, cx);
@@ -485,6 +497,9 @@ impl WorkspaceView {
                 remove,
             } => cx.defer_in(window, move |_, _, cx| {
                 crate::settings::open_identity(account_id, identity_id, remove, cx);
+            }),
+            InitialView::SettingsTemplate(template_id) => cx.defer_in(window, move |_, _, cx| {
+                crate::settings::open_template(template_id, cx);
             }),
             InitialView::Search(query) => {
                 view.search_query

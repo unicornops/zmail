@@ -20,5 +20,5 @@ On Thu 15 Oct 2026, 11:55, Ada Lovelace <ada@home.example> wrote:
 
 
 
-^G Get Help  ^X Send      ^R Read File ^K Cut Line  ^O Postpone
-^C Cancel    ^J Attach    ^W Where is  ^U UnCut
+^G Get Help  ^X Send      ^R Read File ^T Template  ^U UnCut
+^C Cancel    ^J Attach    ^W Where is  ^K Cut Line  ^O Postpone

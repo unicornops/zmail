@@ -173,6 +173,10 @@ actions!(
         ShowCc,
         /// Show the Bcc field of the open draft and move focus to it.
         ShowBcc,
+        /// Pick a template to insert into the open draft (#138).
+        InsertTemplate,
+        /// Save the open draft's subject and text as a new template.
+        SaveAsTemplate,
         /// Continue the add-account flow to its next step (storing the
         /// account at the end of the server settings).
         ContinueSetup,
@@ -284,6 +288,15 @@ pub struct SelectIdentity {
     pub identity_id: i64,
 }
 
+/// Insert one template into the open draft: the template picker's rows
+/// and the palette's Insert Template entries.
+#[derive(Clone, Debug, PartialEq, Eq, Action)]
+#[action(namespace = zmail, no_json)]
+pub struct ApplyTemplate {
+    /// Template id.
+    pub template_id: i64,
+}
+
 /// Actions the default keymap leaves unbound, and why.
 #[cfg(test)]
 pub(crate) const ACTIONS_WITHOUT_KEYS: &[(&str, &str)] = &[
@@ -291,6 +304,11 @@ pub(crate) const ACTIONS_WITHOUT_KEYS: &[(&str, &str)] = &[
     ("zmail::ReplyToMessage", "needs a message argument"),
     ("zmail::RemoveAttachment", "needs an attachment argument"),
     ("zmail::SelectIdentity", "needs an identity argument"),
+    ("zmail::ApplyTemplate", "needs a template argument"),
+    (
+        "zmail::SaveAsTemplate",
+        "rarely used; Message → Save as Template… and the template picker's own row",
+    ),
     ("zmail::OpenAttachment", "needs an attachment argument"),
     ("zmail::SaveAttachmentAs", "needs an attachment argument"),
     ("zmail::SaveMessageAttachments", "needs a message argument"),

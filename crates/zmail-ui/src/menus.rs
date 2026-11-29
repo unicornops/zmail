@@ -30,11 +30,11 @@ use zmail_core::APP_NAME;
 
 use crate::actions::{
     AddAccount, AddAttachment, Archive, Delete, DiscardDraft, FocusSearch, Forward, GoBack, Hide,
-    HideOthers, Minimize, NewMessage, OpenSettings, Quit, Reply, ReplyAll, RetryOutbox,
-    SaveAttachments, SaveDraft, SearchAllAccounts, SearchInAccount, SearchInFolder, Send, ShowAll,
-    ShowBcc, ShowCc, ShowDrafts, ShowKeyboardShortcuts, ShowMail, ShowOutbox, SyncAccount, SyncAll,
-    ToggleCommandPalette, ToggleDensity, ToggleFlag, TogglePrivacyMode, ToggleRead, ToggleSidebar,
-    ToggleTheme, Undo, Unsubscribe, Zoom,
+    HideOthers, InsertTemplate, Minimize, NewMessage, OpenSettings, Quit, Reply, ReplyAll,
+    RetryOutbox, SaveAsTemplate, SaveAttachments, SaveDraft, SearchAllAccounts, SearchInAccount,
+    SearchInFolder, Send, ShowAll, ShowBcc, ShowCc, ShowDrafts, ShowKeyboardShortcuts, ShowMail,
+    ShowOutbox, SyncAccount, SyncAll, ToggleCommandPalette, ToggleDensity, ToggleFlag,
+    TogglePrivacyMode, ToggleRead, ToggleSidebar, ToggleTheme, Undo, Unsubscribe, Zoom,
 };
 use crate::components::text_input;
 use crate::styles::{MenuPlacement, Platform, PlatformStyle};
@@ -129,6 +129,11 @@ pub(crate) const ACTIONS_NOT_IN_MENUS: &[(&str, &str)] = &[
     ),
     ("zmail::RemoveAttachment", "needs an attachment argument"),
     ("zmail::SelectIdentity", "needs an identity argument"),
+    (
+        "zmail::ApplyTemplate",
+        "needs a template; Message → Insert Template… opens the picker, and the palette \
+         lists each template",
+    ),
     (
         "zmail::OpenAttachment",
         "the Open button on one attachment card",
@@ -312,6 +317,8 @@ impl MenuModel {
                 command("Attach Files…", AddAttachment),
                 command("Add Cc", ShowCc),
                 command("Add Bcc", ShowBcc),
+                command("Insert Template…", InsertTemplate),
+                command("Save as Template…", SaveAsTemplate),
             ],
         });
 

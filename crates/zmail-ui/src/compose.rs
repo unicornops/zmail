@@ -34,6 +34,14 @@
 //! [`ComposeState`] holds the open draft's inputs and store-owned fields;
 //! [`recipients`] has the To, Cc and Bcc chip fields.
 //!
+//! Templates (#138, [`template_picker`]): Insert Template (the Templates
+//! button, Message → Insert Template…, Secondary+Shift+I, or the palette's
+//! entry for each template) puts one in at the cursor, or in place of an
+//! empty body, and gives the draft the template's subject when it has
+//! none (`zmail_actions::templates`), as one undoable edit. Save as
+//! Template asks for a name and stores the draft's subject and text,
+//! without the quoted message or the signature.
+//!
 //! The inline reply folds the message its draft quotes out of the editor
 //! ([`FoldedQuote`]), behind a Show Quoted Text button as the reader folds
 //! quotes. The quote is still saved and sent below what the user writes.
@@ -55,7 +63,8 @@ use zmail_sync::SyncService;
 
 use crate::a11y::AccessibleExt;
 use crate::actions::{
-    AddAttachment, DiscardDraft, RemoveAttachment, SaveDraft, SelectIdentity, Send, ShowBcc, ShowCc,
+    AddAttachment, ApplyTemplate, DiscardDraft, InsertTemplate, RemoveAttachment, SaveAsTemplate,
+    SaveDraft, SelectIdentity, Send, ShowBcc, ShowCc,
 };
 use crate::components::{
     Button, ButtonSize, HitTargetExt, IconButton, Modal, ModalState, Select, SelectEvent,
@@ -67,19 +76,25 @@ use crate::reader::quoted::reply_quote_start;
 use crate::refusals::{plain_error, send_refusal};
 use crate::styles::{
     ICON_BUTTON_SIZE, ICON_SIZE_SM, PlatformStyle, RADIUS_LG, SPACE_3, SendButtonPlacement,
-    TYPE_BODY, TextScale, TypeStyleExt, UiColors, rems_from_px,
+    TYPE_BODY, TYPE_CAPTION, TextScale, TypeStyleExt, UiColors, rems_from_px,
 };
-use crate::widgets::{EllipsisExt, empty_state, format_size, icon, label_chip, status_banner};
+use crate::widgets::{
+    EllipsisExt, empty_state, format_size, icon, input_card, label_chip, status_banner,
+};
 
 mod attaching;
 mod recipients;
 pub(crate) mod send_checks;
+pub(crate) mod template_picker;
 pub(crate) mod window;
 
 pub(crate) use recipients::{RecipientField, RecipientFieldEvent};
 pub(crate) use window::ComposeWindow;
 
 use send_checks::SendCheck;
+use template_picker::{TemplatePicker, TemplatePickerEvent};
+use zmail_actions::templates::{self, TemplateField};
+use zmail_store::TemplateFields;
 
 /// The key context the compose pane sets.
 pub(crate) const KEY_CONTEXT: &str = "Compose";
@@ -112,6 +127,9 @@ pub(crate) struct ComposeState {
     /// The reply-to the draft is sent with (its identity's), shown under
     /// From; empty for none.
     pub(crate) identity_reply_to: String,
+    /// The identity's signature the draft started with, which Save as
+    /// Template leaves out.
+    pub(crate) identity_signature: String,
     pub(crate) to: Entity<RecipientField>,
     pub(crate) cc: Entity<RecipientField>,
     pub(crate) bcc: Entity<RecipientField>,
@@ -154,6 +172,7 @@ impl ComposeState {
             identity_id: draft.identity_id,
             identity_email: draft.identity_email,
             identity_reply_to: draft.identity_reply_to,
+            identity_signature: draft.identity_signature,
             to: recipients("To", &draft.to, window, cx),
             cc: recipients("Cc", &draft.cc, window, cx),
             bcc: recipients("Bcc", &draft.bcc, window, cx),
@@ -195,6 +214,7 @@ impl ComposeState {
         self.identity_id = draft.identity_id;
         self.identity_email = draft.identity_email;
         self.identity_reply_to = draft.identity_reply_to;
+        self.identity_signature = draft.identity_signature;
         self.attachments = draft.attachments;
         self.state = draft.state;
         self.last_error_message = draft.last_error_message;
@@ -340,7 +360,24 @@ pub(crate) struct ComposeView {
     /// has focus when it opens.
     discard_modal: ModalState,
     discard_cancel: FocusHandle,
+    /// Insert Template's picker, in its dialog, while it is open.
+    template_picker: Option<(Entity<TemplatePicker>, Subscription)>,
+    template_modal: ModalState,
+    /// Save as Template's dialog, while it is open.
+    save_template: Option<SaveTemplateDialog>,
+    save_template_modal: ModalState,
     _quit_subscription: Subscription,
+}
+
+/// Save as Template's name and subject fields, and the problems the last
+/// Save found.
+pub(crate) struct SaveTemplateDialog {
+    pub(crate) name: Entity<TextInput>,
+    pub(crate) subject: Entity<TextInput>,
+    /// The text saved: the draft's, without its quote or signature.
+    body: String,
+    pub(crate) errors: Vec<(TemplateField, String)>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<ComposeEvent> for ComposeView {}
@@ -387,6 +424,10 @@ impl ComposeView {
             next_pending_attachment: 0,
             discard_modal: ModalState::new(cx),
             discard_cancel: cx.focus_handle(),
+            template_picker: None,
+            template_modal: ModalState::new(cx),
+            save_template: None,
+            save_template_modal: ModalState::new(cx),
             _quit_subscription: quit_subscription,
         }
     }
@@ -410,6 +451,23 @@ impl ComposeView {
         self.discard_modal
             .is_open()
             .then(|| self.discard_cancel.is_focused(window))
+    }
+
+    /// Insert Template's picker, while it shows.
+    #[cfg(test)]
+    pub(crate) fn template_picker(&self) -> Option<&Entity<TemplatePicker>> {
+        self.template_picker
+            .as_ref()
+            .filter(|_| self.template_modal.is_open())
+            .map(|(picker, _)| picker)
+    }
+
+    /// Save as Template's dialog, while it shows.
+    #[cfg(test)]
+    pub(crate) fn save_template_dialog(&self) -> Option<&SaveTemplateDialog> {
+        self.save_template
+            .as_ref()
+            .filter(|_| self.save_template_modal.is_open())
     }
 
     /// Whether the From menu shows.
@@ -1073,6 +1131,330 @@ impl ComposeView {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Templates
+// ---------------------------------------------------------------------------
+
+impl ComposeView {
+    /// Insert Template: the templates to pick from, in a dialog with focus
+    /// in its search field.
+    pub(crate) fn open_template_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if STUB_TEMPLATES || self.compose.is_none() || self.template_modal.is_open() {
+            return;
+        }
+        let templates = match self.store.list_templates() {
+            Ok(templates) => templates,
+            Err(error) => {
+                cx.emit(ComposeEvent::Error(plain_error(&error)));
+                return;
+            }
+        };
+        let picker = cx.new(|cx| TemplatePicker::new(templates, cx));
+        let subscription = cx.subscribe_in(
+            &picker,
+            window,
+            |this: &mut Self, _, event: &TemplatePickerEvent, window, cx| {
+                this.close_template_picker(window, cx);
+                match *event {
+                    TemplatePickerEvent::Insert(template_id) => {
+                        this.insert_template(template_id, window, cx)
+                    }
+                    TemplatePickerEvent::SaveAsTemplate => this.open_save_template(window, cx),
+                    TemplatePickerEvent::Manage => {
+                        crate::settings::open(Some(crate::settings::SettingsSection::Templates), cx)
+                    }
+                }
+            },
+        );
+        let field = picker.read(cx).query().focus_handle(cx);
+        self.template_picker = Some((picker, subscription));
+        self.template_modal.open_focusing(&field, window, cx);
+        cx.notify();
+    }
+
+    fn insert_template_action(
+        &mut self,
+        _: &InsertTemplate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_template_picker(window, cx);
+    }
+
+    fn apply_template(
+        &mut self,
+        action: &ApplyTemplate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.insert_template(action.template_id, window, cx);
+    }
+
+    fn close_template_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.template_modal.close(window, cx);
+        self.template_picker = None;
+        cx.notify();
+    }
+
+    /// Puts template `template_id` into the open draft as one undoable
+    /// edit ([`templates::insertion`]), with the cursor after it in the
+    /// body, and its subject when the draft has none. The edit autosaves.
+    pub(crate) fn insert_template(
+        &mut self,
+        template_id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(compose) = self.compose.as_ref() else {
+            return;
+        };
+        let template = match self.store.template(template_id) {
+            Ok(Some(template)) => template,
+            Ok(None) => {
+                cx.emit(ComposeEvent::Error(
+                    "That template no longer exists.".to_owned(),
+                ));
+                return;
+            }
+            Err(error) => {
+                cx.emit(ComposeEvent::Error(plain_error(&error)));
+                return;
+            }
+        };
+        let (body, selection) = {
+            let input = compose.body.read(cx);
+            (input.text().to_owned(), input.selected_range())
+        };
+        let subject = compose.subject.read(cx).text().to_owned();
+        let change = templates::insertion(&template, &subject, &body, selection);
+        compose.body.update(cx, |input, cx| {
+            input.replace_range(change.replace.clone(), &change.text, cx)
+        });
+        if let Some(new_subject) = change.subject.as_deref() {
+            compose.subject.update(cx, |input, cx| {
+                input.replace_range(0..subject.len(), new_subject, cx)
+            });
+        }
+        focus_input(&compose.body, window, cx);
+        cx.notify();
+    }
+
+    fn save_as_template_action(
+        &mut self,
+        _: &SaveAsTemplate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_save_template(window, cx);
+    }
+
+    /// Save as Template: asks for a name (the subject without `Re:` to
+    /// start with) and a subject, in a dialog with focus on the name.
+    pub(crate) fn open_save_template(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(compose) = self.compose.as_ref() else {
+            return;
+        };
+        if self.save_template_modal.is_open() {
+            return;
+        }
+        let fields = templates::from_draft(
+            compose.subject.read(cx).text(),
+            &compose.body_text(cx),
+            &compose.identity_signature,
+        );
+        let input = |field: TemplateField, text: String, cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                TextInput::new(cx)
+                    .label(field.label())
+                    .placeholder(field.placeholder())
+                    .with_text(text)
+            })
+        };
+        let name = input(TemplateField::Name, fields.name, cx);
+        let subject = input(TemplateField::Subject, fields.subject, cx);
+        // Enter in either field saves, as in the other dialogs.
+        let subscriptions = [&name, &subject]
+            .into_iter()
+            .map(|field| {
+                cx.subscribe_in(
+                    field,
+                    window,
+                    |this: &mut Self, _, event: &TextInputEvent, window, cx| {
+                        if *event == TextInputEvent::Submitted {
+                            this.save_template(window, cx);
+                        }
+                    },
+                )
+            })
+            .collect();
+        let first = name.read(cx).focus_handle(cx);
+        self.save_template = Some(SaveTemplateDialog {
+            name,
+            subject,
+            body: fields.body,
+            errors: Vec::new(),
+            _subscriptions: subscriptions,
+        });
+        self.save_template_modal.open_focusing(&first, window, cx);
+        cx.notify();
+    }
+
+    fn close_save_template(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_template_modal.close(window, cx);
+        self.save_template = None;
+        cx.notify();
+    }
+
+    /// Save in Save as Template: stores the template unless the form has
+    /// problems, which stay in the dialog under their fields.
+    pub(crate) fn save_template(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.save_template.as_mut() else {
+            return;
+        };
+        let fields = TemplateFields {
+            name: dialog.name.read(cx).text().to_owned(),
+            subject: dialog.subject.read(cx).text().to_owned(),
+            body: dialog.body.clone(),
+        };
+        let existing = match self.store.list_templates() {
+            Ok(existing) => existing,
+            Err(error) => {
+                cx.emit(ComposeEvent::Error(plain_error(&error)));
+                return;
+            }
+        };
+        let errors = templates::validate(&fields, &existing, None);
+        if !errors.is_empty() {
+            dialog.errors = errors;
+            cx.notify();
+            return;
+        }
+        match self.store.create_template(&fields) {
+            Ok(_) => {
+                self.close_save_template(window, cx);
+                cx.emit(ComposeEvent::Status(templates::messages::added(
+                    fields.name.trim(),
+                )));
+            }
+            Err(error) => cx.emit(ComposeEvent::Error(plain_error(&error))),
+        }
+    }
+
+    /// Insert Template's picker in its dialog, while it is open.
+    fn render_template_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (picker, _) = self
+            .template_picker
+            .as_ref()
+            .filter(|_| self.template_modal.is_open())?;
+        Some(
+            Modal::new("template-picker-dialog", self.template_modal.focus_handle())
+                .palette()
+                .title("Insert template")
+                .width(px(TEMPLATE_PICKER_WIDTH))
+                .child(picker.clone())
+                .on_dismiss(
+                    cx.listener(|this, _, window, cx| this.close_template_picker(window, cx)),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Save as Template's dialog, while it is open.
+    fn render_save_template(
+        &self,
+        colors: &UiColors,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let dialog = self
+            .save_template
+            .as_ref()
+            .filter(|_| self.save_template_modal.is_open())?;
+        let field = |field: TemplateField, input: &Entity<TextInput>| {
+            let error = dialog
+                .errors
+                .iter()
+                .find(|(errored, _)| *errored == field)
+                .map(|(_, error)| error.clone());
+            input_card(field.label(), input, colors)
+                .debug_selector(move || format!("save-template-field-{field:?}"))
+                .when_some(error, |this, error| {
+                    let text = SharedString::from(format!("{}: {error}", field.label()));
+                    this.child(
+                        div()
+                            .id(SharedString::from(format!("save-template-error-{field:?}")))
+                            .debug_selector(move || format!("save-template-error-{field:?}"))
+                            .accessible(Role::Alert, text.clone())
+                            .aria_value(text)
+                            .type_style(TYPE_CAPTION)
+                            .text_color(rgb(colors.danger))
+                            .child(error),
+                    )
+                })
+        };
+        // A body that is all quote has no text: say so where it shows.
+        let body_error = dialog
+            .errors
+            .iter()
+            .find(|(errored, _)| *errored == TemplateField::Body)
+            .map(|(_, error)| error.clone());
+        Some(
+            Modal::new(
+                "save-template-dialog",
+                self.save_template_modal.focus_handle(),
+            )
+            .title("Save as template")
+            .description(
+                "Saves this message's subject and text, without the quoted message or your \
+                     signature, on this device. Change or delete templates in Settings, \
+                     Templates.",
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_3))
+                    .child(field(TemplateField::Name, &dialog.name))
+                    .child(field(TemplateField::Subject, &dialog.subject))
+                    .when_some(body_error, |this, error| {
+                        this.child(
+                            div()
+                                .id("save-template-error-Body")
+                                .debug_selector(|| "save-template-error-Body".into())
+                                .accessible(Role::Alert, error.clone())
+                                .type_style(TYPE_CAPTION)
+                                .text_color(rgb(colors.danger))
+                                .child(error),
+                        )
+                    }),
+            )
+            .footer(
+                div()
+                    .debug_selector(|| "save-template-cancel".into())
+                    .child(Button::new("save-template-cancel", "Cancel").on_click(
+                        cx.listener(|this, _, window, cx| this.close_save_template(window, cx)),
+                    )),
+            )
+            .footer(
+                div().debug_selector(|| "save-template-save".into()).child(
+                    Button::new("save-template-save", "Save Template")
+                        .primary()
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.save_template(window, cx)),
+                        ),
+                ),
+            )
+            .on_dismiss(cx.listener(|this, _, window, cx| this.close_save_template(window, cx)))
+            .into_any_element(),
+        )
+    }
+}
+
+/// Stubbed until the implementation lands.
+const STUB_TEMPLATES: bool = true;
+
+/// Width of Insert Template's dialog.
+const TEMPLATE_PICKER_WIDTH: f32 = 480.0;
+
 /// Send, disabled while attachments are being copied in, with the reason
 /// as its tooltip.
 pub(crate) fn send_button(id: &'static str, attaching: bool) -> Button {
@@ -1170,6 +1552,9 @@ impl Render for ComposeView {
             .on_action(cx.listener(Self::select_identity))
             .on_action(cx.listener(Self::show_cc))
             .on_action(cx.listener(Self::show_bcc))
+            .on_action(cx.listener(Self::insert_template_action))
+            .on_action(cx.listener(Self::apply_template))
+            .on_action(cx.listener(Self::save_as_template_action))
             .when(draft_open, |this| {
                 this.on_drop(cx.listener(Self::on_drop_paths))
                     .drag_over::<ExternalPaths>(move |style, _, _, _| {
@@ -1243,6 +1628,8 @@ impl Render for ComposeView {
             })
             .children(self.render_send_check(cx))
             .children(self.render_discard_dialog(cx))
+            .children(self.render_template_picker(cx))
+            .children(self.render_save_template(&colors, cx))
     }
 }
 
@@ -1447,6 +1834,15 @@ impl ComposeView {
                 .icon("paperclip")
                 .tooltip("Attach files")
                 .on_click(dispatch_from(focus_handle, AddAttachment))
+                .into_any_element(),
+            div()
+                .debug_selector(|| "compose-templates".into())
+                .child(
+                    Button::new("compose-templates", "Templates")
+                        .icon("file-text")
+                        .tooltip("Insert a template, or save this message as one")
+                        .on_click(dispatch_from(focus_handle, InsertTemplate)),
+                )
                 .into_any_element(),
         ];
         if self.presentation == Presentation::Pane {

@@ -38,6 +38,7 @@ mod screenshot;
 mod screenshots;
 #[cfg(feature = "proton")]
 mod sign_in_again;
+mod templates;
 mod triage;
 mod unsubscribe;
 mod warnings;

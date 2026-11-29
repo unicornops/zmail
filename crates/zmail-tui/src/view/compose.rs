@@ -211,7 +211,8 @@ pub(super) fn draw_compose(app: &mut App, frame: &mut Frame, theme: Theme, body:
     }
 }
 
-/// The `^T` list over the body: addresses, or a folder's files.
+/// The `^T` list over the body: addresses, a folder's files, or the
+/// templates.
 fn draw_picker(app: &mut App, frame: &mut Frame, theme: Theme, body: Rect) {
     let Some(picker) = app
         .compose
@@ -227,6 +228,7 @@ fn draw_picker(app: &mut App, frame: &mut Frame, theme: Theme, body: Rect) {
             "  ADDRESSES FOR {}: the ones you use most first",
             field.label().to_uppercase()
         ),
+        PickerKind::Templates(_) => "  TEMPLATES: Enter inserts one at the cursor".to_owned(),
         PickerKind::Files { folder, read } => format!(
             "  {} {}",
             if *read { "INSERT FILE" } else { "ATTACH FILE" },

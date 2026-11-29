@@ -51,6 +51,7 @@ mod remote_content;
 mod rotation;
 mod search;
 mod servers;
+mod templates;
 mod thread_changes;
 #[cfg(test)]
 mod thread_changes_tests;
@@ -69,6 +70,7 @@ use merge_profile::{Lap, MergePhase};
 pub use refusal::Refusal;
 pub use remote_content::RemoteContentSender;
 pub use servers::{AccountServers, ServerSettings, ServersUpdated, UNSETTLED_SEND, same_mailbox};
+pub use templates::{MessageTemplate, TemplateFields};
 pub use thread_changes::ThreadBatch;
 
 /// A received attachment's encrypted blob (ADR 0005), from
@@ -270,6 +272,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0039_message_list_unsubscribe",
         MESSAGE_LIST_UNSUBSCRIBE_SCHEMA,
     ),
+    ("0040_message_templates", templates::TEMPLATES_SCHEMA),
 ];
 
 /// Failed background body fetches after which a message is skipped by the

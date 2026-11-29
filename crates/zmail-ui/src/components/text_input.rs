@@ -468,6 +468,19 @@ impl TextInput {
         self.marked_range = None;
         self.edit_and_place_cursor(0..self.content.len(), "", EditKind::Other, cx);
     }
+
+    /// Replaces the byte `range` with `text` as the user would (one
+    /// undoable edit that emits [`TextInputEvent::Changed`]), with the
+    /// cursor after the new text: inserting a template.
+    pub(crate) fn replace_range(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked_range = None;
+        self.edit_and_place_cursor(range, text, EditKind::Other, cx);
+    }
 }
 
 // ---------------------------------------------------------------------------

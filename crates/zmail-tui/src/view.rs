@@ -1443,7 +1443,10 @@ Attchmnt), and put back what was cut
 browse
   ^R         insert a file's text into the message
   ^W         find text in the message
-  ^T         your addresses on To, Cc and Bcc; the file browser on Attchmnt
+  ^T         your addresses on To, Cc and Bcc; the file browser on Attchmnt; \
+in the message text, your templates: Enter inserts one at the cursor, or in \
+place of an empty message, and gives it the template's subject if it has none. \
+Templates are made in the Zmail window's Settings
   ^G         this help
   ^_         the message text in your own editor ($VISUAL or $EDITOR; \
 many terminals send ^_ for Ctrl-7 or Ctrl-/ too), only once Setup turns it \
