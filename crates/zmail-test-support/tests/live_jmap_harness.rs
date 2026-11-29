@@ -712,6 +712,98 @@ fn a_folder_scoped_server_search_asks_jmap_for_the_folders_mail() -> Result<()> 
     Ok(())
 }
 
+/// An `in:` server search asks James for the mail of the mailbox it
+/// names, with `inMailbox` in one filter condition: James refuses
+/// `inMailbox` inside an operator (`unsupportedFilter`), which `in:` used
+/// to send (#594). A query one condition cannot hold searches the
+/// account without `inMailbox`, and the store keeps the mailbox's hits.
+#[test]
+#[ignore = "requires docker compose and the Phase 2b live mail harness"]
+fn an_in_server_search_asks_jmap_for_the_mailboxs_mail() -> Result<()> {
+    let _harness_lock = live_harness_lock();
+    let _harness = DockerMailHarness::start()?;
+    let store = Arc::new(LocalStore::open_ephemeral()?);
+    let account_id = store.insert_account(&jmap_account())?;
+    let secrets: Arc<dyn SecretStore> = InMemorySecretStore::shared();
+    secrets.set_account_secret(account_id, MAIL_HARNESS_JMAP_PASSWORD)?;
+    let runtime = BackgroundRuntime::start(2)?;
+    let sync_service = SyncService::new(runtime.handle().clone(), store.clone(), secrets);
+
+    // The word sits past the stored preview excerpt, so once the bodies
+    // are gone only the server can find it.
+    let body = format!(
+        "{} Only the end of the body names the kittiwakex.",
+        "Filler sentence that keeps the preview busy. ".repeat(20)
+    );
+    submit_harness_message("In search JMAP kept", &body)?;
+    submit_harness_message("In search JMAP archived", &body)?;
+    sync_until_subject(&sync_service, &store, account_id, "In search JMAP kept")?;
+    let archived =
+        sync_until_subject(&sync_service, &store, account_id, "In search JMAP archived")?;
+    let archive = store
+        .list_mailboxes(account_id)?
+        .into_iter()
+        .find(|mailbox| mailbox.name.eq_ignore_ascii_case("Archive"))
+        .map(|mailbox| mailbox.id)
+        .context("the JMAP account has an Archive")?;
+    store.move_thread(archived, archive)?;
+    sync_service.sync_account_and_wait(account_id)?;
+    ensure!(
+        store.list_pending_ops(account_id)?.is_empty(),
+        "the move was written back"
+    );
+    store.evict_account_blobs(account_id, 0)?;
+
+    // James indexes new and moved mail asynchronously: search until the
+    // mailbox's one message is the server's one hit.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    for (query, subject) in [
+        ("kittiwakex in:archive", "In search JMAP archived"),
+        ("kittiwakex in:inbox", "In search JMAP kept"),
+        ("kittiwakex in:inbox -in:archive", "In search JMAP kept"),
+    ] {
+        loop {
+            let report = runtime
+                .handle()
+                .block_on(sync_service.search_server_and_wait(account_id, query))?;
+            assert!(report.searched, "{query}: {report:?}");
+            let hits = store.search_threads(account_id, query, 10)?;
+            if report.hits == 1 && hits.len() == 1 {
+                assert_eq!(hits[0].subject, subject, "{query}");
+                assert!(hits[0].from_server, "{query}");
+                break;
+            }
+            // The other mailbox's message is never among the server's hits.
+            assert!(report.hits <= 1, "{query}: {report:?}");
+            ensure!(
+                Instant::now() < deadline,
+                "the search {query:?} did not find {subject:?} alone within 30s: {report:?}, {hits:?}"
+            );
+            thread::sleep(Duration::from_secs(1));
+        }
+    }
+    // Queries one filter condition cannot hold, or with only a negated
+    // `in:`, search the account without an error; the store keeps the
+    // mailbox's hits.
+    for (query, subject) in [
+        (
+            "kittiwakex -is:flagged in:archive",
+            "In search JMAP archived",
+        ),
+        ("kittiwakex -in:archive", "In search JMAP kept"),
+    ] {
+        let report = runtime
+            .handle()
+            .block_on(sync_service.search_server_and_wait(account_id, query))?;
+        assert!(report.searched, "{query}: {report:?}");
+        assert_eq!(report.hits, 2, "{query}: {report:?}");
+        let hits = store.search_threads(account_id, query, 10)?;
+        assert_eq!(hits.len(), 1, "{query}: {hits:?}");
+        assert_eq!(hits[0].subject, subject, "{query}");
+    }
+    Ok(())
+}
+
 /// Runs the server search until the store lists a hit (James indexes new
 /// mail asynchronously) and returns the hits.
 fn server_search_until_found(

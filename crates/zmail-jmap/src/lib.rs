@@ -2493,66 +2493,47 @@ mod tests {
 
     #[test]
     fn search_filters_map_every_operator() {
-        let mailboxes = vec![
-            super::JmapMailbox {
-                id: "mb-inbox".to_owned(),
-                name: "Inbox".to_owned(),
-                own_name: "Inbox".to_owned(),
-                role: Some("inbox".to_owned()),
-                sort_order: 0,
-                parent: None,
-            },
-            super::JmapMailbox {
-                id: "mb-junk".to_owned(),
-                name: "Bulk".to_owned(),
-                own_name: "Bulk".to_owned(),
-                role: Some("junk".to_owned()),
-                sort_order: 1,
-                parent: None,
-            },
-        ];
         let now = zmail_core::time::clock_at("2026-06-15T12:00:00Z").expect("valid time");
         let filter = |query: &str| {
-            super::search_filter(
+            serde_json::to_value(super::search_filter(
                 &zmail_core::search::SearchQuery::parse(query),
-                &mailboxes,
                 &now,
-            )
-            .map(|filter| serde_json::to_value(filter).expect("filters serialise"))
+            ))
+            .expect("filters serialise")
         };
         assert_eq!(
             filter(
                 "budget from:alice -is:unread has:attachment -in:spam after:2026-06-01 \
                  is:flagged"
             ),
-            Some(serde_json::json!({
+            serde_json::json!({
                 "operator": "AND",
                 "conditions": [
                     {"text": "budget"},
                     {"from": "alice"},
                     {"operator": "NOT", "conditions": [{"notKeyword": "$seen"}]},
                     {"hasAttachment": true},
-                    {"operator": "NOT", "conditions": [
-                        {"operator": "OR", "conditions": [{"inMailbox": "mb-junk"}]}
-                    ]},
                     {"after": "2026-06-01T00:00:00Z"},
                     {"hasKeyword": "$flagged"},
                 ],
-            }))
+            })
         );
-        // `in:` naming no mailbox matches nothing; negated, it narrows nothing.
-        assert_eq!(filter("budget in:nowhere"), None);
+        // `in:` is never part of the account's filter: inside an operator,
+        // Apache James refuses `inMailbox` (#594). The store keeps the
+        // mailboxes' hits.
         assert_eq!(
-            filter("budget -in:nowhere"),
-            Some(serde_json::json!({
+            filter("budget in:Bulk -in:nowhere"),
+            serde_json::json!({
                 "operator": "AND",
                 "conditions": [{"text": "budget"}],
-            }))
+            })
         );
     }
 
     #[test]
-    fn search_filters_find_nested_mailboxes_by_full_path_or_own_name() {
+    fn in_searches_find_nested_mailboxes_by_full_path_or_own_name() {
+        use super::MailboxSearch;
+
         let mailbox = |id: &str, path: &str, role: Option<&str>| super::JmapMailbox {
             id: id.to_owned(),
             name: path.to_owned(),
@@ -2569,65 +2550,95 @@ mod tests {
             mailbox("mb-junk", "Folders/Bulk", Some("junk")),
         ];
         let now = zmail_core::time::clock_at("2026-06-15T12:00:00Z").expect("valid time");
-        let filter = |query: &str| {
-            super::search_filter(
+        let search = |query: &str, folder: Option<&[&str]>| {
+            let folder = folder.map(|names| {
+                names
+                    .iter()
+                    .map(|name| (*name).to_owned())
+                    .collect::<Vec<_>>()
+            });
+            match super::mailbox_search(
                 &zmail_core::search::SearchQuery::parse(query),
                 &mailboxes,
+                folder.as_deref(),
                 &now,
+            ) {
+                MailboxSearch::PerMailbox(filters) => {
+                    serde_json::to_value(filters).expect("filters serialise")
+                }
+                MailboxSearch::Account => serde_json::json!("the account"),
+                MailboxSearch::Nothing => serde_json::json!("nothing"),
+            }
+        };
+        // One single-condition query per mailbox, `inMailbox` and the
+        // query's other clauses together.
+        let per_mailbox = |text: Option<&str>, ids: &[&str]| {
+            serde_json::Value::Array(
+                ids.iter()
+                    .map(|id| match text {
+                        Some(text) => serde_json::json!({"inMailbox": id, "text": text}),
+                        None => serde_json::json!({"inMailbox": id}),
+                    })
+                    .collect(),
             )
-            .map(|filter| serde_json::to_value(filter).expect("filters serialise"))
-        };
-        let in_mailboxes = |ids: &[&str]| {
-            serde_json::json!({
-                "operator": "OR",
-                "conditions": ids
-                    .iter()
-                    .map(|id| serde_json::json!({"inMailbox": id}))
-                    .collect::<Vec<_>>(),
-            })
-        };
-        let and = |conditions: serde_json::Value| {
-            Some(serde_json::json!({"operator": "AND", "conditions": conditions}))
         };
 
         // The bare name asks for every mailbox of that name.
         assert_eq!(
-            filter("in:invoices"),
-            and(serde_json::json!([in_mailboxes(&[
-                "mb-client-invoices",
-                "mb-supplier-invoices"
-            ])]))
+            search("in:invoices", None),
+            per_mailbox(None, &["mb-client-invoices", "mb-supplier-invoices"])
         );
         // The full path asks for that one.
         assert_eq!(
-            filter("in:Clients/Invoices"),
-            and(serde_json::json!([in_mailboxes(&["mb-client-invoices"])]))
+            search("budget in:Clients/Invoices", None),
+            per_mailbox(Some("budget"), &["mb-client-invoices"])
         );
         // A parent's name is that mailbox, not its children.
         assert_eq!(
-            filter("in:Clients"),
-            and(serde_json::json!([in_mailboxes(&["mb-clients"])]))
-        );
-        // Negated, every mailbox of the name is left out.
-        assert_eq!(
-            filter("budget -in:Invoices"),
-            and(serde_json::json!([
-                {"text": "budget"},
-                {"operator": "NOT", "conditions": [
-                    in_mailboxes(&["mb-client-invoices", "mb-supplier-invoices"])
-                ]},
-            ]))
+            search("budget in:Clients", None),
+            per_mailbox(Some("budget"), &["mb-clients"])
         );
         // Roles are unchanged, nested or not.
         assert_eq!(
-            filter("in:spam in:inbox"),
-            and(serde_json::json!([
-                in_mailboxes(&["mb-junk"]),
-                in_mailboxes(&["mb-inbox"]),
-            ]))
+            search("budget in:spam", None),
+            per_mailbox(Some("budget"), &["mb-junk"])
         );
-        // A path tail that is not a full path names no mailbox.
-        assert_eq!(filter("in:Acme/Clients/Invoices"), None);
+        // A negated `in:` leaves its mailboxes out of the positive one's.
+        assert_eq!(
+            search("budget in:invoices -in:Suppliers/Invoices", None),
+            per_mailbox(Some("budget"), &["mb-client-invoices"])
+        );
+        // An `in:` chooses the folder, as the sync and the store have it.
+        assert_eq!(
+            search("budget in:Clients", Some(&["Inbox"])),
+            per_mailbox(Some("budget"), &["mb-clients"])
+        );
+        // In a folder, a negated `in:` leaves its mailboxes out.
+        assert_eq!(
+            search("budget -in:spam", Some(&["Inbox", "Folders/Bulk"])),
+            per_mailbox(Some("budget"), &["mb-inbox"])
+        );
+        // A query one condition cannot hold, or only a negated `in:`,
+        // searches the account; the store keeps the mailboxes' hits.
+        for query in [
+            "budget report in:Clients",
+            "budget -is:read in:Clients",
+            "budget is:read is:flagged in:Clients",
+            "budget -in:Invoices",
+        ] {
+            assert_eq!(search(query, None), "the account", "{query:?}");
+        }
+        // No mailbox is named, or none is both: nothing is asked.
+        for query in [
+            "budget in:nowhere",
+            "budget in:Acme/Clients/Invoices",
+            "budget in:spam in:inbox",
+            "budget in:Clients -in:Clients",
+        ] {
+            assert_eq!(search(query, None), "nothing", "{query:?}");
+        }
+        // A negated `in:` naming no mailbox narrows nothing.
+        assert_eq!(search("budget -in:nowhere", None), "the account");
     }
 
     #[test]

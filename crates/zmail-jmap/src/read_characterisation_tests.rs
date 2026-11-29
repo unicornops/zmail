@@ -807,6 +807,135 @@ async fn a_folder_search_asks_for_the_folders_mail_only() {
     );
 }
 
+/// An `in:` search asks the server for the mail of the mailboxes it
+/// names, each with one *FilterCondition*: Apache James refuses
+/// `inMailbox` inside an operator, which `in:` used to send (#594). A
+/// query one condition cannot hold searches the account without
+/// `inMailbox`, and the store keeps the mailboxes' hits; it never fails
+/// for this.
+#[tokio::test]
+async fn an_in_search_asks_for_its_mailboxes_mail_as_james_takes_it() {
+    let replay = Replay::start("shapes");
+    replay.with_state(|state| state.refused_filters = Some(RefusedFilters::NestedInMailbox));
+    // The newest 250 matches are in the Inbox, three older ones in the
+    // Archive (the replay answers in this order).
+    let email = |id: String, mailbox: &str| json!({"id": id, "threadId": format!("t-{id}"), "mailboxIds": {mailbox: true}});
+    let list = (0..250)
+        .map(|index| email(format!("inbox-{index}"), "mb-inbox"))
+        .chain((0..3).map(|index| email(format!("archive-{index}"), "mb-archive")))
+        .collect::<Vec<_>>();
+    replay.with_state(|state| state.full["list"] = Value::Array(list));
+    let target = replay.target(None);
+    let now = &zmail_core::time::clock_at("2026-11-10T12:00:00Z").expect("a time");
+    let ids = |hits: Vec<zmail_core::ServerHitRef>| {
+        hits.into_iter()
+            .map(|hit| hit.remote_id)
+            .collect::<Vec<_>>()
+    };
+    let queries = |from: usize| {
+        replay.with_state(|state| {
+            state.calls[from..]
+                .iter()
+                .filter(|call| call[0] == "Email/query")
+                .map(|call| call[1]["filter"].clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    let calls = || replay.with_state(|state| state.calls.len());
+    let search = |text: &str, folder: Option<&[&str]>| {
+        let query = zmail_core::search::SearchQuery::parse(text);
+        let folder = folder.map(|names| {
+            names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>()
+        });
+        let (target, text) = (&target, text.to_owned());
+        async move {
+            search_emails(target, "pw", &query, folder.as_deref(), now, 200)
+                .await
+                .unwrap_or_else(|error| panic!("the search {text:?} runs: {error:#}"))
+        }
+    };
+
+    // The Archive's mail, asked for with one condition.
+    let start = calls();
+    let found = search("report in:archive", None).await;
+    assert_eq!(ids(found), ["archive-0", "archive-1", "archive-2"]);
+    assert_eq!(
+        queries(start),
+        [json!({"inMailbox": "mb-archive", "text": "report"})]
+    );
+
+    // The query's other clauses join the condition; a negated `in:`
+    // leaves its mailboxes out.
+    let start = calls();
+    let found = search("report is:read in:archive -in:inbox", None).await;
+    assert_eq!(ids(found), ["archive-0", "archive-1", "archive-2"]);
+    assert_eq!(
+        queries(start),
+        [json!({"inMailbox": "mb-archive", "text": "report", "hasKeyword": "$seen"})]
+    );
+
+    // An `in:` chooses the folder, as the sync and the store have it.
+    let start = calls();
+    let found = search("report in:archive", Some(&["Inbox"])).await;
+    assert_eq!(ids(found), ["archive-0", "archive-1", "archive-2"]);
+    assert_eq!(
+        queries(start),
+        [json!({"inMailbox": "mb-archive", "text": "report"})]
+    );
+
+    // In a folder, a negated `in:` leaves its mailboxes out.
+    let start = calls();
+    let found = search("report -in:inbox", Some(&["Inbox", "Archive"])).await;
+    assert_eq!(ids(found), ["archive-0", "archive-1", "archive-2"]);
+    assert_eq!(
+        queries(start),
+        [json!({"inMailbox": "mb-archive", "text": "report"})]
+    );
+
+    // A query one condition cannot hold, or with only a negated `in:`,
+    // searches the account without `inMailbox`: the store keeps the
+    // mailboxes' hits.
+    for text in [
+        "report budget in:archive",
+        "report -is:unread in:archive",
+        "report -in:inbox",
+    ] {
+        let start = calls();
+        let found = search(text, None).await;
+        assert_eq!(found.len(), 200, "{text:?}");
+        let sent = queries(start);
+        assert_eq!(sent.len(), 1, "{text:?}: {sent:?}");
+        assert!(!sent[0].to_string().contains("inMailbox"), "{sent:?}");
+    }
+
+    // No mailbox is named, or none is both: nothing is asked.
+    for text in ["report in:nowhere", "report in:inbox in:archive"] {
+        let start = calls();
+        assert!(search(text, None).await.is_empty(), "{text:?}");
+        assert!(
+            queries(start).is_empty(),
+            "{text:?}: no Email/query is sent"
+        );
+    }
+
+    // A server that refuses even the single condition: the account is
+    // searched instead, and the search does not fail.
+    replay.with_state(|state| state.refused_filters = Some(RefusedFilters::InMailbox));
+    let start = calls();
+    let found = search("report in:archive", None).await;
+    assert_eq!(found.len(), 200);
+    assert_eq!(
+        queries(start),
+        [
+            json!({"inMailbox": "mb-archive", "text": "report"}),
+            json!({"operator": "AND", "conditions": [{"text": "report"}]}),
+        ]
+    );
+}
+
 /// What users are told when the server refuses a read or cannot be
 /// read.
 #[tokio::test]
