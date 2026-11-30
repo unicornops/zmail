@@ -29,6 +29,9 @@ services:
     build: ./dovecot
     ports:
       - "3243:143"
+      # ManageSieve on its own port, so Zmail finds it as it would on a
+      # real server: the IMAP host, port 4190.
+      - "4190:4190"
     volumes:
       # The STARTTLS certificate: the test CA's, which tests trust with
       # `zmail_security::tls::test_ca::trust()`.

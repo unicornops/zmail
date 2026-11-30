@@ -41,6 +41,7 @@
   - [ADR 0009: One TLS trust policy](./adr/0009-one-tls-trust-policy.md)
   - [ADR 0010: Privacy mode](./adr/0010-privacy-mode.md)
   - [ADR 0011: Snooze](./adr/0011-snooze.md)
+  - [ADR 0012: Automatic replies through ManageSieve](./adr/0012-managesieve-automatic-replies.md)
 
 # Project
 

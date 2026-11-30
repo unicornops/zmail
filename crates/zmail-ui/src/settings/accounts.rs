@@ -306,6 +306,7 @@ impl AccountsSettings {
             card.auto_reply = zmail_setup::auto_reply::availability(
                 account.protocol,
                 store.auto_reply(account.id).ok().flatten(),
+                store.auto_reply_limits(account.id).unwrap_or_default(),
             );
             card.account = account;
             card.auth = auth;

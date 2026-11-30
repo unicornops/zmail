@@ -206,7 +206,10 @@ async fn upgrades_with_starttls_before_signing_in() {
     assert_eq!(capabilities.implementation.as_deref(), Some("Fake Sieve"));
     assert_eq!(capabilities.sasl, ["PLAIN", "OAUTHBEARER"]);
     assert!(capabilities.has_extension("vacation"));
-    assert!(capabilities.has_extension("DATE"), "extensions match without case");
+    assert!(
+        capabilities.has_extension("DATE"),
+        "extensions match without case"
+    );
     assert!(!capabilities.has_extension("variables"));
     assert_eq!(capabilities.version.as_deref(), Some("1.0"));
     session
@@ -217,11 +220,14 @@ async fn upgrades_with_starttls_before_signing_in() {
 
     let transcript = transcript.await.expect("the server finishes");
     assert_eq!(transcript.clear, ["STARTTLS"]);
-    let plain = base64::engine::general_purpose::STANDARD
-        .encode(format!("\0user@example.test\0{SECRET}"));
+    let plain =
+        base64::engine::general_purpose::STANDARD.encode(format!("\0user@example.test\0{SECRET}"));
     assert_eq!(
         transcript.encrypted,
-        [format!("AUTHENTICATE \"PLAIN\" \"{plain}\""), "LOGOUT".to_owned()]
+        [
+            format!("AUTHENTICATE \"PLAIN\" \"{plain}\""),
+            "LOGOUT".to_owned()
+        ]
     );
     assert!(!transcript.leaked_the_secret());
 }
@@ -231,22 +237,19 @@ async fn never_carries_on_in_clear_text() {
     // No STARTTLS offered.
     let without = GREETING.replace("\"STARTTLS\"\r\n", "");
     let (server, transcript) = scripted(vec![send(&without)]).await;
-    let error = ManageSieve::connect(&server).await.err().expect("refused");
+    let error = ManageSieve::connect(&server).await.expect_err("refused");
     assert!(
-        format!("{error:#}").contains("doesn't offer STARTTLS, so Zmail won't continue without encryption"),
+        format!("{error:#}")
+            .contains("doesn't offer STARTTLS, so Zmail won't continue without encryption"),
         "{error:#}"
     );
     let transcript = transcript.await.expect("the server finishes");
     assert!(transcript.clear.is_empty(), "{:?}", transcript.clear);
 
     // STARTTLS refused.
-    let (server, transcript) = scripted(vec![
-        send(GREETING),
-        Read,
-        send("NO \"not today\"\r\n"),
-    ])
-    .await;
-    let error = ManageSieve::connect(&server).await.err().expect("refused");
+    let (server, transcript) =
+        scripted(vec![send(GREETING), Read, send("NO \"not today\"\r\n")]).await;
+    let error = ManageSieve::connect(&server).await.expect_err("refused");
     assert!(
         format!("{error:#}").contains("refused STARTTLS (not today)"),
         "{error:#}"
@@ -273,8 +276,14 @@ async fn what_came_before_the_handshake_is_never_read() {
     // Capabilities slipped in after the OK, in the same clear-text write,
     // offering a mechanism the real server doesn't.
     let injected = "OK \"go\"\r\n\"SASL\" \"LOGIN\"\r\n\"SIEVE\" \"vacation\"\r\nOK\r\n";
-    let (server, _transcript) =
-        scripted(vec![send(GREETING), Read, send(injected), Tls, send(TLS_CAPABILITIES)]).await;
+    let (server, _transcript) = scripted(vec![
+        send(GREETING),
+        Read,
+        send(injected),
+        Tls,
+        send(TLS_CAPABILITIES),
+    ])
+    .await;
     // Either the handshake fails on bytes it wasn't meant to read, or the
     // capabilities are the ones that came over TLS.
     if let Ok(session) = ManageSieve::connect(&server).await {
@@ -292,14 +301,13 @@ async fn a_closed_port_is_unreachable() {
         port,
     })
     .await
-    .err()
-    .expect("nothing listens");
+    .expect_err("nothing listens");
     assert!(error.downcast_ref::<Unreachable>().is_some(), "{error:#}");
 
     // A server that greets with something other than ManageSieve is no
     // ManageSieve server either.
     let (server, _) = scripted(vec![send("* OK IMAP4rev1 ready\r\n")]).await;
-    let error = ManageSieve::connect(&server).await.err().expect("not sieve");
+    let error = ManageSieve::connect(&server).await.expect_err("not sieve");
     assert!(error.downcast_ref::<Unreachable>().is_some(), "{error:#}");
 }
 
@@ -354,14 +362,20 @@ async fn reads_lists_literals_and_refusals() {
         .await
         .expect("warnings are not a refusal");
     let error = session
-        .put_script("zmail-vacation", "require \"vacation\";\r\nvacation \"x\";\r\n")
+        .put_script(
+            "zmail-vacation",
+            "require \"vacation\";\r\nvacation \"x\";\r\n",
+        )
         .await
         .expect_err("too big");
     assert_eq!(
         format!("{error:#}"),
         "the ManageSieve server refused PUTSCRIPT: The script is big. (QUOTA/MAXSIZE)"
     );
-    let error = session.set_active("nope").await.expect_err("no such script");
+    let error = session
+        .set_active("nope")
+        .await
+        .expect_err("no such script");
     assert_eq!(
         format!("{error:#}"),
         "the ManageSieve server refused SETACTIVE: There is no script by that name."
@@ -448,8 +462,14 @@ async fn signs_in_with_oauth_when_offered() {
 #[tokio::test]
 async fn a_sign_in_the_server_does_not_offer_is_never_tried() {
     let capabilities = TLS_CAPABILITIES.replace("PLAIN OAUTHBEARER", "LOGIN");
-    let (server, transcript) =
-        scripted(vec![send(GREETING), Read, send("OK\r\n"), Tls, send(&capabilities)]).await;
+    let (server, transcript) = scripted(vec![
+        send(GREETING),
+        Read,
+        send("OK\r\n"),
+        Tls,
+        send(&capabilities),
+    ])
+    .await;
     let mut session = ManageSieve::connect(&server).await.expect("connects");
     let error = session
         .authenticate("user@example.test", SECRET, AuthKind::Password)
@@ -461,7 +481,11 @@ async fn a_sign_in_the_server_does_not_offer_is_never_tried() {
     );
     drop(session);
     let transcript = transcript.await.expect("the server finishes");
-    assert!(transcript.encrypted.is_empty(), "{:?}", transcript.encrypted);
+    assert!(
+        transcript.encrypted.is_empty(),
+        "{:?}",
+        transcript.encrypted
+    );
 }
 
 #[test]
@@ -469,7 +493,10 @@ fn response_lines_lex_into_atoms_strings_and_literals() {
     assert_eq!(
         lex(b"\"a\\\"b\\\\\" ACTIVE {5}").expect("lexes"),
         (
-            vec![Token::Str(b"a\"b\\".to_vec()), Token::Atom("ACTIVE".to_owned())],
+            vec![
+                Token::Str(b"a\"b\\".to_vec()),
+                Token::Atom("ACTIVE".to_owned())
+            ],
             Some(5)
         )
     );
@@ -490,6 +517,10 @@ fn response_lines_lex_into_atoms_strings_and_literals() {
     // The server may send a literal the client form ends with too.
     assert_eq!(lex(b"{12+}").expect("lexes"), (vec![], Some(12)));
     for broken in [&b"\"open"[..], b"{12", b"{x}", b"{3} trailing", b"\"a\\"] {
-        assert!(lex(broken).is_err(), "{:?}", String::from_utf8_lossy(broken));
+        assert!(
+            lex(broken).is_err(),
+            "{:?}",
+            String::from_utf8_lossy(broken)
+        );
     }
 }

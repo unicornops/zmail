@@ -281,7 +281,8 @@ impl App {
             return;
         }
         let values = form.form();
-        form.errors = auto_reply::validate(&values, Date::of(&now));
+        form.errors =
+            auto_reply::validate_with(&values, Date::of(&now), edit.auto_reply.days_allowed());
         if let Some((field, error)) = form.errors.first() {
             self.status = Some(status_line(&format!("{}: {error}", field.label())));
             return;
@@ -340,6 +341,7 @@ impl App {
                 edit.auto_reply = auto_reply::availability(
                     edit.account.protocol,
                     self.store.auto_reply(account_id).ok().flatten(),
+                    self.store.auto_reply_limits(account_id).unwrap_or_default(),
                 );
             }
             // The form stays, to try again or cancel.

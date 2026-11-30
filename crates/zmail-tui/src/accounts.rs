@@ -834,6 +834,7 @@ impl App {
         let auto_reply = zmail_setup::auto_reply::availability(
             account.protocol,
             self.store.auto_reply(account.id).ok().flatten(),
+            self.store.auto_reply_limits(account.id).unwrap_or_default(),
         );
         self.edit = Some(EditAccount {
             account,

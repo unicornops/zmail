@@ -439,6 +439,10 @@ pub const MAIL_HARNESS_DOVECOT_ENDPOINT: &str = "imap://127.0.0.1:3243";
 /// is the `zmail_security::tls::test_ca` one, so a test calls
 /// `test_ca::trust()` before connecting.
 pub const MAIL_HARNESS_DOVECOT_STARTTLS_ENDPOINT: &str = "imap+starttls://127.0.0.1:3243";
+/// Dovecot's ManageSieve port (Pigeonhole, #138): the IMAP host's port
+/// 4190, where Zmail looks for it, with STARTTLS and the test CA's
+/// certificate like port 3243.
+pub const MAIL_HARNESS_MANAGESIEVE_PORT: u16 = 4190;
 /// IMAP login for the Dovecot harness account.
 pub const MAIL_HARNESS_DOVECOT_LOGIN: &str = "mailuser";
 /// Password for the Dovecot harness account.
@@ -526,6 +530,7 @@ impl DockerMailHarness {
         let deadline = Instant::now() + timeout;
         let smtp = SocketAddr::from(([127, 0, 0, 1], MAIL_HARNESS_SMTP_PORT));
         let dovecot = SocketAddr::from(([127, 0, 0, 1], 3243));
+        let managesieve = SocketAddr::from(([127, 0, 0, 1], MAIL_HARNESS_MANAGESIEVE_PORT));
         let imap = SocketAddr::from(([127, 0, 0, 1], 3143));
         let jmap_smtp = SocketAddr::from(([127, 0, 0, 1], MAIL_HARNESS_JMAP_SMTP_PORT));
         let jmap_http = SocketAddr::from(([127, 0, 0, 1], 4080));
@@ -538,6 +543,7 @@ impl DockerMailHarness {
                 && port_is_open(jmap_http)
                 && port_is_open(jmap_admin)
                 && port_is_open(dovecot)
+                && port_is_open(managesieve)
             {
                 return Ok(());
             }

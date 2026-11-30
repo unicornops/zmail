@@ -64,3 +64,10 @@ path = "fuzz_targets/list_unsubscribe.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "sieve_vacation"
+path = "fuzz_targets/sieve_vacation.rs"
+test = false
+doc = false
+bench = false

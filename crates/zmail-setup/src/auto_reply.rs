@@ -13,14 +13,18 @@
 //! clears a formatted (HTML) version set elsewhere, which would
 //! otherwise still say the old thing.
 //!
-//! Only JMAP accounts whose server offers `VacationResponse` (RFC 8621
-//! section 8) can have them so far. IMAP accounts would need a Sieve
-//! script over ManageSieve (RFC 5804), and Proton keeps its own behind
-//! its API; both say so plainly.
+//! JMAP accounts whose server offers `VacationResponse` (RFC 8621
+//! section 8) can have them, and IMAP accounts whose server offers
+//! ManageSieve (RFC 5804) with the Sieve `vacation` extension (RFC 5230):
+//! Zmail keeps a script of its own there, `zmail-vacation`, and won't
+//! touch the user's own active filters (`Availability::OwnFilters`). A
+//! Sieve server without the `date` extension can't keep days
+//! (`Availability::Undated`, [`validate_with`]). Proton keeps its own
+//! behind its API, and says so plainly.
 
 use zmail_core::{
     ProtocolKind,
-    auto_reply::{AutoReply, AutoReplyChange, AutoReplyPhase},
+    auto_reply::{AutoReply, AutoReplyChange, AutoReplyLimits, AutoReplyPhase, NO_DAYS_REFUSAL},
     time::{Date, Stamp, TimeZone, ZonedDateTime, parse_timestamp},
 };
 
@@ -145,7 +149,13 @@ fn last_day(reply: &AutoReply, zone: &TimeZone) -> Option<Date> {
 pub enum Availability {
     /// The server's reply, which the user can change.
     Available(AutoReply),
-    /// A JMAP account whose server doesn't offer them (or hasn't said yet).
+    /// The server's reply, which the user can change, but not to set
+    /// days: a Sieve server without the `date` extension.
+    Undated(AutoReply),
+    /// An IMAP account whose server runs the user's own Sieve filters,
+    /// which Zmail won't change.
+    OwnFilters,
+    /// An account whose server doesn't offer them (or hasn't said yet).
     NotOffered,
     /// An account kind Zmail can't set them on yet.
     NotSupported(ProtocolKind),
@@ -154,25 +164,37 @@ pub enum Availability {
 impl Availability {
     /// Whether the user can change them from Zmail.
     pub fn can_change(&self) -> bool {
-        matches!(self, Self::Available(_))
+        self.reply().is_some()
     }
 
     /// The reply, when there is one to change.
     pub fn reply(&self) -> Option<&AutoReply> {
         match self {
-            Self::Available(reply) => Some(reply),
+            Self::Available(reply) | Self::Undated(reply) => Some(reply),
             _ => None,
         }
     }
+
+    /// Whether the server can keep replies to set days.
+    pub fn days_allowed(&self) -> bool {
+        !matches!(self, Self::Undated(_))
+    }
 }
 
-/// Whether an account of `protocol` with `stored` (the store's
-/// `LocalStore::auto_reply`) can have automatic replies.
-pub fn availability(protocol: ProtocolKind, stored: Option<AutoReply>) -> Availability {
+/// Whether an account of `protocol` with `stored` and `limits` (the
+/// store's `LocalStore::auto_reply` and `LocalStore::auto_reply_limits`)
+/// can have automatic replies.
+pub fn availability(
+    protocol: ProtocolKind,
+    stored: Option<AutoReply>,
+    limits: AutoReplyLimits,
+) -> Availability {
     match (protocol, stored) {
-        (ProtocolKind::Jmap, Some(reply)) => Availability::Available(reply),
-        (ProtocolKind::Jmap, None) => Availability::NotOffered,
-        (protocol, _) => Availability::NotSupported(protocol),
+        (ProtocolKind::Proton, _) => Availability::NotSupported(ProtocolKind::Proton),
+        (_, None) => Availability::NotOffered,
+        (ProtocolKind::Imap, Some(_)) if limits.own_filters => Availability::OwnFilters,
+        (ProtocolKind::Imap, Some(reply)) if limits.no_days => Availability::Undated(reply),
+        (_, Some(reply)) => Availability::Available(reply),
     }
 }
 
@@ -188,6 +210,32 @@ fn parse_day(text: &str) -> Result<Option<Date>, ()> {
 /// The problems with `form`, field by field; none means it can be saved.
 /// `today` is the user's today.
 pub fn validate(form: &AutoReplyForm, today: Date) -> Vec<(AutoReplyField, String)> {
+    validate_with(form, today, true)
+}
+
+/// [`validate`] for a server that can keep days (`days_allowed`) or not
+/// ([`Availability::days_allowed`]): without, any day is a problem.
+pub fn validate_with(
+    form: &AutoReplyForm,
+    today: Date,
+    days_allowed: bool,
+) -> Vec<(AutoReplyField, String)> {
+    if !days_allowed {
+        let mut errors = [AutoReplyField::FirstDay, AutoReplyField::LastDay]
+            .into_iter()
+            .filter(|field| !form.value(*field).trim().is_empty())
+            .map(|field| (field, NO_DAYS_REFUSAL.to_owned()))
+            .collect::<Vec<_>>();
+        if errors.is_empty() {
+            return validate_with(form, today, true);
+        }
+        errors.extend(
+            validate_with(form, today, true)
+                .into_iter()
+                .filter(|(field, _)| *field == AutoReplyField::Message),
+        );
+        return errors;
+    }
     let mut errors = Vec::new();
     let bad_date = || "Enter a date like 2026-12-24, or leave it empty.".to_owned();
     let first = parse_day(&form.first_day);
@@ -299,16 +347,19 @@ fn capitalised(text: &str) -> String {
 pub fn status(availability: &Availability, now: &ZonedDateTime) -> String {
     match availability {
         Availability::Available(reply) => capitalised(&state(reply, now)),
+        Availability::Undated(reply) => capitalised(&state(reply, now)),
+        Availability::OwnFilters => "Not available for this account: your server already runs \
+            its own mail filters, and Zmail won't change them."
+            .to_owned(),
         Availability::NotOffered => {
-            "Not available for this account: its server doesn't offer automatic replies."
-                .to_owned()
+            "Not available for this account: its server doesn't offer automatic replies.".to_owned()
         }
         Availability::NotSupported(ProtocolKind::Proton) => {
             "Not available for this account yet: Zmail can't set Proton Mail's automatic replies."
                 .to_owned()
         }
         Availability::NotSupported(_) => {
-            "Not available for this account yet: Zmail sets automatic replies on JMAP accounts only."
+            "Not available for this account yet: Zmail can't set this account's automatic replies."
                 .to_owned()
         }
     }

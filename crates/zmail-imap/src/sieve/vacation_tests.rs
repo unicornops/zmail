@@ -322,7 +322,10 @@ async fn a_server_without_vacation_or_managesieve_offers_none() {
     let server = fake("fileinto reject", state.clone()).await;
     assert_eq!(read(&server).await, SieveAutoReply::NotOffered);
     assert!(
-        matches!(update(&server, switch_on()).await, Ok(SieveUpdate::NotOffered)),
+        matches!(
+            update(&server, switch_on()).await,
+            Ok(SieveUpdate::NotOffered)
+        ),
         "nothing to change"
     );
     assert!(!state.lock().expect("state").signed_in, "never signed in");
@@ -395,7 +398,9 @@ async fn switching_on_uploads_and_activates_zmails_script_and_off_deactivates_it
     )
     .await
     .expect("saved");
-    assert!(matches!(saved, SieveUpdate::Saved { reply, .. } if reply.text_body.as_deref() == Some("Back on 6 January.")));
+    assert!(
+        matches!(saved, SieveUpdate::Saved { reply, .. } if reply.text_body.as_deref() == Some("Back on 6 January."))
+    );
     assert_eq!(
         state.lock().expect("state").writes(),
         [words(&["PUTSCRIPT", SCRIPT_NAME])]
@@ -447,7 +452,8 @@ async fn switching_on_uploads_and_activates_zmails_script_and_off_deactivates_it
 
 #[tokio::test]
 async fn the_users_own_active_filters_are_left_alone() {
-    let filters = "require \"fileinto\";\r\nif header :contains \"subject\" \"x\" { fileinto \"X\"; }\r\n";
+    let filters =
+        "require \"fileinto\";\r\nif header :contains \"subject\" \"x\" { fileinto \"X\"; }\r\n";
     let state = shared(State {
         scripts: BTreeMap::from([("my-filters".to_owned(), filters.to_owned())]),
         active: Some("my-filters".to_owned()),

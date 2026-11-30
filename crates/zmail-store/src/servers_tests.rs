@@ -309,6 +309,43 @@ fn a_new_server_downloads_the_mail_again_and_never_mixes_the_two() {
 }
 
 #[test]
+fn a_new_server_forgets_the_old_servers_automatic_reply_and_a_new_port_keeps_it() {
+    let (store, account_id, _) = seeded();
+    let reply = zmail_core::auto_reply::AutoReply {
+        enabled: true,
+        text_body: Some("Away.".to_owned()),
+        ..zmail_core::auto_reply::AutoReply::default()
+    };
+    let limits = zmail_core::auto_reply::AutoReplyLimits {
+        no_days: true,
+        own_filters: false,
+    };
+    store
+        .record_auto_reply_with_limits(account_id, Some(&reply), limits)
+        .expect("kept");
+    store
+        .update_account_servers(
+            account_id,
+            &settings("imaps://imap.example.test:1993", USERNAME),
+        )
+        .expect("saved");
+    assert_eq!(store.auto_reply(account_id).expect("reads"), Some(reply));
+    assert_eq!(store.auto_reply_limits(account_id).expect("reads"), limits);
+
+    store
+        .update_account_servers(
+            account_id,
+            &settings("imaps://imap.elsewhere.test:993", USERNAME),
+        )
+        .expect("saved");
+    assert_eq!(
+        store.auto_reply(account_id).expect("reads"),
+        None,
+        "the new server is asked afresh"
+    );
+}
+
+#[test]
 fn a_new_user_name_is_another_mailbox_too() {
     let (store, account_id, _) = seeded();
     let updated = store

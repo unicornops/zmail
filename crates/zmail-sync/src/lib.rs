@@ -228,6 +228,10 @@ struct SyncServiceInner {
     /// When a server search last ran a sync for each account, so a burst
     /// of searches cannot run back-to-back full syncs.
     search_syncs: Mutex<std::collections::HashMap<i64, std::time::Instant>>,
+    /// When each IMAP account's ManageSieve server is next asked for its
+    /// automatic reply, and the endpoint and user name it was asked for
+    /// (`auto_reply.rs`).
+    sieve_checks: Mutex<HashMap<i64, auto_reply::SieveCheck>>,
     /// Raised after a sleep or network change so watchers reconnect now.
     wake: WakeSignal,
     wake_watchdog_started: AtomicBool,
@@ -401,6 +405,7 @@ impl SyncService {
                 indexing_accounts: Mutex::new(HashSet::new()),
                 power_monitor: Mutex::new(Arc::new(power::SystemPowerMonitor)),
                 search_syncs: Mutex::new(std::collections::HashMap::new()),
+                sieve_checks: Mutex::new(HashMap::new()),
                 wake: WakeSignal::new(),
                 wake_watchdog_started: AtomicBool::new(false),
                 snooze_timer_started: AtomicBool::new(false),
@@ -1627,6 +1632,16 @@ impl SyncService {
         let _ = self.process_outbox(Some(account_id));
         // New mail is indexed newest first by the background indexer.
         self.inner.index_wake.notify_one();
+        // An IMAP account's automatic reply lives on its ManageSieve
+        // server, a connection of its own: asked now and then, after the
+        // mail is in.
+        if target.protocol == ProtocolKind::Imap {
+            match &credentials {
+                Credentials::Secret(secret) => self.refresh_sieve_auto_reply(&target, secret).await,
+                #[cfg(feature = "proton")]
+                Credentials::Proton(_) => {}
+            }
+        }
 
         Ok(())
     }

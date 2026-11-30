@@ -23,7 +23,7 @@ What is built so far (Zmail is beta, so expect gaps and rough edges):
 - templates (canned replies) kept on this device in the encrypted store: insert one in a message you are writing, save a message as one, and manage them in Settings → Templates; the terminal UI inserts them too ([Templates](#templates))
 - Zmail as your mail app: a `mailto:` link from a browser or another app, or one in a message (after the link dialog), opens a new message in Zmail, filled from the link; while Zmail is open, the running app takes the link ([Make Zmail your mail app](./install.md#make-zmail-your-mail-app))
 - multiple identities from day one, with JMAP identity discovery and manual identity setup for generic accounts
-- automatic replies ("out of office") for JMAP accounts whose server offers them, set in Settings → Accounts or the terminal UI's Change and sent by the server whether Zmail runs or not; the sidebar marks an account whose replies are on (see [below](#automatic-replies))
+- automatic replies ("out of office") for JMAP accounts whose server offers them, and IMAP accounts whose server offers ManageSieve, set in Settings → Accounts or the terminal UI's Change and sent by the server whether Zmail runs or not; the sidebar marks an account whose replies are on (see [below](#automatic-replies))
 - OS keychain-backed credential storage
 - an account's servers, port, security and user name changed in place (Settings → Accounts → Server Settings…, or Change in the terminal UI), tested before they are saved; a new port keeps the account's mail, a new server or user name downloads it again; Proton and OAuth accounts keep their servers
 - per-account cache policy persisted with each configured account
@@ -64,7 +64,14 @@ Each account in Settings → Accounts has an **Automatic replies** line: Off, On
 
 Save sends only what you changed to the account's server and shows what the server then holds; a form with no changes sends nothing. The server does the replying, so replies go out whether Zmail is running or not, and each sync picks up changes made in another app. Zmail writes plain text only: when the reply also has a formatted version set in another app, the dialog says so, and a new message replaces that version.
 
-Automatic replies are a JMAP account's `VacationResponse` (RFC 8621 section 8), and only accounts whose server offers it have them so far. The line says plainly when an account can't: IMAP accounts (that needs a Sieve script on the server, through ManageSieve, which Zmail doesn't write yet) and Proton accounts (Proton keeps its own, set in Proton's apps for now). The terminal UI has the same form under Setup → Accounts → Change ([Terminal UI](./tui.md#accounts)).
+On a JMAP account automatic replies are the server's `VacationResponse` (RFC 8621 section 8). On an IMAP account they are a Sieve script (RFC 5230) of Zmail's own, named `zmail-vacation`, on the account's ManageSieve server (RFC 5804) ([ADR 0012](./adr/0012-managesieve-automatic-replies.md)):
+
+- Zmail looks for ManageSieve on the IMAP server's host, port 4190, and always connects with STARTTLS; it never sends anything there unencrypted. After a sync it checks now and then (every 30 minutes, or every 6 hours when it found none), so the line can take a while to appear for a new account. There is no setting for another host or port.
+- Switching replies on uploads Zmail's script and makes it the active one. Switching them off deactivates it and keeps it, with its message, for next time.
+- Zmail never changes, deactivates or deletes a script of yours. A ManageSieve server runs one script at a time, so if your own mail filters are the active script, the line says "Your server already runs its own mail filters, and Zmail won't change them", with no Change button: set automatic replies where you manage those filters, such as your provider's webmail. Zmail reads back only its own script.
+- A server whose Sieve has no `date` extension can't keep replies to set days: leave the days empty, and switch them off when you are back. The dialog says so if you give one.
+
+The line says plainly when an account can't have them: a server that doesn't offer them (no `VacationResponse`, no ManageSieve on port 4190, or no Sieve `vacation`), and Proton accounts (Proton keeps its own, set in Proton's apps for now). The terminal UI has the same form under Setup → Accounts → Change ([Terminal UI](./tui.md#accounts)).
 
 ## Snooze
 

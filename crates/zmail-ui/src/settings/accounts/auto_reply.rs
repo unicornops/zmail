@@ -5,9 +5,11 @@
 //! same.
 //!
 //! - The card's **Automatic replies** line reads from the store, which
-//!   each sync keeps up to date with the server's `VacationResponse`;
-//!   accounts that can't have them say why (IMAP and Proton so far, or a
-//!   JMAP server that doesn't offer them), with no button.
+//!   syncs keep up to date with the server's `VacationResponse` (JMAP)
+//!   or Zmail's Sieve script (IMAP, over ManageSieve); accounts that
+//!   can't have them say why (Proton so far, a server that doesn't offer
+//!   them, or a Sieve server running the user's own filters), with no
+//!   button. A Sieve server without days refuses them under the fields.
 //! - **Change…** opens the dialog: the switch, the first and last days
 //!   (optional, whole days in the user's time zone), the subject and the
 //!   plain text message. **Save** sends only what changed to the server,
@@ -41,6 +43,8 @@ struct Editing {
     name: String,
     /// The server's reply the form was filled from.
     original: AutoReply,
+    /// Whether the server can keep replies to set days.
+    days_allowed: bool,
 }
 
 /// The automatic reply dialog's state.
@@ -133,12 +137,16 @@ impl AccountsSettings {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((name, original)) = self.cards.iter().find_map(|card| {
+        let Some((name, original, days_allowed)) = self.cards.iter().find_map(|card| {
             (card.account.id == account_id)
                 .then(|| {
-                    card.auto_reply
-                        .reply()
-                        .map(|reply| (card.account.display_name.clone(), reply.clone()))
+                    card.auto_reply.reply().map(|reply| {
+                        (
+                            card.account.display_name.clone(),
+                            reply.clone(),
+                            card.auto_reply.days_allowed(),
+                        )
+                    })
                 })
                 .flatten()
         }) else {
@@ -158,6 +166,7 @@ impl AccountsSettings {
             account_id,
             name,
             original,
+            days_allowed,
         });
         let first = dialogs.message.read(cx).focus_handle(cx);
         dialogs.dialog.open_focusing(&first, window, cx);
@@ -183,7 +192,7 @@ impl AccountsSettings {
         }
         let form = dialogs.form(cx);
         let now = time::now();
-        let errors = auto_reply::validate(&form, time::Date::of(&now));
+        let errors = auto_reply::validate_with(&form, time::Date::of(&now), editing.days_allowed);
         if !errors.is_empty() {
             dialogs.errors = errors;
             cx.notify();

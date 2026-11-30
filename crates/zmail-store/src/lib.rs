@@ -295,6 +295,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         scheduled_sends::OUTBOX_SEND_AT_SCHEMA,
     ),
     ("0044_follow_up_reminders", follow_ups::FOLLOW_UPS_SCHEMA),
+    (
+        "0045_auto_reply_limits",
+        auto_replies::AUTO_REPLY_LIMITS_SCHEMA,
+    ),
 ];
 
 /// Failed background body fetches after which a message is skipped by the

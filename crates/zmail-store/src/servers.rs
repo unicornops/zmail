@@ -429,6 +429,12 @@ fn forget_synced_mail(
         .context("failed to forget the identities hidden on the old server")?;
     transaction
         .execute(
+            "DELETE FROM account_auto_replies WHERE account_id = ?1",
+            params![account_id],
+        )
+        .context("failed to forget the old server's automatic reply")?;
+    transaction
+        .execute(
             "UPDATE drafts SET parent_mailbox = NULL, parent_remote_id = NULL, \
              threading_pending = 0 WHERE account_id = ?1",
             params![account_id],

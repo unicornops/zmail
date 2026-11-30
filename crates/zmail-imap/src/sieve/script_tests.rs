@@ -156,7 +156,10 @@ fn the_subject_and_message_stay_inside_their_strings() {
         script.contains(":subject \"He said \\\"hi\\\" \\\\ bye  Bcc: someone@example.test\""),
         "{script}"
     );
-    assert!(script.contains("\r\n..\r\n...\r\n..hidden\r\nkeep;\r\n"), "{script}");
+    assert!(
+        script.contains("\r\n..\r\n...\r\n..hidden\r\nkeep;\r\n"),
+        "{script}"
+    );
     assert_eq!(identifiers(&script), ["require", "vacation"]);
     let read = read_vacation(&script).expect("ours");
     assert_eq!(
@@ -168,9 +171,18 @@ fn the_subject_and_message_stay_inside_their_strings() {
 
 #[test]
 fn line_ends_and_control_characters_are_made_safe() {
-    assert_eq!(normalize_body("one\r\ntwo\rthree\nfour"), "one\ntwo\nthree\nfour");
-    assert_eq!(normalize_body("tab\tkept, nul\0 and bell\x07 not"), "tab\tkept, nul and bell not");
-    assert_eq!(normalize_subject("  Away\r\n\tnow  ").as_deref(), Some("Away   now"));
+    assert_eq!(
+        normalize_body("one\r\ntwo\rthree\nfour"),
+        "one\ntwo\nthree\nfour"
+    );
+    assert_eq!(
+        normalize_body("tab\tkept, nul\0 and bell\x07 not"),
+        "tab\tkept, nul and bell not"
+    );
+    assert_eq!(
+        normalize_subject("  Away\r\n\tnow  ").as_deref(),
+        Some("Away   now")
+    );
     assert_eq!(normalize_subject(" \r\n "), None);
 
     let reply = AutoReply {
@@ -179,7 +191,10 @@ fn line_ends_and_control_characters_are_made_safe() {
         ..away()
     };
     let script = write_vacation(&reply).expect("written");
-    assert!(!script.contains(":subject"), "an empty subject is the server's own");
+    assert!(
+        !script.contains(":subject"),
+        "an empty subject is the server's own"
+    );
     assert!(!script.contains('\0'));
     let read = read_vacation(&script).expect("ours");
     assert_eq!(read.subject, None);
@@ -218,9 +233,9 @@ impl XorShift {
 
 /// Every shape the escaping has to survive, glued together at random.
 const PIECES: &[&str] = &[
-    "a", "Z", " ", "\t", "\r", "\n", "\r\n", ".", "..", "\"", "\\", ";", "{", "}", "[", "]",
-    "(", ")", ",", "#", "/*", "*/", ":", "text:", "keep", "discard", "vacation", "${", "hex:",
-    "}", "\0", "\x07", "\x1b", "\u{7f}", "\u{85}", "\u{2028}", "é", "日", "🙂", "\u{feff}",
+    "a", "Z", " ", "\t", "\r", "\n", "\r\n", ".", "..", "\"", "\\", ";", "{", "}", "[", "]", "(",
+    ")", ",", "#", "/*", "*/", ":", "text:", "keep", "discard", "vacation", "${", "hex:", "}",
+    "\0", "\x07", "\x1b", "\u{7f}", "\u{85}", "\u{2028}", "é", "日", "🙂", "\u{feff}",
 ];
 
 #[test]
@@ -241,13 +256,20 @@ fn any_subject_and_message_round_trip_and_stay_one_action() {
         let script = write_vacation(&reply).expect("written");
         // Nothing but CRLF line ends, and no NUL.
         assert!(!script.contains('\0'), "{script:?}");
-        assert!(!script.replace("\r\n", "").contains(['\r', '\n']), "{script:?}");
+        assert!(
+            !script.replace("\r\n", "").contains(['\r', '\n']),
+            "{script:?}"
+        );
         let expected = if dated {
             vec!["require", "if", "currentdate", "vacation"]
         } else {
             vec!["require", "vacation"]
         };
-        assert_eq!(identifiers(&script), expected, "{subject:?} {body:?}\n{script}");
+        assert_eq!(
+            identifiers(&script),
+            expected,
+            "{subject:?} {body:?}\n{script}"
+        );
         let read = read_vacation(&script).expect("ours");
         assert_eq!(read.subject, normalize_subject(&subject), "{subject:?}");
         assert_eq!(read.body, Some(normalize_body(&body)), "{body:?}");
