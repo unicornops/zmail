@@ -199,6 +199,16 @@ impl MailSettings {
         ]
     }
 
+    /// Whether the "Optimising search…" line shows, for tests. Stub.
+    #[cfg(test)]
+    pub(crate) fn optimising_search(&self) -> bool {
+        false
+    }
+
+    /// Presses Compact Store, for tests. Stub.
+    #[cfg(test)]
+    pub(crate) fn press_compact(&mut self, _cx: &mut Context<Self>) {}
+
     /// The pickers, in the order they show, for tests to drive.
     #[cfg(test)]
     pub(crate) fn selects(&self) -> [Entity<Select>; 6] {

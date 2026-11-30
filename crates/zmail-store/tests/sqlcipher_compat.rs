@@ -26,7 +26,10 @@ use zmail_core::{
     ThreadSnapshot,
 };
 use zmail_security::vault::{KeyId, StoreKey};
-use zmail_store::LocalStore;
+use zmail_store::{
+    LocalStore,
+    search_rebuild::{Gate, Pace, RebuildGate, SearchIndexRebuild},
+};
 
 const FIXTURE: &str = "store-sqlcipher-4.14";
 const DATABASE: &str = "store.sqlite3";
@@ -41,6 +44,15 @@ const DRAFT_SUBJECT: &str = "Fixture draft";
 const DRAFT_BODY: &str = "Fixture draft body tamarind";
 const DRAFT_ATTACHMENT_NAME: &str = "fixture-notes.txt";
 const DRAFT_ATTACHMENT_BYTES: &str = "Fixture draft attachment saffron";
+
+/// Lets the search index rebuild run without waiting for anything.
+struct NoWaiting;
+
+impl RebuildGate for NoWaiting {
+    fn gate(&self) -> Gate {
+        Gate::Go
+    }
+}
 
 /// The fixture's key. Not a secret: it only ever encrypts this fixture.
 fn fixture_key() -> StoreKey {
@@ -128,6 +140,17 @@ fn read_back(store: &LocalStore) -> (i64, i64) {
         .expect("searches");
     assert_eq!(hits.len(), 1, "the search index survived");
     assert_eq!(hits[0].thread_id, view.id);
+    // Short prefixes, which the index answers from its prefix indexes once
+    // the background rebuild of migration 0047 is over (#250), and from
+    // the old index until then.
+    for query in ["p", "po", "marmalade p", "fixture l", "-q porcupine"] {
+        let hits = store.search_threads(account, query, 10).expect("searches");
+        assert_eq!(
+            hits.iter().map(|hit| hit.thread_id).collect::<Vec<_>>(),
+            [view.id],
+            "{query}"
+        );
+    }
 
     let drafts = store.list_drafts(Some(account)).expect("drafts");
     let fixture_draft = drafts
@@ -178,6 +201,23 @@ fn a_store_from_sqlcipher_4_14_opens_upgrades_and_stays_writable() {
             missing.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
             [view.messages[0].id]
         );
+
+        // The fixture's search index has no prefix indexes: opening it
+        // leaves the rebuild to the background, and search keeps working
+        // through it.
+        assert_eq!(
+            store.search_index_rebuild().expect("reads"),
+            SearchIndexRebuild::Copying
+        );
+        let report = store
+            .run_search_index_rebuild(&NoWaiting, Pace::Flat)
+            .expect("the rebuild runs");
+        assert!(report.finished);
+        assert_eq!(
+            store.search_index_rebuild().expect("reads"),
+            SearchIndexRebuild::Done
+        );
+        read_back(&store);
 
         // Writes after the upgrade: a flag, and a second draft.
         store.set_thread_flagged(thread, true).expect("flags");

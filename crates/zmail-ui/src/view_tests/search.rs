@@ -493,3 +493,52 @@ fn a_body_match_shows_an_excerpt_in_place_of_the_snippet(cx: &mut TestAppContext
     keys("enter", cx);
     assert_eq!(previews(cx), vec!["Numbers attached".to_owned(); 2]);
 }
+
+/// The search index's background rebuild (#250) runs in the sync service's
+/// worker thread, never on the UI thread: searching and archiving while one
+/// is pending search the old index and leave the rebuild where it was.
+#[gpui::test]
+fn the_window_does_no_search_index_rebuild_work(cx: &mut TestAppContext) {
+    use zmail_store::search_rebuild::SearchIndexRebuild;
+
+    let (view, cx, harness) = super::open_workspace_with(
+        cx,
+        Setup::Mail,
+        |_| crate::InitialView::Inbox,
+        |store| {
+            store
+                .begin_search_index_rebuild()
+                .expect("the rebuild is queued");
+        },
+    );
+    let pending = SearchIndexRebuild::Copying;
+    let rebuild = || harness.store.search_index_rebuild().expect("reads");
+    assert_eq!(rebuild(), pending);
+
+    keys("down", cx);
+    keys("secondary-e", cx);
+    let archived = harness
+        .store
+        .list_threads(harness.archive_id.expect("an archive"), 0..10)
+        .expect("the archive loads")
+        .into_iter()
+        .map(|thread| thread.id)
+        .collect::<Vec<_>>();
+    assert_eq!(archived, [harness.threads[1]]);
+
+    let search = search_input(&view, cx);
+    focus(&search, cx);
+    type_slowly("report 0", Duration::from_millis(50), cx);
+    wait(SEARCH_DEBOUNCE, cx);
+    assert_eq!(
+        results(&view, cx),
+        ("report 0".to_owned(), vec!["Quarterly report 0".to_owned()])
+    );
+    assert_eq!(rebuild(), pending, "the UI thread took no rebuild step");
+    let mut scratch = harness.store.path().as_os_str().to_owned();
+    scratch.push(".search-rebuild");
+    assert!(
+        !std::path::Path::new(&scratch).exists(),
+        "nor began building the new index"
+    );
+}

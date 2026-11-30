@@ -38,6 +38,7 @@ mod address_history;
 mod auto_replies;
 #[cfg(test)]
 mod auto_replies_tests;
+mod compact;
 mod connection;
 mod encryption;
 pub mod follow_ups;
@@ -59,6 +60,9 @@ mod scheduled_sends;
 #[cfg(test)]
 mod scheduled_sends_tests;
 mod search;
+pub mod search_rebuild;
+#[cfg(test)]
+mod search_rebuild_tests;
 mod servers;
 pub mod snoozes;
 mod templates;
@@ -68,6 +72,7 @@ mod thread_changes_tests;
 #[cfg(test)]
 mod write_back_scale_tests;
 
+pub use compact::CompactReport;
 #[cfg(feature = "test-support")]
 pub use connection::count_vm_steps_on_this_thread;
 use connection::{StoreConnection, StoreToken};

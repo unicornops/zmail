@@ -17,7 +17,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -52,6 +52,9 @@ mod indexer;
 #[cfg(test)]
 mod indexer_tests;
 pub mod power;
+mod search_index;
+#[cfg(test)]
+mod search_index_tests;
 #[cfg(test)]
 mod send_later_tests;
 mod server_search;
@@ -220,6 +223,15 @@ struct SyncServiceInner {
     watcher_poll_interval: Mutex<Option<Duration>>,
     notifier: Mutex<Option<Arc<dyn Notifier>>>,
     indexer_started: AtomicBool,
+    /// Whether the search index's background rebuild was started
+    /// (`search_index.rs`).
+    search_rebuild_started: AtomicBool,
+    /// When the service was built: [`SyncService::note_user_activity`]
+    /// records times as milliseconds since.
+    started_at: Instant,
+    /// Milliseconds after `started_at` of the user's last input, plus
+    /// one; zero when there was none.
+    last_user_activity: AtomicU64,
     /// Wakes the background indexer, for example after a sync.
     index_wake: tokio::sync::Notify,
     /// Accounts with an indexing pass running.
@@ -261,6 +273,7 @@ struct Deferred {
     bootstrap: bool,
     watchers: bool,
     indexing: bool,
+    search_rebuild: bool,
 }
 
 /// An outbox job a pass in this process is sending: taken off
@@ -401,6 +414,9 @@ impl SyncService {
                 watcher_poll_interval: Mutex::new(None),
                 notifier: Mutex::new(None),
                 indexer_started: AtomicBool::new(false),
+                search_rebuild_started: AtomicBool::new(false),
+                started_at: Instant::now(),
+                last_user_activity: AtomicU64::new(0),
                 index_wake: tokio::sync::Notify::new(),
                 indexing_accounts: Mutex::new(HashSet::new()),
                 power_monitor: Mutex::new(Arc::new(power::SystemPowerMonitor)),
@@ -534,6 +550,9 @@ impl SyncService {
         }
         if deferred.indexing {
             self.start_background_indexing();
+        }
+        if deferred.search_rebuild {
+            self.start_search_index_rebuild();
         }
     }
 
@@ -2445,6 +2464,7 @@ mod tests {
         assert_eq!(second.bootstrap_existing_accounts().expect("bootstrap"), 0);
         assert_eq!(second.start_mail_watcher().expect("watchers"), 0);
         second.start_background_indexing();
+        second.start_search_index_rebuild();
         assert!(!second.sync_account(account_id).expect("sync request"));
         second.request_sync(account_id);
         assert!(!second.is_syncing(account_id));
@@ -2463,6 +2483,7 @@ mod tests {
             "no watcher runs in the second frontend"
         );
         assert!(!second.inner.indexer_started.load(Ordering::SeqCst));
+        assert!(!second.inner.search_rebuild_started.load(Ordering::SeqCst));
         assert!(
             !second
                 .inner
@@ -2501,6 +2522,10 @@ mod tests {
         assert!(
             eventually(|| second.inner.indexer_started.load(Ordering::SeqCst)),
             "the deferred indexing started"
+        );
+        assert!(
+            eventually(|| second.inner.search_rebuild_started.load(Ordering::SeqCst)),
+            "the deferred search index rebuild started"
         );
         // A third frontend now finds the lock taken.
         let third =

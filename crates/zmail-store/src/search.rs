@@ -538,7 +538,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod store_tests {
+pub(crate) mod store_tests {
     use zmail_core::time::clock_at;
     use zmail_core::{
         AccountSyncSnapshot, MailboxSnapshot, MessageAttachment, MessageSnapshot, ProtocolKind,
@@ -548,20 +548,20 @@ mod store_tests {
     use crate::LocalStore;
 
     #[derive(Clone, Copy)]
-    struct Mail {
-        mailbox: &'static str,
-        id: &'static str,
-        from: &'static str,
-        to: &'static str,
-        subject: &'static str,
-        body: Option<&'static str>,
-        at: &'static str,
-        unread: bool,
-        flagged: bool,
-        attachment: bool,
+    pub(crate) struct Mail {
+        pub(crate) mailbox: &'static str,
+        pub(crate) id: &'static str,
+        pub(crate) from: &'static str,
+        pub(crate) to: &'static str,
+        pub(crate) subject: &'static str,
+        pub(crate) body: Option<&'static str>,
+        pub(crate) at: &'static str,
+        pub(crate) unread: bool,
+        pub(crate) flagged: bool,
+        pub(crate) attachment: bool,
     }
 
-    const MAIL: &[Mail] = &[
+    pub(crate) const MAIL: &[Mail] = &[
         Mail {
             mailbox: "Inbox",
             id: "budget",
@@ -613,7 +613,7 @@ mod store_tests {
         },
     ];
 
-    fn snapshot(mail: &[Mail]) -> AccountSyncSnapshot {
+    pub(crate) fn snapshot(mail: &[Mail]) -> AccountSyncSnapshot {
         let mut mailboxes: Vec<MailboxSnapshot> = Vec::new();
         for item in mail {
             let message = MessageSnapshot {
@@ -694,7 +694,7 @@ mod store_tests {
 
     /// Runs a search "now" (2026-03-31 12:00 UTC) and returns the matching
     /// subjects in result order.
-    fn search(store: &LocalStore, account_id: i64, query: &str) -> Vec<String> {
+    pub(crate) fn search(store: &LocalStore, account_id: i64, query: &str) -> Vec<String> {
         let now = clock_at("2026-03-31T12:00:00Z").expect("valid time");
         let mut subjects = store
             .search_threads_at(account_id, query, 50, &now)

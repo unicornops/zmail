@@ -240,6 +240,17 @@ const QUERIES: &[&str] = &[
     "budget -from:bob -is:read",
     "-subject:budget -subject:review -is:read",
     "subject:report -kittiwake",
+    // One- and two-character prefixes, which the index answers from its
+    // prefix indexes (#250), alone and after a full word.
+    "k",
+    "ki",
+    "budget r",
+    "budget re",
+    "subject:r",
+    "subject:re -subject:rev",
+    "from:a",
+    "to:p",
+    "kittiwake -l",
 ];
 
 /// What the live-search timing types, one character at a time.

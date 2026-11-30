@@ -1824,3 +1824,49 @@ fn settle_until(cx: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTest
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
+
+/// Settings → Mail says quietly while the search index's rebuild (#250)
+/// is still building the new index, and Compact Store compacts the store
+/// in the background and says by how much.
+#[gpui::test]
+fn mail_settings_show_search_optimising_and_compact_the_store(cx: &mut TestAppContext) {
+    let (_view, cx, harness) = super::open_workspace_with(
+        cx,
+        Setup::Mail,
+        |_| crate::InitialView::Inbox,
+        |store| {
+            store
+                .begin_search_index_rebuild()
+                .expect("the rebuild is queued");
+        },
+    );
+    cx.update(|_, cx| settings::open(Some(SettingsSection::Mail), cx));
+    cx.run_until_parked();
+    let (root, mut window_cx) = settings_window(cx);
+    let mail = root.read_with(&window_cx, |root, _| root.mail().clone());
+    assert!(mail.read_with(&window_cx, |mail, _| mail.optimising_search()));
+
+    mail.update(&mut window_cx, |mail, cx| mail.press_compact(cx));
+    window_cx.run_until_parked();
+    let toasts = root.read_with(&window_cx, |root, cx| root.toast_messages(cx));
+    assert!(
+        toasts
+            .iter()
+            .any(|message| message.starts_with("Compacted the store from")),
+        "{toasts:?}"
+    );
+
+    // Once the rebuild is over, the line goes.
+    struct NoWaiting;
+    impl zmail_store::search_rebuild::RebuildGate for NoWaiting {
+        fn gate(&self) -> zmail_store::search_rebuild::Gate {
+            zmail_store::search_rebuild::Gate::Go
+        }
+    }
+    harness
+        .store
+        .run_search_index_rebuild(&NoWaiting, zmail_store::search_rebuild::Pace::Flat)
+        .expect("the rebuild runs");
+    mail.update(&mut window_cx, |mail, cx| mail.reload(cx));
+    assert!(!mail.read_with(&window_cx, |mail, _| mail.optimising_search()));
+}
