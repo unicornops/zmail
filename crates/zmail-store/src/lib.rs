@@ -6570,7 +6570,14 @@ fn selection_filter(selection: &MailboxSelection) -> (String, Vec<rusqlite::type
         // One copy of each conversation with a follow-up reminder
         // (`follow_ups.rs`), outside Trash and Junk, preferring its Inbox
         // copy, then the Archive, then any folder but Sent, then Sent.
-        // There are few reminders, so the walk starts from them.
+        //
+        // There are few reminders, so the walk starts from them: each
+        // reminder, its account's mailboxes, then the conversation's copy
+        // in each by `idx_threads_mailbox_remote`. `CROSS JOIN` holds
+        // SQLite to that order. With a plain `JOIN` it walked every
+        // thread in the store and looked each one's reminder up instead,
+        // even with no reminders at all, and every refresh after a
+        // change counts this view (#628).
         MailboxSelection::Virtual(VirtualMailbox::Reminders) => (
             r#"threads.id IN (
                 SELECT thread_id FROM (
@@ -6588,9 +6595,9 @@ fn selection_filter(selection: &MailboxSelection) -> (String, Vec<rusqlite::type
                                 reminded.id
                         ) AS copy
                     FROM follow_up_reminders AS reminders
-                    JOIN mailboxes AS reminded_mailbox
+                    CROSS JOIN mailboxes AS reminded_mailbox
                       ON reminded_mailbox.account_id = reminders.account_id
-                    JOIN threads AS reminded
+                    CROSS JOIN threads AS reminded
                       ON reminded.mailbox_id = reminded_mailbox.id
                      AND reminded.remote_thread_id = reminders.remote_thread_id
                     WHERE COALESCE(lower(reminded_mailbox.role), '') NOT IN ('trash', 'junk')
