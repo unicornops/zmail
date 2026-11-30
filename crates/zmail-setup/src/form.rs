@@ -738,7 +738,8 @@ pub fn build_account_from_form(
     let address = email.to_string();
     let secret = if form.use_oauth {
         let client_id = form.oauth_client_id.trim().to_owned();
-        let client_secret = trimmed_or_none(&form.oauth_client_secret);
+        let client_secret =
+            trimmed_or_none(&form.oauth_client_secret).map(zmail_security::Zeroizing::new);
         let client = match oauth_preset(form) {
             Some(preset) => preset.client(client_id, client_secret, OAUTH2_REDIRECT_PORT),
             None => custom_oauth2_client(form, client_id, client_secret),
@@ -819,7 +820,7 @@ pub(crate) fn server_settings(
 fn custom_oauth2_client(
     form: &AccountFormValues,
     client_id: String,
-    client_secret: Option<String>,
+    client_secret: Option<zmail_security::Zeroizing<String>>,
 ) -> zmail_auth::OAuth2Client {
     zmail_auth::OAuth2Client {
         client_id,
@@ -1017,7 +1018,10 @@ mod tests {
             panic!("expected an OAuth2 client");
         };
         assert_eq!(client.token_endpoint, "https://oauth2.googleapis.com/token");
-        assert_eq!(client.client_secret.as_deref(), Some("secret-1"));
+        assert_eq!(
+            client.client_secret.as_ref().map(|secret| secret.as_str()),
+            Some("secret-1")
+        );
 
         // Without a preset the endpoints are required.
         let form = AccountFormValues {

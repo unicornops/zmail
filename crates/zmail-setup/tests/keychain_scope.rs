@@ -81,8 +81,8 @@ fn add_account(store: &Arc<LocalStore>, secrets: &Arc<dyn SecretStore>, adding: 
                 ..AccountFormValues::default()
             };
             let tokens = zmail_auth::TokenSet {
-                access_token: "second access".to_owned(),
-                refresh_token: Some("second refresh".to_owned()),
+                access_token: "second access".to_owned().into(),
+                refresh_token: Some("second refresh".to_owned().into()),
                 expires_in: Some(3600),
             };
             store_authorized_account(store, secrets.as_ref(), None, &form, &tokens)

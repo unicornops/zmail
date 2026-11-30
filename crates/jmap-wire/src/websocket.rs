@@ -448,10 +448,12 @@ impl<T: HttpTransport> Client<T> {
                     .headers
                     .push(("user-agent".to_owned(), user_agent.clone()));
             }
-            if let Some(authorization) = self.config.credentials.authorization(token).await? {
-                handshake
-                    .headers
-                    .push(("authorization".to_owned(), authorization));
+            if let Some(mut authorization) = self.config.credentials.authorization(token).await? {
+                // Moved, not copied, as for HTTP requests.
+                handshake.headers.push((
+                    "authorization".to_owned(),
+                    std::mem::take(&mut *authorization),
+                ));
             }
             match transport.connect(handshake).await {
                 Ok(socket) => return Ok(WebSocketConnection::new(socket)),

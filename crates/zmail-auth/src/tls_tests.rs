@@ -22,7 +22,7 @@ fn shared_tls_token_requests_trust_what_the_shared_configuration_trusts() {
     );
     let request = server.join().expect("the server thread");
     let tokens = tokens.expect("the token request trusts a certificate the configuration trusts");
-    assert_eq!(tokens.access_token, "fresh");
+    assert_eq!(tokens.access_token.as_str(), "fresh");
     let request = request.expect("the server read the request");
     assert!(request.starts_with("POST /token "), "{request}");
     assert!(request.contains("grant_type=refresh_token"), "{request}");

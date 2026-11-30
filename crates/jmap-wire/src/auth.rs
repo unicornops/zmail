@@ -4,6 +4,7 @@
 use std::{fmt, future::Future, pin::Pin, sync::Arc};
 
 use base64::Engine as _;
+use zeroize::Zeroizing;
 
 use crate::error::Error;
 
@@ -28,17 +29,21 @@ pub type TokenError = Box<dyn std::error::Error + Send + Sync>;
 /// [`Refresh`](TokenRequest::Refresh) and sends the request again with
 /// the new token; a second 401 is the request's answer.
 pub trait TokenSource: Send + Sync {
-    /// The bearer token, without the `Bearer ` prefix.
+    /// The bearer token, without the `Bearer ` prefix, in a buffer that
+    /// wipes it when dropped.
     fn token(
         &self,
         request: TokenRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<String, TokenError>> + Send + '_>>;
+    ) -> Pin<Box<dyn Future<Output = Result<Zeroizing<String>, TokenError>> + Send + '_>>;
 }
 
 /// How requests are authenticated (RFC 8620 section 8.2 leaves the
 /// scheme to the server).
 ///
-/// `Debug` never prints a secret.
+/// `Debug` never prints a secret. The password and the bearer token are
+/// held in buffers that wipe them when dropped ([`Zeroizing`]), and so is
+/// each `Authorization` value made from them until it is handed to the
+/// transport, whose copy is the transport's to look after.
 #[derive(Clone, Default)]
 #[non_exhaustive]
 pub enum Credentials {
@@ -50,26 +55,28 @@ pub enum Credentials {
         /// The user name.
         username: String,
         /// The password.
-        password: String,
+        password: Zeroizing<String>,
     },
     /// A fixed bearer token (RFC 6750).
-    Bearer(String),
+    Bearer(Zeroizing<String>),
     /// Bearer tokens from a source that can refresh them.
     BearerSource(Arc<dyn TokenSource>),
 }
 
 impl Credentials {
-    /// HTTP Basic credentials.
+    /// HTTP Basic credentials. The password is moved into a buffer that
+    /// wipes it when the credentials are dropped; a `&str` is copied
+    /// there, and the caller's own copy is the caller's to wipe.
     pub fn basic(username: impl Into<String>, password: impl Into<String>) -> Self {
         Self::Basic {
             username: username.into(),
-            password: password.into(),
+            password: Zeroizing::new(password.into()),
         }
     }
 
-    /// A fixed bearer token.
+    /// A fixed bearer token, kept as [`Self::basic`] keeps a password.
     pub fn bearer(token: impl Into<String>) -> Self {
-        Self::Bearer(token.into())
+        Self::Bearer(Zeroizing::new(token.into()))
     }
 
     /// Bearer tokens from `source`.
@@ -95,17 +102,27 @@ impl Credentials {
         matches!(self, Self::BearerSource(_))
     }
 
-    /// The `Authorization` header value, if any.
+    /// The `Authorization` header value, if any, in a buffer that wipes
+    /// it when dropped. Every step of making it (the `user:password`
+    /// pair, its base64) is wiped too.
     pub(crate) async fn authorization(
         &self,
         request: TokenRequest,
-    ) -> Result<Option<String>, Error> {
+    ) -> Result<Option<Zeroizing<String>>, Error> {
         match self {
             Self::None => Ok(None),
             Self::Basic { username, password } => {
-                let encoded = base64::engine::general_purpose::STANDARD
-                    .encode(format!("{username}:{password}"));
-                Ok(Some(format!("Basic {encoded}")))
+                let mut pair =
+                    Zeroizing::new(String::with_capacity(username.len() + 1 + password.len()));
+                pair.push_str(username);
+                pair.push(':');
+                pair.push_str(password);
+                let encoded =
+                    Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(&*pair));
+                let mut header = Zeroizing::new(String::with_capacity(6 + encoded.len()));
+                header.push_str("Basic ");
+                header.push_str(&encoded);
+                Ok(Some(header))
             }
             Self::Bearer(token) => bearer(token).map(Some),
             Self::BearerSource(source) => {
@@ -118,11 +135,14 @@ impl Credentials {
 
 /// `Bearer {token}`, refused when the token could not be a header value
 /// (control characters would let it add headers of its own).
-fn bearer(token: &str) -> Result<String, Error> {
+fn bearer(token: &str) -> Result<Zeroizing<String>, Error> {
     if token.is_empty() || !token.bytes().all(|byte| (0x20..0x7f).contains(&byte)) {
         return Err(Error::InvalidCredentials);
     }
-    Ok(format!("Bearer {token}"))
+    let mut header = Zeroizing::new(String::with_capacity(7 + token.len()));
+    header.push_str("Bearer ");
+    header.push_str(token);
+    Ok(header)
 }
 
 impl fmt::Debug for Credentials {
@@ -161,7 +181,7 @@ mod tests {
             now(Credentials::basic("Aladdin", "open sesame").authorization(TokenRequest::Current))
                 .expect("a header");
         assert_eq!(
-            header.as_deref(),
+            header.as_ref().map(|header| header.as_str()),
             Some("Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==")
         );
         assert_eq!(
@@ -174,7 +194,10 @@ mod tests {
     fn a_token_that_cannot_be_a_header_is_refused() {
         let header = now(Credentials::bearer("abc.def-123").authorization(TokenRequest::Current))
             .expect("a header");
-        assert_eq!(header.as_deref(), Some("Bearer abc.def-123"));
+        assert_eq!(
+            header.as_ref().map(|header| header.as_str()),
+            Some("Bearer abc.def-123")
+        );
         for bad in ["token\r\nX-Evil: 1", "", "tok\u{e9}n", "a\tb"] {
             assert!(matches!(
                 now(Credentials::bearer(bad).authorization(TokenRequest::Current)),

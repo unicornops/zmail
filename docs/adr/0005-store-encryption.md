@@ -305,9 +305,18 @@ explicit export, as is `export-account` (mbox).
   - `SyncService::connect_secret` returns the password or access token
     in that buffer; the IMAP, JMAP and SMTP adapters borrow it as `&str`,
     and `zmail_smtp::SubmissionConfig::secret` holds it as
-    `Zeroizing<String>`. An OAuth2 refresh moves the new grant from
-    `zmail-auth`'s `TokenSet` into wiping buffers before it is stored,
-    and sends the refresh token from one.
+    `Zeroizing<String>`. An OAuth2 refresh sends the refresh token from
+    a wiping buffer.
+  - OAuth2 (#649): `zmail-auth`'s `TokenSet` holds the access and
+    refresh tokens as `Zeroizing<String>`, and `OAuth2Client` its client
+    secret; the token endpoint's form borrows them rather than copying.
+    Signing in again reads the stored client secret into the client
+    without a plain copy.
+  - JMAP (#649): `jmap_wire::Credentials` holds the password or bearer
+    token as `Zeroizing<String>` (a `TokenSource` hands its tokens over
+    the same way), and builds each `Authorization` value, with the
+    `user:password` pair and its base64, in wiping buffers. The value is
+    moved, not copied, into the request it goes out with.
   - IMAP's XOAUTH2 response is built in a wiping buffer.
   - Proton (ADR 0004): `zmail_proton_api::Client` holds the access and
     refresh tokens as `Arc<Zeroizing<String>>`, shared with the requests
@@ -336,17 +345,15 @@ explicit export, as is `export-account` (mbox).
     and the response bodies that carry tokens (Proton's `/auth/v4` and
     `/auth/v4/refresh`, an OAuth2 token endpoint), and `serde_json`'s
     intermediate values decoding them.
-  - JMAP: `jmap_wire::Credentials` keeps a plain `String` copy of the
-    password or token for the connection's lifetime, and builds the
-    `Authorization` value for each request. `jmap-wire` is meant to
-    become a project of its own (ADR 0008), so it was left as it is.
+  - JMAP: the request `jmap-wire` hands its transport holds the
+    `Authorization` value in a plain `String` (`HttpRequest` and
+    `WebSocketHandshake` headers), which `reqwest` and
+    `tokio-tungstenite` then copy into their own.
   - IMAP: `async-imap` formats the password into its `LOGIN` command
     and base64-encodes the XOAUTH2 response.
   - SMTP: `mail-send` copies the secret when it encodes the `AUTH`
     exchange (the SASL string and its base64); Zmail's credentials only
     borrow it.
-  - OAuth2: `zmail-auth`'s `TokenSet` and `OAuth2Client` (the client
-    secret, during a sign-in) are plain `String`s until handed over.
   - TLS: `rustls` encrypts every one of these in its own record buffers.
 - **No passphrase by default.** An optional passphrase (Argon2id-wrapped
   data key in the sidecar, asked for at start) is a later feature and

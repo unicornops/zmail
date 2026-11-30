@@ -723,22 +723,23 @@ impl SyncService {
             .context("the OAuth2 refresh thread exited before returning")?
             .map_err(refused_grant)?;
 
-        // `zmail-auth` hands the new grant over as plain `String`s; they
-        // are moved (not copied) into wiping buffers here. The token
-        // endpoint's response body, read by `reqwest` and decoded by
-        // `serde_json`, is freed without wiping.
-        let access_token = Zeroizing::new(tokens.access_token);
-        let refresh_token = tokens.refresh_token.map(Zeroizing::new);
+        // `zmail-auth` hands the new grant over in wiping buffers (#649).
+        // The token endpoint's response body, read by `reqwest` and
+        // decoded by `serde_json`, is freed without wiping.
         self.inner.secrets.set_account_secret_in_slot(
             target.id,
             SecretSlot::AccessToken,
-            &access_token,
+            &tokens.access_token,
         )?;
-        if let Some(refresh_token) = refresh_token.filter(|token| !token.is_empty()) {
+        if let Some(refresh_token) = tokens
+            .refresh_token
+            .as_ref()
+            .filter(|token| !token.is_empty())
+        {
             self.inner.secrets.set_account_secret_in_slot(
                 target.id,
                 SecretSlot::RefreshToken,
-                &refresh_token,
+                refresh_token,
             )?;
         }
         let expires_at = tokens
@@ -3308,7 +3309,7 @@ mod oauth2_refresh_tests {
         let account_id = insert_account(&store, AuthKind::OAuth2);
         let client = zmail_auth::OAuth2Client {
             client_id: "client-1".to_owned(),
-            client_secret: Some("client-secret-1".to_owned()),
+            client_secret: Some("client-secret-1".to_owned().into()),
             authorization_endpoint: "https://provider.test/authorize".to_owned(),
             token_endpoint: "https://provider.test/token".to_owned(),
             scopes: Vec::new(),
@@ -3316,8 +3317,8 @@ mod oauth2_refresh_tests {
             extra_authorize_params: Vec::new(),
         };
         let tokens = zmail_auth::TokenSet {
-            access_token: "access-1".to_owned(),
-            refresh_token: Some("refresh-1".to_owned()),
+            access_token: "access-1".to_owned().into(),
+            refresh_token: Some("refresh-1".to_owned().into()),
             expires_in: Some(3600),
         };
 

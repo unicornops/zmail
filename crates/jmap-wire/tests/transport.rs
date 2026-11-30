@@ -741,7 +741,9 @@ impl TokenSource for Tokens {
     fn token(
         &self,
         request: TokenRequest,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, TokenError>> + Send + '_>> {
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<jmap_wire::Zeroizing<String>, TokenError>> + Send + '_>,
+    > {
         Box::pin(async move {
             if request == TokenRequest::Refresh {
                 if self.fail {
@@ -749,10 +751,7 @@ impl TokenSource for Tokens {
                 }
                 self.refreshes.fetch_add(1, Ordering::SeqCst);
             }
-            Ok(format!(
-                "token-{}",
-                self.refreshes.load(Ordering::SeqCst) + 1
-            ))
+            Ok(format!("token-{}", self.refreshes.load(Ordering::SeqCst) + 1).into())
         })
     }
 }
@@ -782,8 +781,9 @@ async fn a_bearer_token_the_server_refuses_is_refreshed_once() {
         fn token(
             &self,
             request: TokenRequest,
-        ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, TokenError>> + Send + '_>>
-        {
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<jmap_wire::Zeroizing<String>, TokenError>> + Send + '_>,
+        > {
             self.0.token(request)
         }
     }

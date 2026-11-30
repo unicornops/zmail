@@ -14,14 +14,19 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use rand::{Rng, rand_core::UnwrapErr, rngs::SysRng};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 /// A one-shot OAuth2 token exchange result.
+///
+/// The tokens are held in buffers that wipe them when dropped (#649).
+/// The token endpoint's response body, read by `reqwest` and decoded by
+/// `serde_json`, is freed without wiping.
 #[derive(Clone, PartialEq, Eq)]
 pub struct TokenSet {
     /// Bearer token for IMAP `XOAUTH2` and the provider API.
-    pub access_token: String,
+    pub access_token: Zeroizing<String>,
     /// Refresh token when the provider grants one.
-    pub refresh_token: Option<String>,
+    pub refresh_token: Option<Zeroizing<String>>,
     /// Lifetime of the access token in seconds, when reported.
     pub expires_in: Option<u64>,
 }
@@ -101,8 +106,8 @@ pub struct OAuth2Client {
     pub client_id: String,
     /// Provider application client secret (confidential clients only).
     /// It is sent to the token endpoint only, never in the browser's
-    /// authorization URL.
-    pub client_secret: Option<String>,
+    /// authorization URL. Held in a buffer that wipes it when dropped.
+    pub client_secret: Option<Zeroizing<String>>,
     /// Authorization endpoint URL.
     pub authorization_endpoint: String,
     /// Token endpoint URL.
@@ -173,7 +178,7 @@ impl OAuth2Preset {
     pub fn client(
         self,
         client_id: String,
-        client_secret: Option<String>,
+        client_secret: Option<Zeroizing<String>>,
         port: u16,
     ) -> OAuth2Client {
         match self {
@@ -396,17 +401,20 @@ impl OAuth2Client {
 
     /// Exchanges the authorization code for tokens using the PKCE verifier.
     pub fn exchange_code(&self, code: &str, pkce: &Pkce) -> Result<TokenSet> {
+        let redirect_uri = self.redirect_uri();
+        // Borrowed, not copied: the client secret stays in its wiping
+        // buffer until `reqwest` encodes the form.
         let mut form = vec![
-            ("grant_type", "authorization_code".to_owned()),
-            ("code", code.to_owned()),
-            ("code_verifier", pkce.verifier.clone()),
-            ("client_id", self.client_id.clone()),
-            ("redirect_uri", self.redirect_uri()),
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("code_verifier", pkce.verifier.as_str()),
+            ("client_id", self.client_id.as_str()),
+            ("redirect_uri", redirect_uri.as_str()),
         ];
         if let Some(secret) = &self.client_secret {
-            form.push(("client_secret", secret.clone()));
+            form.push(("client_secret", secret.as_str()));
         }
-        self.token_request(form)
+        token_request(&self.token_endpoint, &form)
     }
 
     /// Runs the whole browser flow: request URL, redirect capture, exchange.
@@ -429,13 +437,9 @@ impl OAuth2Client {
         refresh_access_token(
             &self.token_endpoint,
             &self.client_id,
-            self.client_secret.as_deref(),
+            self.client_secret.as_ref().map(|secret| secret.as_str()),
             refresh_token,
         )
-    }
-
-    fn token_request(&self, form: Vec<(&str, String)>) -> Result<TokenSet> {
-        token_request(&self.token_endpoint, form)
     }
 }
 
@@ -585,24 +589,30 @@ pub fn refresh_access_token(
     client_secret: Option<&str>,
     refresh_token: &str,
 ) -> Result<TokenSet> {
+    // Borrowed, not copied, as for the code exchange.
     let mut form = vec![
-        ("grant_type", "refresh_token".to_owned()),
-        ("refresh_token", refresh_token.to_owned()),
-        ("client_id", client_id.to_owned()),
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_token),
+        ("client_id", client_id),
     ];
     if let Some(secret) = client_secret {
-        form.push(("client_secret", secret.to_owned()));
+        form.push(("client_secret", secret));
     }
-    let tokens = token_request(token_endpoint, form)?;
+    let tokens = token_request(token_endpoint, &form)?;
     Ok(TokenSet {
         access_token: tokens.access_token,
         // Per RFC 6749 the refresh token may be omitted on refresh.
-        refresh_token: tokens.refresh_token.or(Some(refresh_token.to_owned())),
+        refresh_token: tokens
+            .refresh_token
+            .or_else(|| Some(Zeroizing::new(refresh_token.to_owned()))),
         expires_in: tokens.expires_in,
     })
 }
 
-fn token_request(endpoint: &str, form: Vec<(&str, String)>) -> Result<TokenSet> {
+/// Posts `form` to the token endpoint and reads the grant into wiping
+/// buffers. `reqwest` encodes the form into a request body of its own,
+/// and reads the response into one, neither wiped.
+fn token_request(endpoint: &str, form: &[(&str, &str)]) -> Result<TokenSet> {
     check_endpoint(endpoint)?;
     let endpoint = endpoint.trim();
     // The request carries the client secret, the code or the refresh
@@ -623,7 +633,7 @@ fn token_request(endpoint: &str, form: Vec<(&str, String)>) -> Result<TokenSet> 
         .context("failed to prepare the token client")?;
     let response = client
         .post(endpoint)
-        .form(&form)
+        .form(form)
         .send()
         .context("the token request failed")?;
     let status = response.status();
@@ -647,14 +657,13 @@ fn token_request(endpoint: &str, form: Vec<(&str, String)>) -> Result<TokenSet> 
     let access_token = json
         .get("access_token")
         .and_then(|value| value.as_str())
-        .context("the token response carried no access_token")?
-        .to_owned();
+        .context("the token response carried no access_token")?;
     Ok(TokenSet {
-        access_token,
+        access_token: Zeroizing::new(access_token.to_owned()),
         refresh_token: json
             .get("refresh_token")
             .and_then(|value| value.as_str())
-            .map(str::to_owned),
+            .map(|token| Zeroizing::new(token.to_owned())),
         expires_in: json.get("expires_in").and_then(|value| value.as_u64()),
     })
 }
@@ -768,7 +777,7 @@ mod tests {
     fn gmail_preset_requests_offline_imap_access() {
         let client = super::OAuth2Preset::Gmail.client(
             "gmail-client".to_owned(),
-            Some("gmail-secret".to_owned()),
+            Some("gmail-secret".to_owned().into()),
             8357,
         );
         assert_eq!(
@@ -788,7 +797,7 @@ mod tests {
         for preset in [OAuth2Preset::Gmail, OAuth2Preset::Microsoft365] {
             let client = preset.client(
                 "client-id".to_owned(),
-                Some("very-secret-value".to_owned()),
+                Some("very-secret-value".to_owned().into()),
                 8357,
             );
             let url = client.authorization_request().url;
@@ -1262,12 +1271,12 @@ mod tests {
     #[test]
     fn debug_output_never_shows_secrets() {
         let tokens = super::TokenSet {
-            access_token: "access-secret".to_owned(),
-            refresh_token: Some("refresh-secret".to_owned()),
+            access_token: "access-secret".to_owned().into(),
+            refresh_token: Some("refresh-secret".to_owned().into()),
             expires_in: Some(3600),
         };
         let mut client = client(8357);
-        client.client_secret = Some("client-secret".to_owned());
+        client.client_secret = Some("client-secret".to_owned().into());
         let pkce = Pkce::generate();
         let request = client.authorization_request();
         for (output, secrets) in [
@@ -1346,8 +1355,11 @@ mod tests {
 
         let tokens = retry_until_bound(|| client.exchange_code("auth-code-1", &pkce))
             .expect("the exchange should succeed");
-        assert_eq!(tokens.access_token, "access-1");
-        assert_eq!(tokens.refresh_token.as_deref(), Some("refresh-1"));
+        assert_eq!(tokens.access_token.as_str(), "access-1");
+        assert_eq!(
+            tokens.refresh_token.as_ref().map(|token| token.as_str()),
+            Some("refresh-1")
+        );
         assert_eq!(tokens.expires_in, Some(3600));
         server
             .join()
@@ -1363,9 +1375,9 @@ mod tests {
 
         let tokens =
             retry_until_bound(|| client.refresh("refresh-1")).expect("the refresh should succeed");
-        assert_eq!(tokens.access_token, "access-1");
+        assert_eq!(tokens.access_token.as_str(), "access-1");
         assert_eq!(
-            tokens.refresh_token.as_deref(),
+            tokens.refresh_token.as_ref().map(|token| token.as_str()),
             Some("refresh-1"),
             "an omitted refresh token keeps the previous grant"
         );
@@ -1463,9 +1475,9 @@ mod tests {
             )
         })
         .expect("the background refresh should succeed");
-        assert_eq!(tokens.access_token, "access-1");
+        assert_eq!(tokens.access_token.as_str(), "access-1");
         assert_eq!(
-            tokens.refresh_token.as_deref(),
+            tokens.refresh_token.as_ref().map(|token| token.as_str()),
             Some("refresh-1"),
             "an omitted refresh token keeps the previous grant"
         );

@@ -656,9 +656,15 @@ where
         if let Some(user_agent) = &config.user_agent {
             headers.push(("user-agent".to_owned(), user_agent.clone()));
         }
-        if credentialed && let Some(authorization) = config.credentials.authorization(token).await?
+        if credentialed
+            && let Some(mut authorization) = config.credentials.authorization(token).await?
         {
-            headers.push(("authorization".to_owned(), authorization));
+            // Moved, not copied: the request is the transport's from
+            // here, and so is wiping what it holds.
+            headers.push((
+                "authorization".to_owned(),
+                std::mem::take(&mut *authorization),
+            ));
         }
         let response = send(Hop {
             url: url.clone(),

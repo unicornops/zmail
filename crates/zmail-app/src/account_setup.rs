@@ -7,7 +7,7 @@ use zmail_core::{
     AuthKind, CachePolicySummary, NewAccount, NewIdentity, OutgoingConfig, ProtocolKind,
     SubmissionSecurity,
 };
-use zmail_security::{SecretSlot, SecretStore};
+use zmail_security::{SecretSlot, SecretStore, Zeroizing};
 use zmail_setup::check::CheckPart;
 use zmail_store::LocalStore;
 use zmail_sync::BackgroundRuntime;
@@ -337,7 +337,7 @@ fn prompt_oauth2_client(protocol: ProtocolKind) -> Result<zmail_auth::OAuth2Clie
             let client_secret = prompt_secret("Google OAuth2 client secret")?;
             Ok(zmail_auth::OAuth2Preset::Gmail.client(
                 client_id,
-                Some(client_secret),
+                Some(Zeroizing::new(client_secret)),
                 redirect_port,
             ))
         }
@@ -347,7 +347,7 @@ fn prompt_oauth2_client(protocol: ProtocolKind) -> Result<zmail_auth::OAuth2Clie
                 prompt_secret_optional("Client secret (public clients leave this empty)")?;
             Ok(zmail_auth::OAuth2Preset::Microsoft365.client(
                 client_id,
-                client_secret,
+                client_secret.map(Zeroizing::new),
                 redirect_port,
             ))
         }
@@ -358,7 +358,7 @@ fn prompt_oauth2_client(protocol: ProtocolKind) -> Result<zmail_auth::OAuth2Clie
             let client = prompt_custom_oauth2_client()?;
             Ok(zmail_auth::OAuth2Client {
                 client_id,
-                client_secret,
+                client_secret: client_secret.map(Zeroizing::new),
                 ..client
             })
         }
@@ -381,7 +381,7 @@ fn prompt_custom_oauth2_client() -> Result<zmail_auth::OAuth2Client> {
         .collect::<Vec<_>>();
     Ok(zmail_auth::OAuth2Client {
         client_id,
-        client_secret,
+        client_secret: client_secret.map(Zeroizing::new),
         authorization_endpoint,
         token_endpoint,
         scopes,

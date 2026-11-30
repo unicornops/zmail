@@ -1243,11 +1243,11 @@ impl Connection {
 /// The credentials for the target's auth kind: HTTP Basic for a
 /// password, the bearer access token for OAuth2 (RFC 6750).
 ///
-/// The secret is borrowed from the caller's wiping buffer (#474), but
-/// `jmap_wire::Credentials` keeps its own plain `String` copy for the
-/// connection's lifetime, and builds the `Authorization` value for each
-/// request, which `reqwest` copies into a `HeaderValue`; none of these
-/// are wiped.
+/// The secret is borrowed from the caller's wiping buffer (#474), and
+/// `jmap_wire::Credentials` keeps its copy for the connection's lifetime
+/// in a wiping buffer of its own, as it does the `Authorization` value it
+/// builds for each request (#649). `reqwest` copies that value into a
+/// `HeaderValue`, which is not wiped.
 fn credentials(auth: AuthKind, username: &str, secret: &str) -> Result<jmap_wire::Credentials> {
     match auth {
         AuthKind::Password => Ok(jmap_wire::Credentials::basic(username, secret)),
@@ -2425,14 +2425,14 @@ mod tests {
             matches!(
                 credentials(AuthKind::Password, "user@example.test", "app-password"),
                 Ok(jmap_wire::Credentials::Basic { username, password })
-                    if username == "user@example.test" && password == "app-password"
+                    if username == "user@example.test" && password.as_str() == "app-password"
             ),
             "password accounts authenticate with HTTP Basic"
         );
         assert!(
             matches!(
                 credentials(AuthKind::OAuth2, "user@example.test", "access-token"),
-                Ok(jmap_wire::Credentials::Bearer(token)) if token == "access-token"
+                Ok(jmap_wire::Credentials::Bearer(token)) if token.as_str() == "access-token"
             ),
             "OAuth2 accounts authenticate with a bearer token"
         );

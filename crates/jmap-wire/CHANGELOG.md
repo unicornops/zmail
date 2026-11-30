@@ -27,6 +27,7 @@ Changes to `jmap-wire` that its users would notice. The crate is not published y
 - JMAP over WebSocket (RFC 8887) in `websocket`: `request_message`, `PushEnable`, `push_disable_message` and `WebSocketMessage::parse` for the messages; the `WebSocketTransport` and `WebSocket` traits with `WebSocketHandshake`; `Client::websocket_url` and `Client::connect_websocket`; `WebSocketConnection`. The `tungstenite` feature (off by default) adds `TungsteniteTransport` and `TungsteniteSocket`.
 - `Session::websocket` and `WebSocketCapability`; `Credentials::check`; `Error::NotEventStream`, `Error::is_timeout`; `TransportError::with_status` and `status`.
 - Fixtures for push: `statechange*.json`, `websocket.<kind>*.json` and `eventsource*.txt` in a server's directory are decoded like the rest.
+- Secrets are wiped when dropped: `Credentials::Basic`'s password and `Credentials::Bearer`'s token are `Zeroizing<String>` (re-exported as `jmap_wire::Zeroizing`), `TokenSource::token` returns one, and each `Authorization` value is built in wiping buffers and moved, not copied, into the request. A breaking change for code that matches on those fields or implements `TokenSource`.
 
 Changes to what was there before:
 

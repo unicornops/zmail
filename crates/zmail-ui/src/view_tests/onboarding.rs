@@ -256,8 +256,8 @@ impl FakeBrowser {
             .cloned()
             .expect("a sign-in started");
         let tokens = TokenSet {
-            access_token: access_token.to_owned(),
-            refresh_token: Some(format!("refresh-for-{access_token}")),
+            access_token: access_token.to_owned().into(),
+            refresh_token: Some(format!("refresh-for-{access_token}").into()),
             expires_in: Some(3600),
         };
         self.answer_with(Ok((client, tokens)), cx)

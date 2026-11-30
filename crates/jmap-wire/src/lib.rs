@@ -172,6 +172,9 @@ pub use transport::{
 };
 #[cfg(feature = "tungstenite")]
 pub use tungstenite_transport::{TungsteniteSocket, TungsteniteTransport};
+/// The buffer [`Credentials`] and a [`TokenSource`]'s tokens are held
+/// in: it wipes its contents when dropped (the `zeroize` crate's).
+pub use zeroize::Zeroizing;
 
 /// The README's examples, compiled as doctests.
 #[cfg(all(doctest, feature = "reqwest"))]

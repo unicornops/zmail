@@ -1495,7 +1495,7 @@ impl App {
         let secret = match (&add.tokens, add.form.use_oauth) {
             (Some((_, tokens)), true) => tokens.access_token.clone(),
             (None, true) => return,
-            (_, false) => add.form.password.clone(),
+            (_, false) => Zeroizing::new(add.form.password.clone()),
         };
         let account = match build_account_from_form(&add.form) {
             Ok((account, _)) => account,
@@ -1504,7 +1504,7 @@ impl App {
                 return;
             }
         };
-        self.run_check(account, Zeroizing::new(secret));
+        self.run_check(account, secret);
     }
 
     /// Tests `account`'s sign-in with `secret` in the background, the

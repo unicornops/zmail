@@ -142,7 +142,7 @@ mod tests {
     fn client(port: u16) -> OAuth2Client {
         OAuth2Client {
             client_id: "client-1".to_owned(),
-            client_secret: Some("not-in-the-url".to_owned()),
+            client_secret: Some("not-in-the-url".to_owned().into()),
             authorization_endpoint: "https://provider.test/authorize".to_owned(),
             token_endpoint: "http://127.0.0.1:9/token".to_owned(),
             scopes: vec!["email".to_owned()],

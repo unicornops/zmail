@@ -604,12 +604,10 @@ pub fn reauthorization_client(
             "This account signs in through a custom OAuth service, so Zmail cannot start its sign-in again. Remove the account and add it again.",
         );
     };
-    // `zmail-auth` holds the client secret as a plain `String` for the
-    // sign-in (a copy that is not wiped).
+    // Moved, still in its wiping buffer, into the client for the sign-in.
     let client_secret = secrets
         .get_account_secret_from_slot(account_id, SecretSlot::ClientSecret)
-        .ok()
-        .map(|secret| secret.as_str().to_owned());
+        .ok();
     let client = preset.client(
         config.client_id,
         client_secret,
@@ -972,8 +970,8 @@ mod tests {
             ..crate::form::AccountFormValues::default()
         };
         let tokens = zmail_auth::TokenSet {
-            access_token: "access".to_owned(),
-            refresh_token: Some("refresh".to_owned()),
+            access_token: "access".to_owned().into(),
+            refresh_token: Some("refresh".to_owned().into()),
             expires_in: Some(3600),
         };
         let (account_id, _) =

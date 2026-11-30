@@ -600,12 +600,14 @@ impl TokenSource for Tokens {
     fn token(
         &self,
         request: TokenRequest,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, TokenError>> + Send + '_>> {
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<jmap_wire::Zeroizing<String>, TokenError>> + Send + '_>,
+    > {
         Box::pin(async move {
             if request == TokenRequest::Refresh {
                 self.0.fetch_add(1, Ordering::SeqCst);
             }
-            Ok(format!("token-{}", self.0.load(Ordering::SeqCst) + 1))
+            Ok(format!("token-{}", self.0.load(Ordering::SeqCst) + 1).into())
         })
     }
 }

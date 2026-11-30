@@ -960,14 +960,20 @@ impl jmap_wire::TokenSource for Refreshing {
     fn token(
         &self,
         request: jmap_wire::TokenRequest,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, jmap_wire::TokenError>> + Send + '_>>
-    {
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<Output = Result<jmap_wire::Zeroizing<String>, jmap_wire::TokenError>>
+                + Send
+                + '_,
+        >,
+    > {
         Box::pin(async move {
             Ok(match request {
                 jmap_wire::TokenRequest::Refresh => "fresh",
                 _ => "stale",
             }
-            .to_owned())
+            .to_owned()
+            .into())
         })
     }
 }
