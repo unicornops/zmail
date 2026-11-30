@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.58.0](https://github.com/unicornops/zmail/compare/v0.57.0...v0.58.0) (2026-11-30)
+
+
+### Features
+
+* **tui:** snooze, the Snoozed view and Unsnooze in the terminal UI ([#620](https://github.com/unicornops/zmail/issues/620)) ([b7e2d64](https://github.com/unicornops/zmail/commit/b7e2d64fa061465224364144db33589c11aa2d07))
+
 ## [0.57.0](https://github.com/unicornops/zmail/compare/v0.56.0...v0.57.0) (2026-11-30)
 
 
