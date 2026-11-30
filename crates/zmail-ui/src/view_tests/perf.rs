@@ -16,8 +16,11 @@
 //! `<dir>/performance.md` and the numbers to `<dir>/performance.json`.
 //! `ZMAIL_PERF_GATE=<factor>` fails the run when a gated median, or for
 //! the periodic refresh the worst frame, is over its budget times `factor`
-//! (CI uses 5: a gross-regression gate, not the budget). `docs/performance.md` has the budgets and the recorded
-//! baseline.
+//! (CI uses 5: a gross-regression gate, not the budget).
+//! `ZMAIL_PERF_ACTION_GATE=<factor>` fails the run when the median of mark
+//! read, flag or archive is over its budget times `factor` (CI's run at a
+//! million conversations uses 1, #633). `docs/performance.md` has the
+//! budgets and the recorded baseline.
 //!
 //! # What is measured
 //!
@@ -50,7 +53,10 @@
 //! - **Actions** (budget 100 ms): Archive, Toggle Flag, Toggle Read and
 //!   Select Next (which opens the next conversation) dispatched as the key
 //!   bindings do, opening a folder from the sidebar (the mailbox switch),
-//!   and a keystroke in the search field. The keystroke shows in the field
+//!   and a keystroke in the search field. The four dispatched actions time
+//!   the UI thread only (since #633): the change shows in that frame, and
+//!   the sidebar's counts it sets off are read in the background, which is
+//!   reported on its own row. The keystroke shows in the field
 //!   in its own frame; the results follow after the deliberate
 //!   `SEARCH_DEBOUNCE` pause, so the results row times only the work after
 //!   the pause.
@@ -123,6 +129,13 @@ const COLD_STARTS: usize = 5;
 const COLD_START_DIR: &str = "ZMAIL_PERF_COLD_START";
 /// Starts the line [`cold_start_child`] reports its numbers on.
 const COLD_START_LINE: &str = "zmail-perf-cold-start ";
+
+/// The measurements `ZMAIL_PERF_ACTION_GATE` holds to their budget.
+const CHANGE_ACTIONS: [&str; 3] = [
+    "mark read / unread (Toggle Read)",
+    "flag / unflag (Toggle Flag)",
+    "archive (Archive)",
+];
 
 /// Timings of one measurement.
 struct Samples {
@@ -478,6 +491,21 @@ fn act(action: impl gpui::Action, cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
+/// Dispatches `action` as the key binding does and runs what it set off,
+/// timing the UI thread and the background tasks apart (as
+/// [`advance_clock_split`] does): the handler, its store write, the
+/// refresh after it and the frames on the UI thread, and the sidebar's
+/// counts, which follow a change in the background (#633).
+/// `dispatch_action` would run every task on this thread and time them
+/// together.
+fn act_split(action: impl gpui::Action, cx: &mut VisualTestContext) -> (Duration, Duration) {
+    let started = Instant::now();
+    cx.update(|window, cx| window.dispatch_action(action.boxed_clone(), cx));
+    let handler = started.elapsed();
+    let split = advance_clock_split(Duration::ZERO, cx, None);
+    (handler + split.foreground.time, split.background.time)
+}
+
 /// (b) Action to visible change.
 fn measure_actions(
     view: &Entity<WorkspaceView>,
@@ -492,26 +520,38 @@ fn measure_actions(
     select_inbox_row(view, seeded, 10, cx);
     focus_list(view, cx);
 
+    // The UI thread's time; the background tasks a change sets off (the
+    // sidebar's counts) are their own row.
+    let mut counts = Samples::without_budget(
+        "the sidebar's counts after a mark read, flag or archive (background thread)",
+    );
     let mut next = Samples::new("open thread (Select Next)", ACTION_BUDGET);
     for _ in 0..RUNS {
-        next.time(|| act(SelectNext, cx));
+        let (frame, _) = act_split(SelectNext, cx);
+        next.times.push(frame);
     }
     let mut read = Samples::new("mark read / unread (Toggle Read)", ACTION_BUDGET);
     for _ in 0..RUNS {
-        read.time(|| act(ToggleRead, cx));
+        let (frame, background) = act_split(ToggleRead, cx);
+        read.times.push(frame);
+        counts.times.push(background);
     }
     let mut flag = Samples::new("flag / unflag (Toggle Flag)", ACTION_BUDGET);
     for _ in 0..RUNS {
-        flag.time(|| act(ToggleFlag, cx));
+        let (frame, background) = act_split(ToggleFlag, cx);
+        flag.times.push(frame);
+        counts.times.push(background);
     }
     let mut archive = Samples::new("archive (Archive)", ACTION_BUDGET);
     for _ in 0..RUNS {
         let before = cx.read_entity(view, |view, _| view.selected_thread_id);
-        archive.time(|| act(Archive, cx));
+        let (frame, background) = act_split(Archive, cx);
+        archive.times.push(frame);
+        counts.times.push(background);
         let after = cx.read_entity(view, |view, _| view.selected_thread_id);
         assert_ne!(before, after, "archiving moved on to the next conversation");
     }
-    results.extend([next, read, flag, archive]);
+    results.extend([next, read, flag, archive, counts]);
 
     let mut open_archive = Samples::new("open folder (20k-thread Archive)", ACTION_BUDGET);
     let mut open_inbox = Samples::new(
@@ -1351,6 +1391,36 @@ fn performance_budgets() {
         assert!(
             over.is_empty(),
             "over {factor} times their budget:\n{}",
+            over.join("\n")
+        );
+    }
+
+    // The changes' own gate (#633): CI's run at a million conversations
+    // holds the medians of mark read, flag and archive to their budget
+    // times this factor (1: the budget itself).
+    if let Some(factor) = std::env::var("ZMAIL_PERF_ACTION_GATE")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+    {
+        let over = groups
+            .iter()
+            .flat_map(|group| group.samples.iter())
+            .filter(|samples| CHANGE_ACTIONS.contains(&samples.name.as_str()))
+            .filter_map(|samples| {
+                let (budget, median) = (samples.budget?, samples.percentile(50));
+                (median > budget * factor).then(|| {
+                    format!(
+                        "{}: median {} over {factor} × {}",
+                        samples.name,
+                        ms(median),
+                        ms(budget)
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            over.is_empty(),
+            "changes over {factor} times their budget:\n{}",
             over.join("\n")
         );
     }

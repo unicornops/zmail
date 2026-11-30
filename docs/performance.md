@@ -95,7 +95,10 @@ time" below means this CPU time, not a measured frame rate.
   Toggle Flag and Archive, dispatched as the key bindings do, 30 times
   each; opening the Archive and the Inbox from the sidebar's handler, 30
   times each (the mailbox switch); and typing three queries a character
-  at a time. A keystroke
+  at a time. Since #633 the four dispatched actions are the UI thread's
+  time only, as the scroll during sync below is: the change shows in
+  that frame, and the sidebar's counts it sets off are read on a
+  background thread, which has a row of its own. A keystroke
   shows in the search field in its own frame; the results follow after
   the deliberate 150 ms `SEARCH_DEBOUNCE` pause, so the "results" row
   times the work after the pause, not the pause.
@@ -167,8 +170,12 @@ result `"gated": true` or `false`. The frames the periodic refresh lands
 in with nothing else running (#625) are gated by the worst of them, not
 the median: the same five times the frame budget, 41.7 ms
 (`"gated_on": "max"`); while a sync writes they are reported only. Which
-budgets should become hard gates, and at what tolerance, is still open. CI runs the 100,000 Inbox only:
-the 10,000 and 1,000,000 runs are by hand.
+budgets should become hard gates, and at what tolerance, is still open.
+
+CI runs the 100,000 Inbox, then the 1,000,000 one with the same gate
+and one more (#633): the medians of mark read, flag and archive must be
+inside their 100 ms budget itself (`ZMAIL_PERF_ACTION_GATE=1`). Its
+tables are in the same artefact, under `1m`. The 10,000 run is by hand.
 
 ### Store: `cargo bench -p zmail-store`
 
@@ -818,7 +825,8 @@ With `ZMAIL_PERF_GATE=5`, as in CI, all three sizes pass.
 
 - **Mark read, flag and archive at a million conversations:** 111–113 ms
   against 100 ms, from 16–17 ms at 100,000. The refresh after the change
-  grows with the mailbox. Not investigated here.
+  grows with the mailbox. Not investigated here. Fixed since: see
+  [the Flagged count](#the-flagged-count-and-the-sidebars-counts-after-a-change-2026-11-30-633).
 - **A frame of about 200 ms every 5 s at a million conversations**, sync
   or not, most likely the periodic refresh, so a scroll at that size
   would stutter once every 5 s. The periodic refresh took 110 ms of it;
@@ -882,7 +890,7 @@ reminders). Every other measurement is within the noise noted above.
 
 Mark read, flag and archive at a million conversations are back where
 they were before #618, so still just over the 100 ms budget, as
-[What misses](#what-misses) above says.
+[What misses](#what-misses) above says. #633 [fixed that](#the-flagged-count-and-the-sidebars-counts-after-a-change-2026-11-30-633).
 
 ## The periodic refresh off the UI thread (2026-11-30, #625)
 
@@ -959,7 +967,7 @@ up to 1.5 times slower on the busier container.
   (110 to 113 ms, still over the 100 ms budget). Reading the sidebar's
   counts after a change in the background as well, or making the count
   cheaper (an index that covers it), would take most of it away; neither
-  is done here.
+  is done here. #633 does both: see the next section.
 - **The slowest frame while a sync writes** (112 ms at a million) is no
   longer the refresh: it is the list reading a new page deep in the
   mailbox after a commit dropped the page anchors (#242), which walks
@@ -969,3 +977,109 @@ up to 1.5 times slower on the busier container.
   while a sync writes: drawing the panes whose counts and rows changed,
   not reading. With nothing new it takes 5 to 7 ms.
 
+## The Flagged count and the sidebar's counts after a change (2026-11-30, #633)
+
+Mark read, flag and archive at a million conversations took 111 to 114
+ms against their 100 ms budget, and the slowest frame of a scroll with
+no sync took 216 ms: the refresh after the open conversation was marked
+read. Both were the refresh after a change, on the UI thread, and 106 to
+108 ms of it was one count, Flagged's unread conversations for the
+sidebar ([#625's profile](#the-periodic-refresh-off-the-ui-thread-2026-11-30-625)).
+
+The count was not reading the threads table: `idx_threads_flagged`
+(0021) already covered it. It was the work done per flagged
+conversation. To list each flagged conversation once per account,
+preferring its Inbox copy, the Flagged view numbered every flagged
+conversation's copies (`ROW_NUMBER()` over the account and the remote
+thread id, a sort and a temporary index), whatever it was asked: about
+97 SQLite VM steps for each flagged conversation in the store, 51,000 of
+them in the benchmark's mailbox. Asking whether Flagged lists one
+conversation, which every refresh does while Flagged is shown, cost the
+same.
+
+Two changes:
+
+- **The query** (`selection_filter` in `zmail-store`): a flagged copy
+  outside Trash and Junk is listed unless another flagged copy of the
+  same conversation in its account comes first (the Inbox copy, then the
+  oldest). A new partial index, `idx_threads_flagged_conversation` on
+  the flagged threads' remote thread id (migration 0048), finds the other
+  copies with one lookup. The count takes about 26 steps a flagged
+  conversation instead of 97, and whether Flagged lists a conversation
+  takes 105 steps at any size (3,551 at 1,000 conversations and 72,445 at
+  20,000 before). Opening the Flagged view reads less with it too.
+- **Where the counts are read** (`WorkspaceView::read_sidebar_counts`):
+  the refresh after a change still reads, on the UI thread, everything
+  the change shows in its own frame (the row, the list, the reader, the
+  folder counts), but no longer the sidebar's counts (Flagged's unread
+  conversations and the Reminders view), which grow with the flagged
+  conversations and the reminders in the store. They follow from a read
+  on a background thread, as the periodic refresh's do since #625. One
+  such read runs at a time; a change made while it runs reads them again
+  when it finishes, and a read never replaces the counts of one started
+  after it.
+
+`flagged_scale_tests` in `zmail-store` counts VM steps: the count at a
+fixed number of flagged conversations costs the same in an Inbox of
+1,000 and of 20,000 (2,660 steps for 100 flagged at both sizes), at most
+40 steps a flagged conversation in the synthetic mailboxes (one in
+twenty flagged), and whether Flagged lists a conversation does not grow
+with the mailbox. A reference test checks that the view lists, counts
+and says it lists exactly what numbering the copies did, in three
+accounts with copies in labels, All Mail, Trash and Junk.
+`view_tests/refresh.rs::a_change_reads_the_sidebar_counts_off_the_ui_thread`
+flags a conversation with Toggle Flag in an Inbox of 1,000 and of 20,000
+conversations: the UI thread ran 15,662 and 195,928 VM steps before,
+6,113 at both sizes after, and the flag shows in the list and the reader
+before any task runs.
+
+The count still reads every flagged conversation, so it grows with how
+many there are: 25 ms at a million conversations (51,000 flagged), now
+on a background thread. It is on the UI thread only while the Flagged
+view itself is shown, as that list's own count.
+
+`performance_budgets` now times the four dispatched actions on the UI
+thread only, and the sidebar's counts they set off on a row of their
+own ([How it is measured](#ui-performance_budgets)). Before #633 the
+counts ran on the UI thread, so its numbers are the same either way.
+
+AMD Ryzen 5 3600, release, Rust 1.98.1. `main` at 4d3e9fd (0.60.3)
+against this change, the three sizes one after another for each, the
+load average 2.8 to 5.7 throughout. In ms:
+
+| Measurement | Budget | 10,000 before | 10,000 after | 100,000 before | 100,000 after | 1,000,000 before | 1,000,000 after |
+|---|---|---|---|---|---|---|---|
+| Mark read, median | 100 | 6.85 | 3.59 | 16.87 | 4.95 | 112.41 | 4.54 |
+| Flag, median | 100 | 6.39 | 3.22 | 16.52 | 4.50 | 112.44 | 3.96 |
+| Archive, median | 100 | 8.23 | 4.76 | 18.00 | 5.06 | 114.39 | 5.60 |
+| The sidebar's counts after a change (background thread), median | none | (UI thread) | 0.86 | (UI thread) | 2.98 | (UI thread) | 25.24 |
+| Slowest scroll frame, no sync | 8.33 | 24.6 | 16.0 | 32.5 | 19.1 | 216.6 | 110.6 |
+| Slowest scroll frame, a sync writing | 8.33 | 22.3 | 20.4 | 21.9 | 22.8 | 109.7 | 110.2 |
+| The periodic refresh's reads, no sync (background thread), median | none | 4.13 | 1.78 | 13.70 | 3.99 | 113.73 | 26.45 |
+| The periodic refresh's reads, a sync writing (background thread), median | none | 8.63 | 4.23 | 27.07 | 18.04 | 205.56 | 130.39 |
+| Cold start to the first painted list, median | 500 | 62.5 | 61.7 | 83.0 | 73.9 | 262.2 | 189.4 |
+| Search results after the debounce, median | 100 | 9.27 | 9.04 | 25.14 | 25.07 | 186.64 | 187.18 |
+
+Everything else is within the noise of the earlier runs. With
+`ZMAIL_PERF_GATE=5` and `ZMAIL_PERF_ACTION_GATE=1`, all three sizes
+pass; CI now runs the million too ([In CI](#in-ci)). An earlier run of
+this change at a load average of 3 to 12 gave the same picture (mark
+read, flag and archive at a million 4.4, 4.1 and 5.8 ms; the slowest
+frame with no sync 112 ms).
+
+### What is left
+
+- **The slowest frame with no sync at a million conversations** is now
+  110 ms, and it is still the refresh after the open conversation is
+  marked read, but no longer its counts: timed call by call, the refresh
+  read for 0.3 ms and then spent 91 ms reading the list's page again
+  (`MessageListView::reload_rows`). Any change to the database drops the
+  connection's page anchors (#242), so the page in the middle of the
+  Inbox, row 500,000, is found by walking the order index from the top.
+  The frame a sync's commit makes the list read a new page (110 ms while
+  syncing) is the same walk. Keeping the anchors across a change that
+  does not move any row (mark read and flag in a folder, say), or
+  reading the page's rows by id after a change and its place in the
+  background, would take it away (#660).
+- **Search results at a million conversations** are unchanged: 187 ms
+  median, 739 ms p95 (#250).

@@ -816,13 +816,29 @@ jobs:
                   ZMAIL_PERF_GATE: "5"
               run: cargo test --release --locked -p zmail-ui --lib performance_budgets -- --ignored --nocapture
 
+            # #633: the same at a million conversations, where mark read,
+            # flag and archive are also held to their 100 ms budget itself
+            # (ZMAIL_PERF_ACTION_GATE=1). Their UI thread no longer reads
+            # anything that grows with the mailbox, so they take about a
+            # fifth of the budget on a developer machine.
+            - name: Run the performance budgets at a million conversations
+              if: success() || failure()
+              env:
+                  ZMAIL_PERF_THREADS: "1000000"
+                  ZMAIL_PERF_REPORT: artifacts/performance/1m
+                  ZMAIL_PERF_GATE: "5"
+                  ZMAIL_PERF_ACTION_GATE: "1"
+              run: cargo test --release --locked -p zmail-ui --lib performance_budgets -- --ignored --nocapture
+
             - name: Summarise the results
               if: always()
               shell: bash
               run: |
-                  if [[ -f artifacts/performance/performance.md ]]; then
-                    cat artifacts/performance/performance.md >> "$GITHUB_STEP_SUMMARY"
-                  fi
+                  for report in artifacts/performance/performance.md artifacts/performance/1m/performance.md; do
+                    if [[ -f "$report" ]]; then
+                      cat "$report" >> "$GITHUB_STEP_SUMMARY"
+                    fi
+                  done
 
             - name: Upload the results
               if: always()
