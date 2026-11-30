@@ -8,7 +8,9 @@
 //! handshake, one that greets with `PREAUTH`, and one that slips responses
 //! into the clear-text stream right after its `OK` (response injection, as
 //! in CVE-2011-0411 and its client-side cousins), which must be thrown
-//! away rather than read as if they came over TLS.
+//! away rather than read as if they came over TLS. And one that still
+//! lists `LOGINDISABLED` over TLS, where a password is never sent but
+//! OAuth2 still signs in.
 
 use std::time::Duration;
 
@@ -51,12 +53,15 @@ struct Script {
     greeting: &'static str,
     /// The `* CAPABILITY` line it sends before TLS.
     capabilities: &'static str,
+    /// The `* CAPABILITY` line it sends over TLS.
+    tls_capabilities: &'static str,
     upgrade: Upgrade,
 }
 
 const PROPER: Script = Script {
     greeting: "* OK ready",
     capabilities: "* CAPABILITY IMAP4rev1 STARTTLS LOGINDISABLED",
+    tls_capabilities: "* CAPABILITY IMAP4rev1 AUTH=PLAIN",
     upgrade: Upgrade::Tls,
 };
 
@@ -119,14 +124,25 @@ async fn read_command<S: AsyncRead + Unpin>(
 /// Answers commands over TLS until the client goes away.
 async fn serve_encrypted<S: AsyncRead + AsyncWrite + Unpin>(
     mut socket: BufReader<S>,
-    upgrade: Upgrade,
+    script: Script,
     transcript: &mut Transcript,
 ) -> std::io::Result<()> {
+    let upgrade = script.upgrade;
     while let Some((tag, line)) = read_command(&mut socket).await? {
         let verb = verbs(std::slice::from_ref(&line)).pop().unwrap_or_default();
         transcript.encrypted.push(line);
         let reply = match verb.as_str() {
-            "CAPABILITY" => format!("* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\n{tag} OK done\r\n"),
+            "CAPABILITY" => format!("{}\r\n{tag} OK done\r\n", script.tls_capabilities),
+            // SASL (XOAUTH2): one continuation, then the client's
+            // response on a line of its own.
+            "AUTHENTICATE" => {
+                socket.get_mut().write_all(b"+ \r\n").await?;
+                socket.get_mut().flush().await?;
+                if read_command(&mut socket).await?.is_none() {
+                    return Ok(());
+                }
+                format!("{tag} OK signed in\r\n")
+            }
             "LOGIN" if upgrade == Upgrade::Inject => {
                 format!("{tag} NO [AUTHENTICATIONFAILED] the real server says no\r\n")
             }
@@ -199,7 +215,7 @@ async fn run_script(script: Script, listener: TcpListener) -> std::io::Result<Tr
                 let tls = TlsAcceptor::from(test_ca::server_config())
                     .accept(tcp)
                     .await?;
-                serve_encrypted(BufReader::new(tls), script.upgrade, &mut transcript).await?;
+                serve_encrypted(BufReader::new(tls), script, &mut transcript).await?;
                 return Ok(transcript);
             }
             "LOGOUT" => {
@@ -233,8 +249,12 @@ async fn serve(script: Script) -> (String, JoinHandle<Transcript>) {
 }
 
 async fn sign_in(endpoint: &str) -> anyhow::Result<()> {
+    sign_in_with(endpoint, AuthKind::Password).await
+}
+
+async fn sign_in_with(endpoint: &str, auth: AuthKind) -> anyhow::Result<()> {
     test_ca::trust();
-    check_sign_in(endpoint, "user", SECRET, AuthKind::Password).await
+    check_sign_in(endpoint, "user", SECRET, auth).await
 }
 
 #[tokio::test]
@@ -357,5 +377,60 @@ async fn responses_injected_before_the_handshake_are_discarded() {
     assert_eq!(transcript.clear_verbs(), ["CAPABILITY", "STARTTLS"]);
     // Both commands were really sent, and answered, over TLS.
     assert_eq!(transcript.encrypted_verbs(), ["CAPABILITY", "LOGIN"]);
+    assert!(!transcript.leaked_the_secret());
+}
+
+/// A server that still lists `LOGINDISABLED` over TLS takes no password
+/// at all (RFC 3501 section 6.2.3), so Zmail says so and never sends
+/// one, rather than sending `LOGIN` for the server to refuse.
+#[tokio::test]
+async fn login_disabled_over_tls_refuses_a_password_without_sending_it() {
+    let (endpoint, server) = serve(Script {
+        tls_capabilities: "* CAPABILITY IMAP4rev1 AUTH=PLAIN LOGINDISABLED",
+        ..PROPER
+    })
+    .await;
+    let error = sign_in(&endpoint)
+        .await
+        .expect_err("LOGINDISABLED over TLS, no password sign-in");
+    let message = format!("{error:#}");
+    assert!(message.contains("LOGINDISABLED"), "{message}");
+    assert!(
+        message.contains("doesn't accept a password, even over TLS"),
+        "{message}"
+    );
+    // Not worded as a wrong password: retyping it would not help.
+    assert!(!message.contains("authentication failed"), "{message}");
+    let transcript = server.await.expect("the server task");
+    assert_eq!(transcript.clear_verbs(), ["CAPABILITY", "STARTTLS"]);
+    assert_eq!(transcript.encrypted_verbs(), ["CAPABILITY"]);
+    assert!(
+        transcript
+            .encrypted
+            .iter()
+            .all(|line| !line.contains(SECRET)),
+        "{transcript:?}"
+    );
+    assert!(!transcript.leaked_the_secret());
+}
+
+/// `LOGINDISABLED` turns off only the `LOGIN` command: OAuth2 signs in
+/// with `AUTHENTICATE`, which it leaves alone.
+#[tokio::test]
+async fn login_disabled_over_tls_still_lets_oauth2_sign_in() {
+    let (endpoint, server) = serve(Script {
+        tls_capabilities: "* CAPABILITY IMAP4rev1 AUTH=XOAUTH2 LOGINDISABLED",
+        ..PROPER
+    })
+    .await;
+    sign_in_with(&endpoint, AuthKind::OAuth2)
+        .await
+        .expect("XOAUTH2 signs in although LOGIN is disabled");
+    let transcript = server.await.expect("the server task");
+    assert_eq!(transcript.clear_verbs(), ["CAPABILITY", "STARTTLS"]);
+    assert_eq!(
+        transcript.encrypted_verbs(),
+        ["CAPABILITY", "AUTHENTICATE", "LOGOUT"]
+    );
     assert!(!transcript.leaked_the_secret());
 }
