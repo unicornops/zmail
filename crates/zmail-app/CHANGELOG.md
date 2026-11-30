@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.60.0](https://github.com/unicornops/zmail/compare/v0.59.0...v0.60.0) (2026-11-30)
+
+
+### Features
+
+* **imap:** automatic replies through ManageSieve and a Sieve vacation script ([#621](https://github.com/unicornops/zmail/issues/621)) ([64616bc](https://github.com/unicornops/zmail/commit/64616bc1b77b54c71273d7b95e62d9431e9821f9))
+
 ## [0.59.0](https://github.com/unicornops/zmail/compare/v0.58.0...v0.59.0) (2026-11-30)
 
 
