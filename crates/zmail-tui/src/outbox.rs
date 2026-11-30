@@ -401,7 +401,7 @@ mod tests {
     }
 
     #[test]
-    fn recipient_key_failures_point_to_the_zmail_window() {
+    fn recipient_key_failures_offer_forget_and_point_to_the_zmail_window_for_trust() {
         let now = parse_timestamp("2026-10-18T10:00:00Z").expect("a timestamp");
         let wall = clock_at("2026-10-18T10:00:00Z").expect("a clock");
         let job = |message: String| OutboxJobSummary {
@@ -423,7 +423,10 @@ mod tests {
             &wall,
             HourCycle::H24,
         );
-        assert!(text.contains("decide in the Zmail window"), "{text}");
+        assert_eq!(
+            text,
+            "A recipient\u{2019}s key changed (F forgets saved keys; trust in the Zmail window)"
+        );
         assert!(failed && !can_retry);
         let (text, failed, can_retry, _) = status(
             &job(EncryptionKeyMissing::new("kai@example.test").to_string()),
@@ -433,7 +436,7 @@ mod tests {
         );
         assert_eq!(
             text,
-            "Can\u{2019}t encrypt to a recipient (decide in the Zmail window)"
+            "Can\u{2019}t encrypt to a recipient (F forgets saved keys)"
         );
         assert!(
             failed && can_retry,

@@ -2667,6 +2667,22 @@ fn the_keys_saved_for_a_recipient_can_be_forgotten_from_the_outbox(cx: &mut Test
     assert!(cx.update(|window, cx| list.read(cx).key_change_cancel_focused(window)));
     click_on("key-change-forget".to_owned(), cx);
     cx.run_until_parked();
+    // Before anything is forgotten, a warning that the message may go
+    // unencrypted (#649), with Cancel focused. Cancel forgets nothing.
+    assert!(drawn("forget-keys-send".to_owned(), cx));
+    assert!(!drawn("key-change-trust".to_owned(), cx));
+    assert!(cx.update(|window, cx| list.read(cx).forget_keys_cancel_focused(window)));
+    click_on("forget-keys-cancel".to_owned(), cx);
+    cx.run_until_parked();
+    assert!(!drawn("forget-keys-send".to_owned(), cx));
+    assert_eq!(saved(), (1, 1));
+    assert_eq!(state(changed), zmail_core::OutboxJobState::Failed);
+    click_on(format!("outbox-row-{changed}-trust-key"), cx);
+    cx.run_until_parked();
+    click_on("key-change-forget".to_owned(), cx);
+    cx.run_until_parked();
+    click_on("forget-keys-send".to_owned(), cx);
+    cx.run_until_parked();
     assert_eq!(saved(), (0, 0));
     assert_eq!(
         cx.read_entity(&view, |view, _| view.status_message.clone()),
@@ -2725,6 +2741,10 @@ fn the_keys_saved_for_a_recipient_can_be_forgotten_from_the_outbox(cx: &mut Test
     click_on(format!("outbox-row-{again}-saved-keys"), cx);
     cx.run_until_parked();
     click_on("saved-keys-forget".to_owned(), cx);
+    cx.run_until_parked();
+    assert_eq!(saved(), (1, 1), "not before the warning is answered");
+    assert!(drawn("forget-keys-send".to_owned(), cx));
+    click_on("forget-keys-send".to_owned(), cx);
     cx.run_until_parked();
     assert_eq!(saved(), (0, 0));
     assert_eq!(

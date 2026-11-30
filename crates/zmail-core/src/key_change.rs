@@ -451,6 +451,69 @@ mod tests {
         }
     }
 
+    /// Issue #649: the question asked before forgetting saved keys says
+    /// the message may then go unencrypted, in the same words in both
+    /// frontends.
+    #[test]
+    fn forgetting_saved_keys_is_asked_about_first() {
+        let title = forget_saved_keys_title("bob@example.org");
+        let warning = forget_saved_keys_warning("bob@example.org");
+        assert!(title.contains("bob@example.org"), "{title}");
+        assert!(warning.contains("bob@example.org"), "{warning}");
+        assert!(warning.contains("unencrypted"), "{warning}");
+        for text in [&title, &warning] {
+            assert!(!text.contains('\u{2014}'), "no dashes: {text}");
+        }
+    }
+
+    /// The recipient whose saved keys stopped a job, read from its
+    /// failure; nothing for a job that failed for another reason, or has
+    /// not failed.
+    #[test]
+    fn a_job_stopped_over_keys_names_the_recipient() {
+        let job = |state, message: Option<String>| crate::OutboxJobSummary {
+            id: 1,
+            draft_id: 2,
+            account_id: 3,
+            state,
+            attempt_count: 1,
+            next_attempt_at: None,
+            last_error_message: message,
+            send_at: None,
+        };
+        let changed = PinnedKeyChanged::new(
+            "bob@example.org",
+            [PINNED_FP.to_owned()],
+            [SERVED_FP.to_owned()],
+        )
+        .to_string();
+        let missing = EncryptionKeyMissing::new("carol@example.org").to_string();
+        assert_eq!(
+            stopped_over_keys(&job(crate::OutboxJobState::Failed, Some(changed.clone())))
+                .as_deref(),
+            Some("bob@example.org")
+        );
+        assert_eq!(
+            stopped_over_keys(&job(crate::OutboxJobState::Failed, Some(missing))).as_deref(),
+            Some("carol@example.org")
+        );
+        assert_eq!(
+            stopped_over_keys(&job(crate::OutboxJobState::Retrying, Some(changed))),
+            None
+        );
+        assert_eq!(
+            stopped_over_keys(&job(
+                crate::OutboxJobState::Failed,
+                Some("550 no".to_owned())
+            )),
+            None
+        );
+        assert_eq!(
+            stopped_over_keys(&job(crate::OutboxJobState::Failed, None)),
+            None
+        );
+    }
+
     #[test]
     fn groups_fingerprints_by_four() {
         assert_eq!(grouped_fingerprint("ABCDEF0123"), "ABCD EF01 23");

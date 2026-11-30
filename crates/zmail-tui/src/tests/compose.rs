@@ -1074,6 +1074,130 @@ fn store_refusals_read_as_plain_sentences() {
     );
 }
 
+/// Issue #649: `F` in the Outbox forgets the keys Zmail saved for the
+/// recipient whose keys stopped a message, and sends it again, but only
+/// after warning that it may then go unencrypted.
+#[test]
+fn f_in_the_outbox_forgets_saved_keys_after_a_warning() {
+    use zmail_core::key_change::{EncryptionKeyMissing, PinnedKeyChanged, RecipientPins};
+
+    const PINNED: &str = "0123456789ABCDEF0123456789ABCDEF01234567";
+    const SERVED: &str = "89ABCDEF0123456789ABCDEF0123456789ABCDEF";
+    let store = seeded_store();
+    let (work, _) = accounts(&store);
+    let identity = store.list_identities(work).expect("identities")[0].id;
+    let queue = |subject: &str| {
+        let draft_id = store
+            .create_draft(&zmail_core::NewDraft {
+                account_id: work,
+                identity_id: identity,
+                to: vec!["kai@example.test".to_owned()],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject: subject.to_owned(),
+                body: "Body".to_owned(),
+                threading: Default::default(),
+            })
+            .expect("draft");
+        store.queue_draft(draft_id).expect("queued")
+    };
+    let changed = queue("Key changed");
+    let missing = queue("No key");
+    let failed = queue("Failed");
+    while store.claim_due_outbox_job(None).expect("claim").is_some() {}
+    store
+        .record_outbox_failure(
+            changed,
+            PinnedKeyChanged::new("kai@example.test", [PINNED.to_owned()], [SERVED.to_owned()])
+                .to_string(),
+        )
+        .expect("failure");
+    store
+        .record_outbox_failure(
+            missing,
+            EncryptionKeyMissing::new("kai@example.test").to_string(),
+        )
+        .expect("failure");
+    store
+        .record_outbox_failure(failed, "550 mailbox unavailable")
+        .expect("failure");
+    store
+        .remember_recipient_pins(
+            work,
+            &RecipientPins::new("kai@example.test", [PINNED.to_owned()], true),
+        )
+        .expect("remembered");
+    store
+        .trust_recipient_key(work, "kai@example.test", SERVED)
+        .expect("trusted");
+    let saved = || {
+        (
+            store.remembered_recipient_pins(work).expect("pins").len(),
+            store.trusted_recipient_keys(work).expect("trusts").len(),
+        )
+    };
+    let state = |id| {
+        store
+            .list_outbox_jobs(None)
+            .expect("jobs")
+            .into_iter()
+            .find(|job| job.id == id)
+            .expect("the job is kept")
+            .state
+    };
+
+    let mut app = app_with(store.clone(), environment());
+    keys(&mut app, "t");
+    let row = |app: &App, subject: &str| {
+        app.outbox
+            .iter()
+            .position(|row| row.subject == subject)
+            .expect("listed")
+    };
+    // A message that failed for another reason has no keys to forget.
+    app.outbox_cursor = row(&app, "Failed");
+    keys(&mut app, "f");
+    assert_eq!(app.prompt, None);
+    assert!(
+        status(&app).contains("no saved keys to forget"),
+        "{}",
+        status(&app)
+    );
+
+    // F asks first, naming the recipient and saying the message may go
+    // unencrypted. N forgets nothing.
+    app.outbox_cursor = row(&app, "Key changed");
+    keys(&mut app, "f");
+    let question = app.prompt_text().expect("asked");
+    assert!(question.contains("kai@example.test"), "{question}");
+    assert!(question.contains("unencrypted"), "{question}");
+    assert!(question.ends_with("(y/n)"), "{question}");
+    assert_printable(&draw(&mut app, 80, 24));
+    keys(&mut app, "n");
+    assert_eq!(app.prompt, None);
+    assert_eq!(saved(), (1, 1));
+    assert_eq!(state(changed), OutboxJobState::Failed);
+    assert_eq!(status(&app), "Nothing forgotten");
+
+    // Y forgets them and sends the message again.
+    app.outbox_cursor = row(&app, "Key changed");
+    keys(&mut app, "f");
+    keys(&mut app, "y");
+    assert_eq!(saved(), (0, 0));
+    assert_eq!(state(changed), OutboxJobState::Queued);
+    assert_eq!(
+        status(&app),
+        "Saved keys forgotten. Sending the message again."
+    );
+
+    // The same for a recipient with no key to encrypt to.
+    app.outbox_cursor = row(&app, "No key");
+    keys(&mut app, "f");
+    assert!(app.prompt_text().expect("asked").contains("unencrypted"));
+    keys(&mut app, "y");
+    assert_eq!(state(missing), OutboxJobState::Queued);
+}
+
 /// Set in the child process that
 /// `a_second_process_sends_while_the_first_holds_the_sync_lock` starts:
 /// the store it opens.
