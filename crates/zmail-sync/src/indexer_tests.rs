@@ -5,7 +5,8 @@
 //! bodies the disk budget evicted or the server left out. The indexer
 //! fetches those with the IMAP indexer's limits: small batches, nothing
 //! over [`INDEX_MAX_MESSAGE_BYTES`], and nothing while power or settings
-//! say to wait.
+//! say to wait. Opening one of those emails downloads its body at once,
+//! whatever its size (#641).
 
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -448,5 +449,86 @@ fn a_jmap_account_waits_on_battery_and_metered_links() {
             .expect("progress")
             .pending(),
         5
+    );
+}
+
+/// The thread in the Inbox with `subject`.
+fn inbox_thread(store: &LocalStore, account_id: i64, subject: &str) -> i64 {
+    let inbox = store
+        .list_mailboxes(account_id)
+        .expect("mailboxes")
+        .into_iter()
+        .find(|mailbox| mailbox.name == "Inbox")
+        .expect("the Inbox")
+        .id;
+    store
+        .list_threads(inbox, 0..50)
+        .expect("threads")
+        .into_iter()
+        .find(|thread| thread.subject == subject)
+        .unwrap_or_else(|| panic!("a thread {subject:?}"))
+        .id
+}
+
+/// Issue #641 (row 35): opening a JMAP email whose body the disk budget
+/// evicted downloads the body again, as opening an IMAP or Proton message
+/// does, rather than showing the preview until the background indexer
+/// reaches it. An email over the background cap downloads too, since the
+/// user asked for it, and no size is asked for first.
+#[test]
+fn opening_a_jmap_email_whose_body_was_evicted_downloads_it_again() {
+    let server = Server::start();
+    let (runtime, store, service, account_id) = account(&server);
+
+    let thread = inbox_thread(&store, account_id, "Petrel survey");
+    runtime
+        .block_on(service.hydrate_thread_body_and_wait(account_id, thread))
+        .expect("the body downloads");
+    let view = store
+        .thread_view(thread)
+        .expect("the thread loads")
+        .expect("the thread");
+    assert_eq!(
+        view.messages[0].body_text.as_deref(),
+        Some("The body names the petrelx only here."),
+        "the body is stored again"
+    );
+    assert!(
+        store
+            .messages_missing_bodies(thread)
+            .expect("the query runs")
+            .expect("the thread")
+            .is_empty(),
+        "nothing is left to download"
+    );
+
+    let large = inbox_thread(&store, account_id, "Large scans");
+    runtime
+        .block_on(service.hydrate_thread_body_and_wait(account_id, large))
+        .expect("the body downloads");
+    let view = store
+        .thread_view(large)
+        .expect("the thread loads")
+        .expect("the thread");
+    assert_eq!(
+        view.messages[0].body_text.as_deref(),
+        Some("Never fetched."),
+        "an opened email is not held to the background cap"
+    );
+
+    let gets = server.gets();
+    assert_eq!(
+        gets,
+        [
+            EmailGet {
+                ids: vec![TEXT.to_owned()],
+                bodies: true,
+            },
+            EmailGet {
+                ids: vec![LARGE.to_owned()],
+                bodies: true,
+            },
+        ],
+        "one Email/get with the body for each, and no sizes first"
     );
 }

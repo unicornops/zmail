@@ -553,6 +553,67 @@ fn syncs_html_only_mail_through_the_sanitizer() -> Result<()> {
     Ok(())
 }
 
+/// Opening a JMAP message whose body the disk budget evicted downloads
+/// the body from James again (#641), rather than showing the preview
+/// until the background indexer reaches it.
+#[test]
+#[ignore = "requires docker compose and the Phase 2b live mail harness"]
+fn opening_a_jmap_message_whose_body_was_evicted_downloads_it_again() -> Result<()> {
+    let _harness_lock = live_harness_lock();
+    let _harness = DockerMailHarness::start()?;
+    let store = Arc::new(LocalStore::open_ephemeral()?);
+    let account_id = store.insert_account(&jmap_account())?;
+    let secrets: Arc<dyn SecretStore> = InMemorySecretStore::shared();
+    secrets.set_account_secret(account_id, MAIL_HARNESS_JMAP_PASSWORD)?;
+    let runtime = BackgroundRuntime::start(2)?;
+    let sync_service = SyncService::new(runtime.handle().clone(), store.clone(), secrets);
+
+    // Past the stored preview excerpt, so only the body holds it.
+    let body = format!(
+        "{} The last line names the shearwaterx.",
+        "Filler sentence that keeps the preview busy. ".repeat(20)
+    );
+    submit_harness_message("Evicted JMAP body", &body)?;
+    let thread_id = sync_until_subject(&sync_service, &store, account_id, "Evicted JMAP body")?;
+    store.evict_account_blobs(account_id, 0)?;
+    let evicted = store
+        .thread_view(thread_id)?
+        .context("the thread should load")?;
+    ensure!(
+        evicted.messages[0].body_text.is_none() && evicted.messages[0].sanitized_html.is_none(),
+        "the body was evicted"
+    );
+
+    runtime
+        .handle()
+        .block_on(sync_service.hydrate_thread_body_and_wait(account_id, thread_id))?;
+    let view = store
+        .thread_view(thread_id)?
+        .context("the thread should load")?;
+    let message = &view.messages[0];
+    assert!(
+        message
+            .body_text
+            .as_deref()
+            .is_some_and(|text| text.contains("shearwaterx")),
+        "the body is back: {:?}",
+        message.body_text
+    );
+    assert!(
+        message.rendered_body.contains("shearwaterx"),
+        "the reader shows it: {:?}",
+        message.rendered_body
+    );
+    assert!(
+        store
+            .messages_missing_bodies(thread_id)?
+            .context("the thread exists")?
+            .is_empty(),
+        "nothing is left to download"
+    );
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires docker compose and the Phase 2b live mail harness"]
 fn server_search_finds_jmap_mail_the_local_index_lacks() -> Result<()> {
