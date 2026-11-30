@@ -175,6 +175,7 @@ impl WorkspaceView {
         ];
 
         let snooze_dialog = crate::snooze_dialog::SnoozeDialog::new(window, cx);
+        let follow_up_dialog = crate::follow_up_dialog::FollowUpDialog::new(window, cx);
         let bootstrap_themes = (bootstrap.theme.clone(), bootstrap.alternate_theme.clone());
         let mut view = Self {
             bootstrap,
@@ -211,6 +212,7 @@ impl WorkspaceView {
             shortcuts_modal: components::ModalState::new(cx),
             delete_confirm: crate::delete_confirm::DeleteConfirm::new(cx),
             snooze_dialog,
+            follow_up_dialog,
             shortcut_groups: Vec::new(),
             search_results: Vec::new(),
             announcer: Default::default(),
@@ -502,6 +504,7 @@ impl WorkspaceView {
             InitialView::Snoozed => {
                 view.select_virtual_mailbox(VirtualMailbox::Unified(MailboxRole::Snoozed), cx);
             }
+            InitialView::ReminderPicker(_) | InitialView::Reminders => {}
             InitialView::DeleteForGood(thread_id) => {
                 if let Ok(Some(thread)) = view.store.thread_view(thread_id) {
                     view.select_mailbox(thread.mailbox_id, cx);
@@ -3337,6 +3340,7 @@ impl WorkspaceView {
             | MailEvent::ThreadFlagChanged { .. }
             | MailEvent::ThreadReadChanged { .. }
             | MailEvent::ThreadSnoozed { .. }
+            | MailEvent::ReminderChanged { .. }
             | MailEvent::DraftCreated { .. }
             | MailEvent::DraftAttachmentsChanged { .. }
             | MailEvent::DraftDeleted { .. }

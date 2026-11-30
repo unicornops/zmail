@@ -253,6 +253,7 @@ fn virtual_entry(
     let key = match mailbox {
         VirtualMailbox::Unified(role) => format!("virtual:{}", role.as_str()),
         VirtualMailbox::Flagged => "virtual:flagged".to_owned(),
+        VirtualMailbox::Reminders => "virtual:reminders".to_owned(),
     };
     PaletteEntry {
         key,

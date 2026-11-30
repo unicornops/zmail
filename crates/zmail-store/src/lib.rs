@@ -40,6 +40,7 @@ mod auto_replies;
 mod auto_replies_tests;
 mod connection;
 mod encryption;
+pub mod follow_ups;
 mod identities;
 mod key_trust;
 mod list_anchors;
@@ -71,6 +72,7 @@ pub use encryption::{
     encrypt_plaintext_store, move_replaced_store_aside, move_unreadable_store_aside,
     store_file_state,
 };
+pub use follow_ups::{FiredReminder, FollowUpReminder, FollowUpSettlement};
 pub use identities::{HiddenIdentity, IdentityLink, IdentityMergeReport};
 pub use lock::SyncLock;
 use merge_profile::{Lap, MergePhase};
@@ -292,6 +294,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0043_outbox_send_at",
         scheduled_sends::OUTBOX_SEND_AT_SCHEMA,
     ),
+    ("0044_follow_up_reminders", follow_ups::FOLLOW_UPS_SCHEMA),
 ];
 
 /// Failed background body fetches after which a message is skipped by the
@@ -6554,6 +6557,9 @@ fn selection_filter(selection: &MailboxSelection) -> (String, Vec<rusqlite::type
             .to_owned(),
             Vec::new(),
         ),
+        MailboxSelection::Virtual(VirtualMailbox::Reminders) => {
+            ("0".to_owned(), Vec::new())
+        }
     }
 }
 

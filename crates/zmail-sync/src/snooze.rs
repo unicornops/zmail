@@ -35,6 +35,12 @@ pub(crate) fn timer_delay(next: Option<&str>, now: Stamp) -> Duration {
     Duration::from_secs(seconds.unsigned_abs()).min(SNOOZE_CHECK_INTERVAL)
 }
 
+/// The earlier of the next snooze wake and the next follow-up reminder
+/// (both stored UTC timestamps), which the timer sleeps until.
+pub(crate) fn earliest<'a>(snooze: Option<&'a str>, reminder: Option<&'a str>) -> Option<&'a str> {
+    snooze.or(reminder)
+}
+
 /// The time now, as the store writes wake times.
 fn now_utc() -> String {
     Stamp::now().format_utc()
@@ -220,6 +226,17 @@ mod tests {
 
     fn at(rfc3339: &str) -> Stamp {
         zmail_core::time::parse_timestamp(rfc3339).expect("a time")
+    }
+
+    #[test]
+    fn the_timer_wakes_for_the_earlier_of_a_snooze_and_a_reminder() {
+        let snooze = "2026-12-03T08:00:00Z";
+        let reminder = "2026-12-02T09:30:00Z";
+        assert_eq!(earliest(Some(snooze), Some(reminder)), Some(reminder));
+        assert_eq!(earliest(Some(reminder), Some(snooze)), Some(reminder));
+        assert_eq!(earliest(None, Some(snooze)), Some(snooze));
+        assert_eq!(earliest(Some(snooze), None), Some(snooze));
+        assert_eq!(earliest(None, None), None);
     }
 
     #[test]

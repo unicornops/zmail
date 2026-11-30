@@ -55,6 +55,7 @@ mod reader_attachments;
 mod reader_long;
 mod reader_safety;
 mod reading_pane;
+mod reminders;
 mod search;
 mod send_checks;
 mod send_later;
@@ -1194,6 +1195,7 @@ fn the_context_menu_acts_on_the_clicked_row(cx: &mut TestAppContext) {
             "Delete",
             "Move to…",
             "Snooze…",
+            "Remind Me If No Reply…",
             "Flag",
             "Mark as Read"
         ]

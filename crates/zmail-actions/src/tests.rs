@@ -1171,6 +1171,9 @@ fn a_large_selection_changes_and_undoes_as_one_thread_at_a_time_would() {
                 InverseOp::RestoreSnooze { .. } => {
                     unreachable!("this test makes no snooze changes")
                 }
+                InverseOp::RestoreReminder { .. } => {
+                    unreachable!("this test sets no reminders")
+                }
             }
         }
         assert_eq!(
@@ -1509,4 +1512,154 @@ fn snooze_needs_a_snoozed_folder_and_is_not_offered_for_proton() {
         super::SnoozeUnavailable::Proton.message(),
         Some("Snooze isn't available for Proton Mail accounts yet.")
     );
+}
+
+// ---------------------------------------------------------------------------
+// Follow-up reminders (#138)
+// ---------------------------------------------------------------------------
+
+const REMIND_AT: &str = "2026-12-03T08:00:00Z";
+const LATER: &str = "2026-12-08T08:00:00Z";
+
+impl Fixture {
+    fn reminder(&self, thread_id: i64) -> Option<zmail_core::follow_up::FollowUpState> {
+        self.store
+            .follow_up_states(&[thread_id])
+            .expect("states load")
+            .remove(&thread_id)
+    }
+}
+
+fn waiting_until(remind_at: &str) -> Option<zmail_core::follow_up::FollowUpState> {
+    Some(zmail_core::follow_up::FollowUpState::Waiting {
+        remind_at: remind_at.to_owned(),
+    })
+}
+
+#[test]
+fn a_reminder_is_set_without_moving_anything_emits_and_undoes() {
+    let fixture = fixture(true);
+    let mut actions = MailActions::new(fixture.store.clone());
+    let mut events = Vec::new();
+
+    actions
+        .remind_if_no_reply(&[fixture.thread_id], REMIND_AT, &mut log(&mut events))
+        .expect("sets");
+
+    assert_eq!(
+        fixture.reminder(fixture.thread_id),
+        waiting_until(REMIND_AT)
+    );
+    assert_eq!(
+        fixture.mailbox_of(fixture.thread_id),
+        Some(fixture.inbox_id)
+    );
+    assert_eq!(fixture.queued(), []);
+    let entry = actions.last_undo().expect("recorded");
+    let id = entry.id;
+    assert_eq!(entry.restores_into(fixture.inbox_id).count(), 0);
+    assert_eq!(
+        events,
+        [
+            MailEvent::ReminderChanged {
+                thread_id: fixture.thread_id,
+                remind_at: Some(REMIND_AT.to_owned()),
+            },
+            MailEvent::UndoRecorded {
+                id,
+                label: "Reminder set".to_owned(),
+                can_undo: true,
+            },
+        ]
+    );
+
+    events.clear();
+    actions.undo(&mut log(&mut events)).expect("undoes");
+    assert_eq!(fixture.reminder(fixture.thread_id), None);
+    assert_eq!(
+        events,
+        [
+            MailEvent::ReminderChanged {
+                thread_id: fixture.thread_id,
+                remind_at: None,
+            },
+            MailEvent::Undone {
+                id,
+                label: "Reminder set".to_owned(),
+            },
+        ]
+    );
+}
+
+#[test]
+fn setting_a_reminder_again_changes_its_time_and_undo_puts_the_old_one_back() {
+    let fixture = fixture(true);
+    let mut actions = MailActions::new(fixture.store.clone());
+    let threads = [fixture.thread_id, fixture.other_id];
+    actions
+        .remind_if_no_reply(&threads, REMIND_AT, &mut |_| {})
+        .expect("sets");
+    assert_eq!(
+        actions.last_undo().expect("recorded").label,
+        "Reminders set on 2 conversations"
+    );
+
+    actions
+        .remind_if_no_reply(&[fixture.thread_id], LATER, &mut |_| {})
+        .expect("changes");
+    assert_eq!(fixture.reminder(fixture.thread_id), waiting_until(LATER));
+
+    actions.undo(&mut |_| {}).expect("undoes");
+    assert_eq!(
+        fixture.reminder(fixture.thread_id),
+        waiting_until(REMIND_AT)
+    );
+    assert_eq!(fixture.reminder(fixture.other_id), waiting_until(REMIND_AT));
+}
+
+#[test]
+fn cancelling_reminders_skips_threads_without_one_and_undoes() {
+    let fixture = fixture(true);
+    let mut actions = MailActions::new(fixture.store.clone());
+    actions
+        .remind_if_no_reply(&[fixture.thread_id], REMIND_AT, &mut |_| {})
+        .expect("sets");
+    let mut events = Vec::new();
+
+    actions
+        .cancel_reminders(
+            &[fixture.thread_id, fixture.other_id],
+            &mut log(&mut events),
+        )
+        .expect("cancels");
+
+    assert_eq!(fixture.reminder(fixture.thread_id), None);
+    let id = actions.last_undo().expect("recorded").id;
+    assert_eq!(
+        events,
+        [
+            MailEvent::ReminderChanged {
+                thread_id: fixture.thread_id,
+                remind_at: None,
+            },
+            MailEvent::UndoRecorded {
+                id,
+                label: "Reminder cancelled".to_owned(),
+                can_undo: true,
+            },
+        ]
+    );
+
+    actions.undo(&mut |_| {}).expect("undoes");
+    assert_eq!(
+        fixture.reminder(fixture.thread_id),
+        waiting_until(REMIND_AT)
+    );
+
+    // Nothing to cancel records nothing.
+    let depth = actions.undo_entries().len();
+    actions
+        .cancel_reminders(&[fixture.other_id], &mut |_| {})
+        .expect("nothing to cancel");
+    assert_eq!(actions.undo_entries().len(), depth);
 }

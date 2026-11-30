@@ -19,6 +19,7 @@
 //! | `drag` | `DraggedThreads`: conversations dragged from the list onto sidebar folders |
 //! | `move_picker` | `MovePicker`: the searchable Move to… folder picker |
 //! | `snooze_dialog` | Snooze…: the presets and a typed date and time, and making an account's Snoozed folder on its first snooze |
+//! | `follow_up_dialog` | Remind Me If No Reply…: the presets and a typed date and time, and Cancel Reminder |
 //! | `command_palette` | `CommandPalette`: Secondary+K's search over commands, folders and accounts |
 //! | `cheat_sheet` | the keyboard shortcut cheat sheet, grouped from the bound keymap |
 //! | `actions` | every command as a GPUI action |
@@ -77,6 +78,7 @@ mod command_palette;
 mod compose;
 mod delete_confirm;
 mod drag;
+mod follow_up_dialog;
 mod fonts;
 mod keymap;
 mod layout;
@@ -205,6 +207,11 @@ pub enum InitialView {
     SnoozePicker(i64),
     /// The Snoozed view across accounts.
     Snoozed,
+    /// The Inbox with this thread open and Remind Me If No Reply… asking
+    /// when.
+    ReminderPicker(i64),
+    /// The Reminders view across accounts.
+    Reminders,
     /// The last mailbox with this query searched in it.
     Search(&'static str),
     /// The last mailbox with the command palette open and this query typed
@@ -625,6 +632,8 @@ struct WorkspaceView {
     delete_confirm: delete_confirm::DeleteConfirm,
     /// Snooze…'s choice of when conversations come back.
     snooze_dialog: snooze_dialog::SnoozeDialog,
+    /// Remind Me If No Reply…'s choice of when.
+    follow_up_dialog: follow_up_dialog::FollowUpDialog,
     /// What the open cheat sheet lists, read from the keymap as it opened.
     shortcut_groups: Vec<cheat_sheet::ShortcutGroup>,
     /// Opening and saving attachments: the warning before opening a

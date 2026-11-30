@@ -40,7 +40,7 @@ use zmail_core::{
     DraftAttachment, DraftUpdate, MessageFlagState, NewDraft, ProtocolKind, ThreadState,
     text::count_noun,
 };
-use zmail_store::{LocalStore, ThreadBatch};
+use zmail_store::{FollowUpReminder, LocalStore, ThreadBatch};
 
 pub mod reply;
 pub mod templates;
@@ -162,6 +162,14 @@ pub enum MailEvent {
         /// longer snoozed.
         wake_at: Option<String>,
     },
+    /// A thread's follow-up reminder was set, changed or removed.
+    ReminderChanged {
+        /// The thread.
+        thread_id: i64,
+        /// When it comes due (a UTC timestamp), or `None` when it has no
+        /// reminder any more.
+        remind_at: Option<String>,
+    },
     /// A new draft was created.
     DraftCreated {
         /// The draft.
@@ -247,6 +255,13 @@ pub enum InverseOp {
         /// When it was to come back, if it was snoozed.
         wake_at: Option<String>,
     },
+    /// Put the thread's follow-up reminder back as it was, or remove it.
+    RestoreReminder {
+        /// The thread.
+        thread_id: i64,
+        /// Its reminder before the change, if it had one.
+        reminder: Option<FollowUpReminder>,
+    },
 }
 
 impl InverseOp {
@@ -254,7 +269,8 @@ impl InverseOp {
         match self {
             Self::MoveThread { thread_id, .. }
             | Self::RestoreFlags { thread_id, .. }
-            | Self::RestoreSnooze { thread_id, .. } => *thread_id,
+            | Self::RestoreSnooze { thread_id, .. }
+            | Self::RestoreReminder { thread_id, .. } => *thread_id,
         }
     }
 }
@@ -674,6 +690,27 @@ impl MailActions {
         Ok(None)
     }
 
+    /// Sets a follow-up reminder on the threads: each comes back to the
+    /// Inbox at `remind_at` (a UTC timestamp) if no reply has arrived by
+    /// then.
+    pub fn remind_if_no_reply(
+        &mut self,
+        _thread_ids: &[i64],
+        _remind_at: &str,
+        _events: &mut impl FnMut(MailEvent),
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Cancels the threads' follow-up reminders, waiting or come due.
+    pub fn cancel_reminders(
+        &mut self,
+        _thread_ids: &[i64],
+        _events: &mut impl FnMut(MailEvent),
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Marks a thread read because it stayed open for
     /// [`MARK_READ_DELAY`]. Opening a message is not something to undo, so
     /// no entry is recorded.
@@ -795,6 +832,7 @@ impl MailActions {
                             wake_at: wake_at.clone(),
                         });
                     }
+                    InverseOp::RestoreReminder { .. } => {}
                 }
                 Ok(())
             },

@@ -3,6 +3,7 @@
 use std::fmt;
 
 pub mod auto_reply;
+pub mod follow_up;
 pub mod fuzzy;
 pub mod identity_sync;
 pub mod key_change;
@@ -1286,6 +1287,10 @@ pub enum VirtualMailbox {
     /// A conversation that is in several mailboxes of one account (Gmail's
     /// labels) is listed once, from its Inbox copy when it has one.
     Flagged,
+    /// Conversations with a follow-up reminder ("remind me if no reply",
+    /// #138), waiting or come due, in every account outside Trash and
+    /// Junk; one copy of each, from its Inbox copy when it has one.
+    Reminders,
 }
 
 impl VirtualMailbox {
@@ -1295,6 +1300,7 @@ impl VirtualMailbox {
             Self::Unified(MailboxRole::Inbox) => "Unified Inbox",
             Self::Unified(role) => role.label(),
             Self::Flagged => "Flagged",
+            Self::Reminders => "Reminders",
         }
     }
 }

@@ -227,10 +227,14 @@ fn search_sync_allowed(last: Option<Instant>, now: Instant) -> bool {
 
 /// Whether a mailbox belongs to the folder a search is scoped to. A
 /// virtual folder's mailboxes are each account's mailbox with its role;
-/// Flagged spans every mailbox (the store keeps the flagged hits).
+/// Flagged and Reminders span every mailbox (the store keeps the hits
+/// they list).
 fn mailbox_in_folder(folder: Option<&MailboxSelection>, mailbox: &MailboxSummary) -> bool {
     match folder {
-        None | Some(MailboxSelection::Virtual(VirtualMailbox::Flagged)) => true,
+        None
+        | Some(MailboxSelection::Virtual(VirtualMailbox::Flagged | VirtualMailbox::Reminders)) => {
+            true
+        }
         Some(MailboxSelection::Mailbox { mailbox_id, .. }) => mailbox.id == *mailbox_id,
         Some(MailboxSelection::Virtual(VirtualMailbox::Unified(role))) => {
             mailbox.role == Some(*role)
@@ -247,7 +251,10 @@ fn jmap_folder(
     mailboxes: &[MailboxSummary],
 ) -> Option<Vec<String>> {
     match folder {
-        None | Some(MailboxSelection::Virtual(VirtualMailbox::Flagged)) => None,
+        None
+        | Some(MailboxSelection::Virtual(VirtualMailbox::Flagged | VirtualMailbox::Reminders)) => {
+            None
+        }
         Some(_) => Some(
             mailboxes
                 .iter()

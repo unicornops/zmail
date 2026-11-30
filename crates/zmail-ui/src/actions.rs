@@ -139,6 +139,12 @@ actions!(
         Snooze,
         /// Bring the selected snoozed conversation back to the Inbox now.
         Unsnooze,
+        /// Ask to be reminded about the selected conversation if no reply
+        /// arrives by a time to pick.
+        RemindIfNoReply,
+        /// Cancel the selected conversation's follow-up reminder, waiting
+        /// or come due.
+        CancelReminder,
         /// Flag or unflag the selected conversation.
         ToggleFlag,
         /// Mark the selected conversation read or unread.
@@ -311,6 +317,14 @@ pub(crate) const ACTIONS_WITHOUT_KEYS: &[(&str, &str)] = &[
     (
         "zmail::Unsnooze",
         "a command of the Snoozed view; the menus and the palette reach it",
+    ),
+    (
+        "zmail::RemindIfNoReply",
+        "the reader, the menus and the palette reach it",
+    ),
+    (
+        "zmail::CancelReminder",
+        "a command of a conversation with a reminder; the menus and the palette reach it",
     ),
     ("zmail::ReplyToMessage", "needs a message argument"),
     ("zmail::RemoveAttachment", "needs an attachment argument"),
