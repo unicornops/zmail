@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.57.0](https://github.com/unicornops/zmail/compare/v0.56.0...v0.57.0) (2026-11-30)
+
+
+### Features
+
+* **outbox:** send later, held in the local outbox until its time ([#615](https://github.com/unicornops/zmail/issues/615)) ([70f2f7f](https://github.com/unicornops/zmail/commit/70f2f7f031109c102072db43acb7a21567e515af))
+
 ## [0.56.0](https://github.com/unicornops/zmail/compare/v0.55.0...v0.56.0) (2026-11-30)
 
 
