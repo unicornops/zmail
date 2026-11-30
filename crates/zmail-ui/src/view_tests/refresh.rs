@@ -20,11 +20,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui::{AppContext as _, TestAppContext, TestDispatcher, VisualTestContext};
-use zmail_core::{AccountSyncSnapshot, MailboxSelection, MailboxSnapshot};
+use gpui::{Action as _, AppContext as _, TestAppContext, TestDispatcher, VisualTestContext};
+use zmail_core::{AccountSyncSnapshot, MailboxSelection, MailboxSnapshot, VirtualMailbox};
 use zmail_test_support::SyntheticMailboxSpec;
 
 use super::{Setup, open_workspace_with, thread_snapshot};
+use crate::actions::ToggleFlag;
+use crate::pane::Pane;
 use crate::{InitialView, ListMode, WorkspaceView};
 
 /// What [`advance_clock_split`] ran on each side.
@@ -151,6 +153,152 @@ fn the_periodic_refresh_reads_the_store_off_the_ui_thread() {
          conversations, {} at 20,000",
         small.background.steps,
         large.background.steps
+    );
+}
+
+/// What a change ran on each side, and the sidebar's Flagged count before
+/// and after it, with the store's.
+struct Change {
+    split: Split,
+    /// The flagged conversation shows flagged in the list and the reader
+    /// before any task ran: in the frame the change was made in.
+    shown_at_once: bool,
+    sidebar_before: usize,
+    sidebar_after: usize,
+    store_after: usize,
+}
+
+/// Opens the window on an Inbox of `conversations` one-message
+/// conversations (one in twenty flagged), opens an unread conversation
+/// that is not flagged, flags it with Toggle Flag, as the key binding
+/// does, and runs what that set off.
+fn flagging_in(conversations: usize) -> Change {
+    let mut cx = TestAppContext::build(TestDispatcher::new(0), None);
+    let spec = SyntheticMailboxSpec {
+        mailbox_count: 1,
+        threads_per_mailbox: conversations,
+        messages_per_thread: 1,
+        average_body_bytes: 200,
+    };
+    let mut snapshot = spec.snapshot(7, 0);
+    snapshot.mailboxes[0].name = "INBOX".to_owned();
+    snapshot.mailboxes[0].role = Some("inbox".to_owned());
+    let (view, cx, harness) = open_workspace_with(
+        &mut cx,
+        Setup::Account,
+        |_| InitialView::Inbox,
+        |store| {
+            let account_id = store.list_accounts().expect("the accounts load")[0].id;
+            store
+                .replace_account_snapshot(account_id, &snapshot)
+                .expect("the mail is stored");
+        },
+    );
+    let store = harness.store.clone();
+    let account_id = store.list_accounts().expect("the accounts load")[0].id;
+    let inbox = store
+        .mailbox_id_by_role(account_id, "inbox")
+        .expect("the mailbox lookup works")
+        .expect("the Inbox exists");
+    view.update(cx, |view, cx| view.select_mailbox(inbox, cx));
+    cx.run_until_parked();
+    let thread = store
+        .list_threads(inbox, 0..60)
+        .expect("the Inbox lists")
+        .into_iter()
+        .find(|thread| thread.unread_count > 0 && !thread.is_flagged)
+        .expect("an unread conversation that is not flagged")
+        .id;
+    view.update(cx, |view, cx| view.select_thread(thread, inbox, cx));
+    view.update_in(cx, |view, window, cx| {
+        view.focus_pane(Pane::MessageList, window, cx)
+    });
+    cx.run_until_parked();
+    let sidebar_flagged = |cx: &mut VisualTestContext| {
+        cx.read_entity(&view, |view, cx| {
+            view.sidebar.read(cx).state().flagged_unread
+        })
+    };
+    let sidebar_before = sidebar_flagged(cx);
+
+    let steps = Arc::new(AtomicU64::new(0));
+    zmail_store::count_vm_steps_on_this_thread(Some(steps.clone()));
+    // The action's handler, the store write and the refresh after it run
+    // here, on the UI thread, before any task. (`dispatch_action` would
+    // run every task, background ones included, on this thread.)
+    let started = Instant::now();
+    cx.update(|window, cx| window.dispatch_action(ToggleFlag.boxed_clone(), cx));
+    let mut split = Split::default();
+    split.foreground.add(started, 0, Some(&steps));
+    // Reading the open conversation here is the read the reader makes
+    // when it next draws (it is cached), so it counts as the frame's.
+    let shown_at_once = view.update(cx, |view, cx| {
+        let listed = view
+            .message_list
+            .read(cx)
+            .cached_row(thread)
+            .is_some_and(|row| row.is_flagged);
+        let read = view
+            .selected_thread_view()
+            .is_some_and(|open| open.id == thread && open.is_flagged);
+        listed && read
+    });
+    let rest = advance_clock_split(Duration::ZERO, cx, Some(&steps));
+    zmail_store::count_vm_steps_on_this_thread(None);
+    split.foreground.time += rest.foreground.time;
+    split.foreground.steps += rest.foreground.steps;
+    split.background = rest.background;
+
+    Change {
+        split,
+        shown_at_once,
+        sidebar_before,
+        sidebar_after: sidebar_flagged(cx),
+        store_after: store
+            .selection_counts(&MailboxSelection::Virtual(VirtualMailbox::Flagged))
+            .expect("Flagged counts")
+            .unread_threads,
+    }
+}
+
+/// A change shows in its own frame, and the sidebar's counts, which read
+/// every flagged conversation (and every reminder), follow from a
+/// background read (#633): what Toggle Flag runs on the UI thread is the
+/// same in an Inbox of 1,000 conversations and one of 20,000, and the
+/// sidebar's Flagged count still moves.
+#[test]
+fn a_change_reads_the_sidebar_counts_off_the_ui_thread() {
+    let small = flagging_in(1_000);
+    let large = flagging_in(20_000);
+    println!(
+        "1,000 conversations: {:?}\n20,000 conversations: {:?}",
+        small.split, large.split
+    );
+    for (size, change) in [("1,000", &small), ("20,000", &large)] {
+        assert!(
+            change.shown_at_once,
+            "at {size} conversations, the list and the reader show the flag at once"
+        );
+        assert_eq!(
+            (change.sidebar_after, change.store_after),
+            (change.sidebar_before + 1, change.sidebar_before + 1),
+            "at {size} conversations, the sidebar counts the newly flagged unread conversation"
+        );
+    }
+    assert!(
+        large.split.foreground.steps <= small.split.foreground.steps * 3 / 2,
+        "the UI thread's part of a change does not grow with the mailbox: {} VM steps at \
+         1,000 conversations, {} at 20,000",
+        small.split.foreground.steps,
+        large.split.foreground.steps
+    );
+    // The measure sees the count: it moved, it did not go.
+    assert!(
+        large.split.background.steps > small.split.background.steps * 5,
+        "the sidebar's counts grow with the mailbox: {} VM steps at 1,000 conversations, \
+         {} at 20,000",
+        small.split.background.steps,
+        large.split.background.steps
     );
 }
 

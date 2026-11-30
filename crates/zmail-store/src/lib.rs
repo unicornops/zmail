@@ -40,6 +40,8 @@ mod auto_replies;
 mod auto_replies_tests;
 mod connection;
 mod encryption;
+#[cfg(test)]
+mod flagged_scale_tests;
 pub mod follow_ups;
 #[cfg(test)]
 mod follow_ups_scale_tests;

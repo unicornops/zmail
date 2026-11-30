@@ -442,6 +442,14 @@ impl MessageListView {
         })
     }
 
+    /// The cached page's row for `thread_id`, as the list draws it.
+    #[cfg(test)]
+    pub(crate) fn cached_row(&self, thread_id: i64) -> Option<&ThreadSummary> {
+        self.page
+            .as_ref()
+            .and_then(|page| page.rows.iter().find(|row| row.id == thread_id))
+    }
+
     /// What a background store refresh should read again for the list.
     pub(crate) fn rows_to_read(&self) -> RowsToRead {
         let page = |page: &Option<RowPage>| {
