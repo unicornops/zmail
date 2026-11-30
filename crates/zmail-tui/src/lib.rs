@@ -101,6 +101,11 @@ pub struct Launch {
     pub keymap: Option<std::path::PathBuf>,
 }
 
+/// The clock the terminal UI runs with.
+pub(crate) fn system_clock() -> app::Clock {
+    Arc::new(zmail_core::time::now_at_fixed_offset)
+}
+
 /// Runs the terminal UI until the user quits.
 pub fn run(launch: Launch) -> Result<()> {
     let (notifier, arrivals) = TerminalNotifier::new();
@@ -118,7 +123,7 @@ pub fn run(launch: Launch) -> Result<()> {
         sync: launch.sync,
         runtime: Some(launch.runtime),
         env: Environment::detect(),
-        clock: Arc::new(zmail_core::time::now_at_fixed_offset),
+        clock: system_clock(),
         hour_cycle: HourCycle::from_env(),
         version: launch.version,
         arrivals: Some(arrivals),

@@ -39,6 +39,7 @@ mod screenshots;
 mod send_later;
 #[cfg(feature = "proton")]
 mod sign_in_again;
+mod snooze;
 mod templates;
 mod triage;
 mod unsubscribe;
