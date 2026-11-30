@@ -10,6 +10,8 @@
 //!
 //! `ZMAIL_PERF_THREADS` sets the Inbox's size (default 100,000; the
 //! synthetic mailboxes of #137 are 10,000, 100,000 and 1,000,000).
+//! `ZMAIL_PERF_REMINDERS` sets a follow-up reminder on that many Inbox
+//! conversations, spread through it (default none; #628 measured 100).
 //! `ZMAIL_PERF_REPORT=<dir>` also writes the tables to
 //! `<dir>/performance.md` and the numbers to `<dir>/performance.json`.
 //! `ZMAIL_PERF_GATE=<factor>` fails the run when a gated median is over
@@ -814,8 +816,10 @@ fn unlock(dir: &Path) -> LocalStore {
 }
 
 /// Creates the store in `dir` with the "Work" account and
-/// [`perf_snapshot`]'s mail, and closes it. Returns the time it took.
-fn seed_store(dir: &Path, total: usize) -> Duration {
+/// [`perf_snapshot`]'s mail, with a follow-up reminder on `reminders`
+/// Inbox conversations spread through it, and closes it. Returns the
+/// time it took.
+fn seed_store(dir: &Path, total: usize, reminders: usize) -> Duration {
     let started = Instant::now();
     let store = unlock(dir);
     let account_id = insert_work_account(&store);
@@ -823,6 +827,34 @@ fn seed_store(dir: &Path, total: usize) -> Duration {
     store
         .replace_account_snapshot(account_id, &snapshot)
         .expect("the mail is stored");
+    if reminders > 0 {
+        let inbox = store
+            .mailbox_id_by_role(account_id, "inbox")
+            .expect("the mailbox lookup works")
+            .expect("the Inbox exists");
+        let reminded = (0..reminders)
+            .filter_map(|index| {
+                let row = index * total / reminders;
+                store
+                    .list_threads(inbox, row..row + 1)
+                    .expect("the Inbox lists")
+                    .first()
+                    .map(|thread| thread.id)
+            })
+            .collect::<Vec<_>>();
+        store
+            .thread_batch(|batch| {
+                reminded.iter().try_for_each(|&thread_id| {
+                    batch.set_follow_up_reminder(
+                        thread_id,
+                        "2099-01-01T08:00:00Z",
+                        "2026-11-30T09:00:00Z",
+                    )
+                })
+            })
+            .expect("the batch runs")
+            .expect("the reminders are set");
+    }
     started.elapsed()
 }
 
@@ -1119,11 +1151,15 @@ fn performance_budgets() {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(100_000);
+    let reminders = std::env::var("ZMAIL_PERF_REMINDERS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
     let dir = PerfDir::new();
-    let seed_time = seed_store(&dir.0, total);
+    let seed_time = seed_store(&dir.0, total, reminders);
     let disk = store_bytes(&dir.0);
     println!(
-        "seeded {total} Inbox threads (+20k Archive) in {seed_time:.1?}; the store is {:.0} MiB on disk",
+        "seeded {total} Inbox threads (+20k Archive, {reminders} with a reminder) in {seed_time:.1?}; the store is {:.0} MiB on disk",
         disk as f64 / 1_048_576.
     );
 

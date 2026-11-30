@@ -57,6 +57,14 @@ ZMAIL_PERF_THREADS=10000 cargo test --release -p zmail-ui --lib performance_budg
 ZMAIL_PERF_THREADS=1000000 cargo test --release -p zmail-ui --lib performance_budgets -- --ignored --nocapture
 ```
 
+`ZMAIL_PERF_REMINDERS` sets a follow-up reminder ("Remind Me If No
+Reply…") on that many Inbox conversations, spread evenly through it, all
+due long after the run (default none). #628 measured 100:
+
+```sh
+ZMAIL_PERF_REMINDERS=100 cargo test --release -p zmail-ui --lib performance_budgets -- --ignored --nocapture
+```
+
 On the machine below, seeding takes about 4 s for 10,000, 14 s for
 100,000 and 3 minutes for 1,000,000, whose store is 5.4 GB on disk (the
 database and its write-ahead log) and whose seeding snapshot takes about
@@ -815,3 +823,47 @@ With `ZMAIL_PERF_GATE=5`, as in CI, all three sizes pass.
   connection waits at most 5 s for the lock (`busy_timeout`): at a
   million, a change made in the window during it would wait and could
   then fail. Not tried, and not investigated here.
+
+## The refresh after a change and the Reminders view (2026-11-30, #628)
+
+#618 (follow-up reminders) made mark read, flag and archive 2.6 times
+slower at 100,000 conversations and almost 5 times slower at a million.
+Every refresh after a change counts the Reminders view, to show or hide
+its row in the sidebar. The view's filter was written to start from the
+reminders, but with plain joins, and no statistics in the store, SQLite
+walked every thread in the store (by `idx_threads_mailbox_remote`) and
+looked each one's reminder up instead: 16 VM steps a conversation, even
+with no reminders at all. The filter now uses `CROSS JOIN`, which holds
+SQLite to the intended order: each reminder, its account's mailboxes,
+then the conversation's copy in each by index. The count takes 71 steps
+with no reminders at any size, and about 100 per reminder. Opening the
+Reminders view read the same way and is fixed with it.
+
+`follow_ups_scale_tests` in `zmail-store` pins this: the count, a list
+page's reminder lookups and the Reminders view's first page, each in a
+1,000 and a 20,000 conversation Inbox, with no reminders and with 100,
+must cost no more than 1.5 times as many VM steps in the large one.
+
+AMD Ryzen 5 3600 (6 cores, 12 threads), Linux dev container, release
+profile, Rust 1.98.1. `main` at 57eb609 (0.59.0, with #618), the same
+with #618 reverted, and this change; one run each, one after another,
+container load average 1–6. Medians, in ms (Toggle Read / Toggle Flag /
+Archive):
+
+| Build | 100,000 | 1,000,000 |
+|---|---|---|
+| `main` with #618 reverted | 16.5 / 16.1 / 17.6 | 112.0 / 110.9 / 113.0 |
+| `main` (57eb609) | 45.1 / 44.5 / 45.8 | 540.4 / 539.8 / 541.3 |
+| This change | 17.4 / 16.7 / 17.6 | 111.2 / 110.1 / 112.2 |
+| This change, 100 reminders (`ZMAIL_PERF_REMINDERS=100`) | 17.2 / 16.9 / 18.3 | 111.3 / 110.8 / 112.3 |
+
+The workspace's periodic refresh (every 5 s) reads the same count, so
+the slowest scroll frame at a million conversations, most likely the
+frame a refresh lands in, grew with #618 too: 706 ms with no sync and
+925 ms while a sync wrote, against 284 and 349 ms with #618 reverted.
+This change brings it back to 292 and 384 ms (282 and 388 ms with 100
+reminders). Every other measurement is within the noise noted above.
+
+Mark read, flag and archive at a million conversations are back where
+they were before #618, so still just over the 100 ms budget, as
+[What misses](#what-misses) above says.
