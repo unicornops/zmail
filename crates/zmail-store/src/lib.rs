@@ -41,6 +41,8 @@ mod auto_replies_tests;
 mod connection;
 mod encryption;
 pub mod follow_ups;
+#[cfg(test)]
+mod follow_ups_scale_tests;
 mod identities;
 mod key_trust;
 mod list_anchors;
