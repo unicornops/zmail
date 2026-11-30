@@ -1225,6 +1225,36 @@ fn a_refused_token_marks_the_oauth_client_and_can_be_saved_anyway(cx: &mut TestA
     );
 }
 
+/// Microsoft 365 refuses a token for sending while SMTP AUTH is turned
+/// off for the organisation, as it is for new tenants: the banner names
+/// that before what else to check.
+#[gpui::test]
+fn a_token_refused_for_sending_on_microsoft_365_names_smtp_auth(cx: &mut TestAppContext) {
+    let (view, cx, harness) = open_workspace(cx, Setup::NoAccount);
+    let check = fake_sign_in_check(cx);
+    check.fail(CheckPart::Outgoing, true);
+    let browser = fake_browser(cx);
+    let setup = microsoft_filled(&view, cx);
+    click("account-setup-continue", cx);
+    assert!(browser.approve("token-1", cx));
+
+    assert_eq!(check.parts(), [CheckPart::Incoming, CheckPart::Outgoing]);
+    assert!(drawn("account-setup-check-failed".into(), cx));
+    assert!(harness.store.list_accounts().expect("accounts").is_empty());
+    let (title, text) = cx
+        .read_entity(&setup, |setup, _| setup.check_failure_text())
+        .expect("the banner");
+    assert_eq!(title, "The server refused the sign-in");
+    assert!(
+        text.starts_with(
+            "The browser sign-in finished, but the mail server refused its token. Microsoft 365"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("SMTP AUTH"), "{text}");
+    assert!(text.ends_with("save it anyway."), "{text}");
+}
+
 #[gpui::test]
 fn save_anyway_with_a_changed_client_signs_in_again_first(cx: &mut TestAppContext) {
     let (view, cx, harness) = open_workspace(cx, Setup::NoAccount);

@@ -777,6 +777,52 @@ impl AccountSetupView {
         })
     }
 
+    /// The failed sign-in test's banner: its title and text, with what the
+    /// provider needs (`CheckFailure::provider_help`) before what to do
+    /// next.
+    pub(crate) fn check_failure_text(&self) -> Option<(&'static str, String)> {
+        let failure = self.check_failure.as_ref()?;
+        let help = self
+            .check_help
+            .map(|help| format!("{help} "))
+            .unwrap_or_default();
+        if self.editing.is_some() {
+            return Some(if failure.refused {
+                (
+                    "The server refused the sign-in",
+                    format!(
+                        "{} {help}Correct the password or the user name and try again.",
+                        zmail_setup::servers::NOTHING_CHANGED
+                    ),
+                )
+            } else {
+                (
+                    "Zmail couldn't reach the server",
+                    format!(
+                        "{} Check the server marked above and try again.",
+                        zmail_setup::servers::NOTHING_CHANGED
+                    ),
+                )
+            });
+        }
+        Some(match (failure.refused, self.form.use_oauth) {
+            (true, false) => (
+                "The server refused the sign-in",
+                format!(
+                    "{help}Correct the password (or the user name) and try again. To set the account up now and sign in later, save it anyway."
+                ),
+            ),
+            (true, true) => (
+                "The server refused the sign-in",
+                "The browser sign-in finished, but the mail server refused its token. Check the OAuth client and its scopes, and that the account allows IMAP and SMTP (or JMAP) sign-in, then try again. To set the account up now and sign in later, save it anyway.".to_owned(),
+            ),
+            (false, _) => (
+                "Zmail couldn't reach the server",
+                "Check the server marked above and try again. If you're offline or the server is down, save the account anyway: it syncs once the server answers.".to_owned(),
+            ),
+        })
+    }
+
     /// The browser sign-in's wait, the sign-in test's progress, or why
     /// either failed, with Save anyway after a failed test.
     fn render_check_status(&self, colors: &UiColors, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -852,32 +898,10 @@ impl AccountSetupView {
                     .into_any_element(),
             );
         }
-        let failure = self.check_failure.as_ref()?;
-        // What the provider needs, before what to do next.
-        let help = self
-            .check_help
-            .map(|help| format!("{help} "))
-            .unwrap_or_default();
+        let (title, text) = self.check_failure_text()?;
         if self.editing.is_some() {
             // Nothing was saved, and there is no Save anyway: the account
             // keeps the settings it has.
-            let (title, text) = if failure.refused {
-                (
-                    "The server refused the sign-in",
-                    format!(
-                        "{} {help}Correct the password or the user name and try again.",
-                        zmail_setup::servers::NOTHING_CHANGED
-                    ),
-                )
-            } else {
-                (
-                    "Zmail couldn't reach the server",
-                    format!(
-                        "{} Check the server marked above and try again.",
-                        zmail_setup::servers::NOTHING_CHANGED
-                    ),
-                )
-            };
             return Some(
                 div()
                     .debug_selector(|| "account-setup-check-failed".into())
@@ -889,22 +913,6 @@ impl AccountSetupView {
                     .into_any_element(),
             );
         }
-        let (title, text) = match (failure.refused, self.form.use_oauth) {
-            (true, false) => (
-                "The server refused the sign-in",
-                format!(
-                    "{help}Correct the password (or the user name) and try again. To set the account up now and sign in later, save it anyway."
-                ),
-            ),
-            (true, true) => (
-                "The server refused the sign-in",
-                "The browser sign-in finished, but the mail server refused its token. Check the OAuth client and its scopes, and that the account allows IMAP and SMTP (or JMAP) sign-in, then try again. To set the account up now and sign in later, save it anyway.".to_owned(),
-            ),
-            (false, _) => (
-                "Zmail couldn't reach the server",
-                "Check the server marked above and try again. If you're offline or the server is down, save the account anyway: it syncs once the server answers.".to_owned(),
-            ),
-        };
         Some(
             Banner::new("account-setup-check-failed", text)
                 .tone(BannerTone::Caution)

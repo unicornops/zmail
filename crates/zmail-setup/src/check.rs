@@ -444,4 +444,44 @@ mod tests {
         );
         assert_eq!(failure(true).provider_help(&outlook, None), None);
     }
+
+    /// Microsoft 365 refuses an OAuth2 token for sending while SMTP AUTH
+    /// is turned off for the organisation or the mailbox, which is the
+    /// default for new tenants: the help names it.
+    #[test]
+    fn a_refused_token_for_sending_on_microsoft_365_names_smtp_auth() {
+        let outgoing = CheckFailure {
+            part: CheckPart::Outgoing,
+            server: "smtp.office365.com:587".to_owned(),
+            message: "535 5.7.139 Authentication unsuccessful, SmtpClientAuthentication is disabled for the Tenant.".to_owned(),
+            refused: true,
+        };
+        let outlook = account_on(
+            "outlook.office365.com",
+            "jane@example.com",
+            AuthKind::OAuth2,
+        );
+        let help = outgoing
+            .provider_help(&outlook, None)
+            .expect("Microsoft's help");
+        assert!(help.contains("SMTP AUTH"), "{help}");
+        assert!(help.starts_with("Microsoft 365"), "{help}");
+        // By the provider chosen in the form, too.
+        let own_domain = account_on("mail.example.test", "jane@example.test", AuthKind::OAuth2);
+        assert_eq!(
+            outgoing.provider_help(&own_domain, Some(Provider::Microsoft365)),
+            Some(help)
+        );
+        // Not for another provider's refused token.
+        let gmail = account_on("imap.gmail.com", "jane@gmail.com", AuthKind::OAuth2);
+        assert_eq!(outgoing.provider_help(&gmail, None), None);
+        // The summary comes first, then the help.
+        assert!(
+            outgoing
+                .summary_with_help(&outlook, None)
+                .ends_with(&format!(". {help}")),
+            "{}",
+            outgoing.summary_with_help(&outlook, None)
+        );
+    }
 }

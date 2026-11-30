@@ -971,8 +971,13 @@ fn the_outbox_shows_queued_failed_and_refused_messages() {
             .position(|row| row.subject == subject)
             .expect("listed")
     };
-    // A refused message waits for a sign-in: no retry here.
+    // A refused message waits for a sign-in, which Setup → Accounts here
+    // does: no retry here.
     app.outbox_cursor = row(&app, "Refused");
+    assert_eq!(
+        app.outbox[app.outbox_cursor].status,
+        "Sign in again to send (Setup \u{2192} Accounts)"
+    );
     keys(&mut app, "r");
     assert!(
         status(&app).contains("nothing to retry"),
@@ -1016,6 +1021,57 @@ fn the_outbox_shows_queued_failed_and_refused_messages() {
     assert_eq!(job(waiting), None);
     assert!(status(&app).starts_with("Taken back"));
     assert_eq!(app.postponed_drafts().len(), 1);
+}
+
+/// When the store refuses a change because of the state a message has
+/// reached behind the screen's back, the status line says so in plain
+/// words, as the window does, not with the store's ids and states.
+#[test]
+fn store_refusals_read_as_plain_sentences() {
+    let store = seeded_store();
+    let (work, _) = accounts(&store);
+    let identity = store.list_identities(work).expect("identities")[0].id;
+    let draft_id = store
+        .create_draft(&zmail_core::NewDraft {
+            account_id: work,
+            identity_id: identity,
+            to: vec!["ada@example.com".to_owned()],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "Raced".to_owned(),
+            body: "Body".to_owned(),
+            threading: Default::default(),
+        })
+        .expect("draft");
+    let mut app = app_with(store.clone(), environment());
+
+    // Deleting a postponed message another Zmail has just queued.
+    let job_id = store.queue_draft(draft_id).expect("queued");
+    app.delete_draft(draft_id);
+    assert_eq!(
+        status(&app),
+        "This message is already in the Outbox, so it can't be changed"
+    );
+
+    // Retrying a failed message another Zmail has just started sending.
+    while store.claim_due_outbox_job(None).expect("claim").is_some() {}
+    store
+        .record_outbox_failure(job_id, "550 mailbox unavailable")
+        .expect("failure");
+    keys(&mut app, "t");
+    app.outbox_cursor = app
+        .outbox
+        .iter()
+        .position(|row| row.job.id == job_id)
+        .expect("listed");
+    assert!(app.outbox[app.outbox_cursor].can_retry);
+    store.retry_outbox_job(job_id).expect("requeued elsewhere");
+    while store.claim_due_outbox_job(None).expect("claim").is_some() {}
+    keys(&mut app, "r");
+    assert_eq!(
+        status(&app),
+        "This message is sending now, so there is nothing to retry"
+    );
 }
 
 /// Set in the child process that
