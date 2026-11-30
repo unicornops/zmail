@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.60.4](https://github.com/unicornops/zmail/compare/v0.60.3...v0.60.4) (2026-11-30)
+
+
+### Bug Fixes
+
+* **deps:** move GPUI to the last head of Zed PR #62379 ([#634](https://github.com/unicornops/zmail/issues/634)) ([e2776a8](https://github.com/unicornops/zmail/commit/e2776a8d30aff73b1baa83dd51479b1c10a35579))
+
 ## [0.60.3](https://github.com/unicornops/zmail/compare/v0.60.2...v0.60.3) (2026-11-30)
 
 
