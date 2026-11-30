@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.56.0](https://github.com/unicornops/zmail/compare/v0.55.0...v0.56.0) (2026-11-30)
+
+
+### Features
+
+* **snooze:** snooze conversations into a Snoozed folder, back to the Inbox unread ([#613](https://github.com/unicornops/zmail/issues/613)) ([cf10582](https://github.com/unicornops/zmail/commit/cf105827080df1eeed6e1c39cd7144ade029b47d))
+
 ## [0.55.0](https://github.com/unicornops/zmail/compare/v0.54.0...v0.55.0) (2026-11-30)
 
 
