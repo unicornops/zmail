@@ -330,8 +330,20 @@ impl OAuth2Client {
         AuthorizationRequest { url, state, pkce }
     }
 
+    /// Binds the loopback listener the provider's redirect comes back to:
+    /// `127.0.0.1` on [`Self::redirect_port`]. Bind it before the browser
+    /// is opened, then wait on it with [`Self::listen_for_redirect_on`],
+    /// so a redirect can never arrive before Zmail listens, and a port
+    /// already taken is said before the user signs in for nothing.
+    pub fn bind_redirect_listener(&self) -> Result<TcpListener> {
+        TcpListener::bind(("127.0.0.1", self.redirect_port))
+            .with_context(|| format!("failed to bind the redirect port {}", self.redirect_port))
+    }
+
     /// Waits for the provider redirect on the loopback port and returns the
-    /// authorization code after validating the echoed state.
+    /// authorization code after validating the echoed state. Binds the
+    /// port first; [`Self::listen_for_redirect_on`] takes one bound
+    /// already.
     pub fn listen_for_redirect(&self, expected_state: &str, timeout: Duration) -> Result<String> {
         self.listen_for_redirect_until(expected_state, timeout, || false)
     }
@@ -345,7 +357,29 @@ impl OAuth2Client {
         timeout: Duration,
         cancelled: impl Fn() -> bool,
     ) -> Result<String> {
-        self.listen(expected_state, timeout, CALLBACK_READ_TIMEOUT, cancelled)
+        let listener = self.bind_redirect_listener()?;
+        self.listen_for_redirect_on(listener, expected_state, timeout, cancelled)
+    }
+
+    /// [`Self::listen_for_redirect_until`] on `listener`, which the caller
+    /// has bound already ([`Self::bind_redirect_listener`], or in a test
+    /// any loopback listener on the client's redirect port). A redirect
+    /// that reached it before the wait began is waiting in its backlog
+    /// and is answered first. The listener is closed when the wait ends.
+    pub fn listen_for_redirect_on(
+        &self,
+        listener: TcpListener,
+        expected_state: &str,
+        timeout: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<String> {
+        self.listen(
+            listener,
+            expected_state,
+            timeout,
+            CALLBACK_READ_TIMEOUT,
+            cancelled,
+        )
     }
 
     /// The loopback listener. Only the provider's redirect, to the
@@ -355,21 +389,23 @@ impl OAuth2Client {
     /// sends nothing within `read_timeout`) gets a 400 and the wait goes
     /// on, until the real redirect or the deadline. A connection already
     /// waiting when the deadline passes is still taken and answered, so a
-    /// redirect that arrived in time is never dropped unanswered.
+    /// redirect that arrived in time is never dropped unanswered, but only
+    /// [`MAX_LATE_CONNECTIONS`] of them: a stream of connections cannot
+    /// keep the listener open past its deadline (#649).
     fn listen(
         &self,
+        listener: TcpListener,
         expected_state: &str,
         timeout: Duration,
         read_timeout: Duration,
         cancelled: impl Fn() -> bool,
     ) -> Result<String> {
-        let listener = TcpListener::bind(("127.0.0.1", self.redirect_port))
-            .with_context(|| format!("failed to bind the redirect port {}", self.redirect_port))?;
         listener
             .set_nonblocking(true)
             .context("failed to prepare the redirect listener")?;
 
         let deadline = std::time::Instant::now() + timeout;
+        let mut late = 0;
         loop {
             if cancelled() {
                 bail!("the sign-in was cancelled");
@@ -377,11 +413,20 @@ impl OAuth2Client {
             // The deadline is only looked at when nothing is waiting: a
             // connection in the backlog arrived before it.
             match listener.accept() {
-                Ok((stream, _)) => match capture_redirect(stream, expected_state, read_timeout) {
-                    Callback::Code(code) => return Ok(code),
-                    Callback::Failed(error) => return Err(error),
-                    Callback::Ignored => {}
-                },
+                Ok((stream, _)) => {
+                    let after_deadline = std::time::Instant::now() >= deadline;
+                    match capture_redirect(stream, expected_state, read_timeout) {
+                        Callback::Code(code) => return Ok(code),
+                        Callback::Failed(error) => return Err(error),
+                        Callback::Ignored => {}
+                    }
+                    if after_deadline {
+                        late += 1;
+                        if late >= MAX_LATE_CONNECTIONS {
+                            bail!("timed out waiting for the OAuth2 redirect");
+                        }
+                    }
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     let now = std::time::Instant::now();
                     if now >= deadline {
@@ -414,13 +459,21 @@ impl OAuth2Client {
         // The CLI's custom client reaches here without the setup form's
         // checks; the token endpoint is checked on every request.
         check_endpoint(&self.authorization_endpoint)?;
+        // Listening before the browser opens, so its redirect always finds
+        // the port open.
+        let listener = self.bind_redirect_listener()?;
         let request = self.authorization_request();
         println!(
             "Open this URL in a browser to authorize Zmail:\n{}\n",
             request.url
         );
         open_browser(&request.url);
-        let code = self.listen_for_redirect(&request.state, Duration::from_secs(300))?;
+        let code = self.listen_for_redirect_on(
+            listener,
+            &request.state,
+            Duration::from_secs(300),
+            || false,
+        )?;
         self.exchange_code(&code, &request.pkce)
     }
 
@@ -442,6 +495,12 @@ impl OAuth2Client {
 /// How long one connection to the redirect listener may take to send its
 /// request.
 const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How many connections, one after another, the redirect listener still
+/// takes once its deadline has passed: enough for a redirect that arrived
+/// in time behind a few stray requests, few enough that a stream of
+/// connections keeps it open at most this many read timeouts longer.
+const MAX_LATE_CONNECTIONS: usize = 8;
 
 /// The path of the loopback redirect URI.
 const CALLBACK_PATH: &str = "/callback";
@@ -872,18 +931,13 @@ mod tests {
             .port()
     }
 
-    /// Connects with retries so a spawned listener has time to bind.
-    fn connect_with_retry(port: u16) -> std::net::TcpStream {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            match std::net::TcpStream::connect(("127.0.0.1", port)) {
-                Ok(stream) => return stream,
-                Err(_) if std::time::Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(25));
-                }
-                Err(error) => panic!("the receiver never accepted: {error}"),
-            }
-        }
+    /// A redirect listener bound before anything connects (#649), and the
+    /// port it is on: a test can connect at once, with no retries, and no
+    /// other process can take the port between finding and binding it.
+    fn bound() -> (TcpListener, u16) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a listener should bind");
+        let port = listener.local_addr().expect("its address").port();
+        (listener, port)
     }
 
     #[test]
@@ -938,11 +992,13 @@ mod tests {
 
     #[test]
     fn redirect_capture_returns_the_code_and_validates_state() {
-        let port = free_port();
+        let (bound, port) = bound();
         let client = client(port);
         let state = "known-state".to_owned();
         let expected_state = state.clone();
-        let listener = thread::spawn(move || client.listen_for_redirect(&expected_state, WAIT));
+        let listener = thread::spawn(move || {
+            client.listen_for_redirect_on(bound, &expected_state, WAIT, || false)
+        });
 
         let answer = send_to_listener(
             port,
@@ -969,28 +1025,17 @@ mod tests {
         answer
     }
 
-    /// Connects (waiting for the listener to bind) and sends `request`.
-    fn connect_and_send(port: u16, request: &str) -> std::net::TcpStream {
-        let mut stream = connect_with_retry(port);
-        stream
-            .set_read_timeout(Some(WAIT))
-            .expect("the read timeout should set");
-        stream
-            .write_all(request.as_bytes())
-            .expect("the request should send");
-        stream
-    }
-
     /// Sends `request` to the redirect listener and returns its answer.
     fn send_to_listener(port: u16, request: &str) -> String {
-        read_answer(connect_and_send(port, request))
+        read_answer(queue_request(port, request))
     }
 
     #[test]
     fn a_mismatched_state_is_refused_and_the_wait_goes_on() {
-        let port = free_port();
+        let (bound, port) = bound();
         let client = client(port);
-        let listener = thread::spawn(move || client.listen_for_redirect("expected", WAIT));
+        let listener =
+            thread::spawn(move || client.listen_for_redirect_on(bound, "expected", WAIT, || false));
 
         let forged = send_to_listener(
             port,
@@ -1016,12 +1061,12 @@ mod tests {
 
     #[test]
     fn stray_requests_do_not_end_the_sign_in() {
-        let port = free_port();
+        let (bound, port) = bound();
         let client = client(port);
         // Each request is written as soon as its connection opens, long
         // before this read timeout; only the silent connection meets it.
         let listener = thread::spawn(move || {
-            client.listen("expected", WAIT, Duration::from_secs(2), || false)
+            client.listen(bound, "expected", WAIT, Duration::from_secs(2), || false)
         });
 
         // Another page, as a web page's <img src> or a favicon would ask.
@@ -1040,8 +1085,8 @@ mod tests {
         // A connection that sends nothing, with the real redirect queued
         // behind it: the listener gives up on the silent one when its read
         // times out, answers it, and goes on to the redirect.
-        let silent = connect_and_send(port, "");
-        let real = connect_and_send(
+        let silent = queue_request(port, "");
+        let real = queue_request(
             port,
             "GET /callback?code=auth-code-3&state=expected HTTP/1.1\r\n\r\n",
         );
@@ -1072,24 +1117,16 @@ mod tests {
 
     #[test]
     fn only_stray_requests_end_at_the_deadline() {
-        let port = free_port();
+        let (bound, port) = bound();
         let client = client(port);
         let timeout = Duration::from_millis(500);
-        let queued = std::cell::RefCell::new(None);
+        // The listener is bound, so the forged redirect is queued however
+        // slow the machine is.
+        let queued = queue_request(port, "GET /callback?state=attacker HTTP/1.1\r\n\r\n");
         let started = std::time::Instant::now();
-        // The cancel check runs on the listener's thread once it is bound,
-        // so the forged redirect is queued however slow the machine is.
-        let result = client.listen("expected", timeout, WAIT, || {
-            if queued.borrow().is_none() {
-                queued.replace(Some(queue_request(
-                    port,
-                    "GET /callback?state=attacker HTTP/1.1\r\n\r\n",
-                )));
-            }
-            false
-        });
+        let result = client.listen(bound, "expected", timeout, WAIT, || false);
         let elapsed = started.elapsed();
-        let answer = read_answer(queued.into_inner().expect("the request was queued"));
+        let answer = read_answer(queued);
         assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
         let error = result.expect_err("no real redirect came");
         assert!(format!("{error:#}").contains("timed out"), "{error:#}");
@@ -1101,25 +1138,16 @@ mod tests {
 
     #[test]
     fn a_redirect_waiting_at_the_deadline_is_still_answered() {
-        let port = free_port();
+        let (bound, port) = bound();
         let client = client(port);
-        let timeout = Duration::from_millis(100);
-        let queued = std::cell::RefCell::new(None);
-        // The cancel check runs on the listener's thread before each poll:
-        // the first one queues the real redirect and then sleeps past the
-        // deadline, so the listener next looks at the clock with the
-        // redirect already waiting in its backlog.
-        let result = client.listen("expected", timeout, WAIT, || {
-            if queued.borrow().is_none() {
-                queued.replace(Some(queue_request(
-                    port,
-                    "GET /callback?code=auth-code-4&state=expected HTTP/1.1\r\n\r\n",
-                )));
-                thread::sleep(timeout * 2);
-            }
-            false
-        });
-        let answer = read_answer(queued.into_inner().expect("the redirect was queued"));
+        // The real redirect is waiting in the backlog when the listener
+        // first looks, and the deadline has already passed.
+        let queued = queue_request(
+            port,
+            "GET /callback?code=auth-code-4&state=expected HTTP/1.1\r\n\r\n",
+        );
+        let result = client.listen(bound, "expected", Duration::ZERO, WAIT, || false);
+        let answer = read_answer(queued);
         assert!(
             answer.starts_with("HTTP/1.1 200"),
             "a redirect that arrived in time is answered: {answer}"
@@ -1180,40 +1208,34 @@ mod tests {
     #[test]
     fn connections_after_the_deadline_are_capped() {
         const QUEUED: usize = 24;
-        let port = free_port();
+        let (bound, port) = bound();
         let client = client(port);
-        let queued = std::cell::RefCell::new(Vec::new());
-        // The cancel check runs on the listener's thread once it is bound:
-        // the first one queues every connection, all past the deadline.
-        let result = client.listen_for_redirect_until("expected", Duration::ZERO, || {
-            if queued.borrow().is_empty() {
-                for _ in 0..QUEUED {
-                    queued
-                        .borrow_mut()
-                        .push(queue_request(port, "GET /favicon.ico HTTP/1.1\r\n\r\n"));
-                }
-            }
-            false
-        });
+        // Every connection is waiting before the wait starts, and all of
+        // them are taken after the deadline.
+        let queued: Vec<_> = (0..QUEUED)
+            .map(|_| queue_request(port, "GET /favicon.ico HTTP/1.1\r\n\r\n"))
+            .collect();
+        let result = client.listen_for_redirect_on(bound, "expected", Duration::ZERO, || false);
         let error = result.expect_err("no real redirect came");
         assert!(format!("{error:#}").contains("timed out"), "{error:#}");
         let answered = queued
-            .into_inner()
             .into_iter()
             .map(read_answer)
             .filter(|answer| answer.starts_with("HTTP/1.1 400"))
             .count();
-        assert!(
-            (1..=8).contains(&answered),
-            "at most 8 connections are taken after the deadline, not {answered}"
+        assert_eq!(
+            answered,
+            super::MAX_LATE_CONNECTIONS,
+            "only so many connections are taken after the deadline"
         );
     }
 
     #[test]
     fn a_provider_refusal_is_reported_as_what_it_is() {
-        let port = free_port();
+        let (bound, port) = bound();
         let client = client(port);
-        let listener = thread::spawn(move || client.listen_for_redirect("expected", WAIT));
+        let listener =
+            thread::spawn(move || client.listen_for_redirect_on(bound, "expected", WAIT, || false));
         let page = send_to_listener(
             port,
             "GET /callback?error=access_denied&error_description=The+user+said+no&state=expected HTTP/1.1\r\n\r\n",

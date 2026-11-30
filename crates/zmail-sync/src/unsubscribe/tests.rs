@@ -423,6 +423,33 @@ async fn through_a_proxy_a_name_found_on_the_local_network_is_still_refused() {
     );
 }
 
+/// The client's resolver never looks the list's name up (so a direct
+/// connection goes only to the checked addresses, and a name this
+/// computer could not look up is never reached directly), but does look
+/// up a proxy's name.
+#[tokio::test]
+async fn the_client_looks_up_a_proxy_but_never_the_list() {
+    use std::str::FromStr as _;
+
+    use reqwest::dns::Resolve as _;
+
+    let resolver = ProxyLookupsOnly {
+        target: Some("list.example.test".to_owned()),
+    };
+    let name = |text: &str| reqwest::dns::Name::from_str(text).expect("a name");
+    assert!(resolver.resolve(name("List.Example.Test")).await.is_err());
+    let proxy: Vec<SocketAddr> = resolver
+        .resolve(name("localhost"))
+        .await
+        .expect("a proxy's name is looked up")
+        .collect();
+    assert!(
+        proxy.iter().all(|address| address.ip().is_loopback()),
+        "{proxy:?}"
+    );
+    assert!(!proxy.is_empty());
+}
+
 #[test]
 fn the_app_checks_every_address_it_connects_to() {
     let options = OneClickOptions::default();
