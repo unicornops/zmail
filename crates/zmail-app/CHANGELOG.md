@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.60.1](https://github.com/unicornops/zmail/compare/v0.60.0...v0.60.1) (2026-11-30)
+
+
+### Performance Improvements
+
+* **store:** the sync write after an Archive no longer rebuilds the address history ([#627](https://github.com/unicornops/zmail/issues/627)) ([3888a5a](https://github.com/unicornops/zmail/commit/3888a5a84506b8d847756f714373055e28dbd2d8))
+
 ## [0.60.0](https://github.com/unicornops/zmail/compare/v0.59.0...v0.60.0) (2026-11-30)
 
 
