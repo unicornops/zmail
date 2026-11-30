@@ -12,6 +12,16 @@ Proton account's older mail written into mirrors of 10,000, 100,000 and
 phase by phase, and prints Markdown tables. Its numbers and what they
 showed (#478) are in [`docs/performance.md`](../docs/performance.md).
 
+A third, `cargo bench -p zmail-store --bench search_index`
+(`crates/zmail-store/benches/search_index.rs`), times live search's
+store reads query by query in a 100,000-conversation Inbox (with
+`ZMAIL_SEARCH_BENCH_SIZES=100000,1000000`, a million too) before and
+after the search index's prefix indexes (#250), and what their
+background rebuild costs: its time, duty cycle and steps, the index's
+and the store's size, and the latency of an action, a sync write and a
+scroll while it runs. Its numbers are in
+[`docs/performance.md`](../docs/performance.md) too.
+
 ## What is measured
 
 - `snapshot_first_apply` — applying a snapshot to a fresh store (the
