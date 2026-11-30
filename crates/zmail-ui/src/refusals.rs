@@ -2,10 +2,7 @@
 //! outbox message: a plain sentence, not the store's internal text (which
 //! names the draft or job by id, for logs and the command line).
 
-use zmail_core::{DraftState, OutboxJobState};
 use zmail_store::Refusal;
-
-use crate::compose::send_checks;
 
 /// `error` as the window shows it: a store [`Refusal`] in plain words,
 /// anything else as it reads.
@@ -19,50 +16,15 @@ pub(crate) fn plain_error_in_full(error: &anyhow::Error) -> String {
 }
 
 /// The plain sentence for `error` if it is (or wraps) a store
-/// [`Refusal`].
+/// [`Refusal`]. The terminal UI says the same ([`Refusal::sentence`]).
 fn refusal_sentence(error: &anyhow::Error) -> Option<&'static str> {
-    error.downcast_ref::<Refusal>().copied().map(sentence)
+    Refusal::of(error).map(Refusal::sentence)
 }
 
 /// What Send's banner says when the store refuses to save or queue the
-/// draft as Send found it: a draft that is not editable any more is one
-/// that has been queued or sent behind the window's back.
+/// draft as Send found it ([`Refusal::send_sentence`]).
 pub(crate) fn send_refusal(error: &anyhow::Error) -> Option<&'static str> {
-    match error.downcast_ref::<Refusal>().copied()? {
-        Refusal::DraftNotEditable {
-            state: DraftState::Queued | DraftState::Sending,
-        } => Some(send_checks::ALREADY_QUEUED),
-        Refusal::DraftNotEditable {
-            state: DraftState::Sent,
-        } => Some(send_checks::ALREADY_SENT),
-        refusal => Some(sentence(refusal)),
-    }
-}
-
-/// The plain sentence for a refusal.
-fn sentence(refusal: Refusal) -> &'static str {
-    match refusal {
-        Refusal::DraftAlreadyQueued { .. } => send_checks::ALREADY_QUEUED,
-        Refusal::DraftAlreadySent { .. } => send_checks::ALREADY_SENT,
-        Refusal::DraftHasNoRecipients { .. } => send_checks::NO_RECIPIENTS,
-        Refusal::DraftNotEditable { state } => match state {
-            DraftState::Queued | DraftState::Sending => {
-                "This message is already in the Outbox, so it can't be changed."
-            }
-            DraftState::Sent => "This message has already been sent, so it can't be changed.",
-            DraftState::Editing | DraftState::Failed => "This message can't be changed now.",
-        },
-        Refusal::SendTimePassed { .. } => zmail_core::snooze::CustomTimeError::InThePast.message(),
-        Refusal::JobNotRetryable { state, .. } => match state {
-            OutboxJobState::Sending => "This message is sending now, so there is nothing to retry.",
-            OutboxJobState::Sent => {
-                "This message has already been sent, so there is nothing to retry."
-            }
-            OutboxJobState::Queued | OutboxJobState::Retrying | OutboxJobState::Failed => {
-                "This message can't be sent again now."
-            }
-        },
-    }
+    Refusal::of(error).map(Refusal::send_sentence)
 }
 
 #[cfg(test)]

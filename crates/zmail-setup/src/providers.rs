@@ -13,6 +13,12 @@ use crate::google;
 /// password is refused.
 pub const OAUTH_ONLY_HELP: &str = "Microsoft 365 doesn't accept passwords from mail apps. Sign in with OAuth2 instead, with an OAuth client ID from your organisation.";
 
+/// What Microsoft 365 says when it refuses an OAuth2 token for sending.
+/// SMTP AUTH is turned off for new tenants, and an administrator can turn
+/// it off for the organisation or one mailbox; the mail server then
+/// refuses every app's token, whatever its scopes.
+pub const SMTP_AUTH_HELP: &str = "Microsoft 365 refuses sending when SMTP AUTH is turned off for your organisation or this mailbox, as it is for new tenants. Ask your administrator to turn on Authenticated SMTP for the mailbox.";
+
 /// Where to learn how to make an app password, for a provider that needs
 /// one: what to say, and the provider's help page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

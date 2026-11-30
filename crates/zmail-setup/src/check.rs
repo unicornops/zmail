@@ -62,8 +62,9 @@ impl CheckFailure {
     /// What the provider needs, when a refused sign-in is likely to be
     /// that: Google, iCloud and Fastmail refuse the account's own password
     /// and need an app password; Microsoft 365 refuses passwords and needs
-    /// OAuth2. `provider` is the one chosen in the form, if any; otherwise
-    /// it is read from the account's servers and address
+    /// OAuth2, and refuses an OAuth2 token for sending while SMTP AUTH is
+    /// turned off. `provider` is the one chosen in the form, if any;
+    /// otherwise it is read from the account's servers and address
     /// ([`providers::provider_for_account`]). Every frontend shows it under
     /// [`Self::summary`].
     pub fn provider_help(
@@ -71,10 +72,19 @@ impl CheckFailure {
         account: &NewAccount,
         provider: Option<Provider>,
     ) -> Option<&'static str> {
-        if !self.refused || account.auth != AuthKind::Password {
+        if !self.refused {
             return None;
         }
-        let provider = provider.or_else(|| providers::provider_for_account(account))?;
+        let provider = || provider.or_else(|| providers::provider_for_account(account));
+        if account.auth == AuthKind::OAuth2 {
+            return (self.part == CheckPart::Outgoing
+                && provider().is_some_and(Provider::needs_oauth2))
+            .then_some(providers::SMTP_AUTH_HELP);
+        }
+        if account.auth != AuthKind::Password {
+            return None;
+        }
+        let provider = provider()?;
         if provider.needs_oauth2() {
             return Some(providers::OAUTH_ONLY_HELP);
         }

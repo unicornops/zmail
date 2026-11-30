@@ -26,7 +26,7 @@ use zmail_core::{
 };
 use zmail_notify::NewMailBatch;
 use zmail_security::{SecretStore, terminal::sanitize_line};
-use zmail_store::LocalStore;
+use zmail_store::{LocalStore, Refusal};
 use zmail_sync::{SYNCS_ELSEWHERE, SyncService};
 
 use crate::{
@@ -1176,9 +1176,22 @@ impl App {
     }
 
     /// Shows what went wrong on the status line, filtered (it may quote a
-    /// server).
+    /// server). A store refusal is said in the window's plain sentence
+    /// instead of the store's text, which names ids and states.
     pub(crate) fn report(&mut self, error: anyhow::Error) {
-        self.status = Some(sanitize_line(&format!("{error:#}")));
+        self.status = Some(match Refusal::of(&error) {
+            Some(refusal) => status_sentence(refusal.sentence()),
+            None => sanitize_line(&format!("{error:#}")),
+        });
+    }
+
+    /// [`Self::report`] for what Send hit: a draft that can't be changed
+    /// any more has been queued or sent already, and says so.
+    pub(crate) fn report_send(&mut self, error: anyhow::Error) {
+        match Refusal::of(&error) {
+            Some(refusal) => self.status = Some(status_sentence(refusal.send_sentence())),
+            None => self.report(error),
+        }
     }
 
     /// The status line's right side: who syncs, and how it goes.
@@ -3276,4 +3289,9 @@ fn offset(position: usize, by: isize, len: usize) -> usize {
         return 0;
     }
     (position as isize + by).clamp(0, len as isize - 1) as usize
+}
+
+/// A sentence as the status line says it, which ends without a full stop.
+fn status_sentence(sentence: &str) -> String {
+    sentence.strip_suffix('.').unwrap_or(sentence).to_owned()
 }

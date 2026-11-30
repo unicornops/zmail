@@ -2014,7 +2014,7 @@ impl App {
         }
         let draft_id = compose.draft_id;
         if let Err(error) = self.save_compose() {
-            return self.report(error);
+            return self.report_send(error);
         }
         if let Some(at) = send_at {
             let scheduled = match &self.sync {
@@ -2022,7 +2022,7 @@ impl App {
                 None => self.store.schedule_draft(draft_id, at),
             };
             if let Err(error) = scheduled {
-                return self.report(error);
+                return self.report_send(error);
             }
             self.close_compose();
             let wall = zmail_core::time::now().with_time_zone(self.now().time_zone().clone());
@@ -2043,7 +2043,7 @@ impl App {
         };
         let job_id = match queued {
             Ok(job_id) => job_id,
-            Err(error) => return self.report(error),
+            Err(error) => return self.report_send(error),
         };
         self.close_compose();
         let sender = match &self.sync {

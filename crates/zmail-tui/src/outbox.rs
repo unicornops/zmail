@@ -9,8 +9,12 @@
 //!   that hasn't started sending (the store can't take back the others),
 //!   which returns it to the postponed messages. A message scheduled with
 //!   Send Later says when it goes; `D` takes it back too, and Send Now and
-//!   Change Time are in the Zmail window. Sign-in and key decisions are
-//!   made in the Zmail window.
+//!   Change Time are in the Zmail window. A refused sign-in points to
+//!   Setup → Accounts, where the account signs in again; key decisions
+//!   are made in the Zmail window.
+//!
+//! Store refusals (a message queued or sent behind the screen's back)
+//! are said in the window's plain sentences ([`App::report`]).
 //! - **Postponed**: drafts being written. Enter continues one, `D`
 //!   deletes one after asking.
 //!
@@ -95,7 +99,7 @@ fn status(
     // (text, failed, can retry, can take back)
     match job.state {
         OutboxJobState::Failed if refused => (
-            "Sign in again to send (in the Zmail window)".to_owned(),
+            "Sign in again to send (Setup \u{2192} Accounts)".to_owned(),
             true,
             false,
             false,

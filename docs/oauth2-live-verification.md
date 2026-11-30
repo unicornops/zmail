@@ -57,7 +57,11 @@ must allow SMTP AUTH for the mailbox.
    sending mail.
 2. Sync, then send a message; confirm `smtp.office365.com:587` accepts
    `AUTH XOAUTH2` with the same token.
-3. An account signed in before zmail asked for `SMTP.Send` keeps its
+3. With SMTP AUTH turned off for the tenant or the mailbox (the default
+   for new tenants), adding the account fails on the outgoing server, and
+   the message names SMTP AUTH and asks for Authenticated SMTP to be
+   turned on for the mailbox.
+4. An account signed in before zmail asked for `SMTP.Send` keeps its
    old grant: a send is refused, the Outbox row says "Sign in again to
    send" with **Re-authenticate**, and signing in again (which shows the
    consent for sending) sends the waiting message.

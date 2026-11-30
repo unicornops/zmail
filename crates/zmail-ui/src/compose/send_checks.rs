@@ -10,17 +10,17 @@
 //! [`Recipient::is_valid`]: super::recipients::Recipient::is_valid
 
 /// What Send says when the draft has no recipients.
-pub(crate) const NO_RECIPIENTS: &str = "Add at least one recipient in To before sending.";
+pub(crate) const NO_RECIPIENTS: &str = zmail_store::Refusal::NO_RECIPIENTS;
 
 /// What Send says while attachments are still being copied in.
 pub(crate) const WAIT_FOR_ATTACHMENTS: &str =
     "Wait for the attachments to finish copying, then send.";
 
 /// What Send says when the draft is already waiting in the Outbox.
-pub(crate) const ALREADY_QUEUED: &str = "This message is already in the Outbox, waiting to send.";
+pub(crate) const ALREADY_QUEUED: &str = zmail_store::Refusal::ALREADY_QUEUED;
 
 /// What Send says when the draft has gone already.
-pub(crate) const ALREADY_SENT: &str = "This message has already been sent.";
+pub(crate) const ALREADY_SENT: &str = zmail_store::Refusal::ALREADY_SENT;
 
 /// The words that suggest the writer meant to attach something. English
 /// only, and kept short so the question stays rare.

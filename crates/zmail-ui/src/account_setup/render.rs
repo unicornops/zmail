@@ -814,7 +814,9 @@ impl AccountSetupView {
             ),
             (true, true) => (
                 "The server refused the sign-in",
-                "The browser sign-in finished, but the mail server refused its token. Check the OAuth client and its scopes, and that the account allows IMAP and SMTP (or JMAP) sign-in, then try again. To set the account up now and sign in later, save it anyway.".to_owned(),
+                format!(
+                    "The browser sign-in finished, but the mail server refused its token. {help}Check the OAuth client and its scopes, and that the account allows IMAP and SMTP (or JMAP) sign-in, then try again. To set the account up now and sign in later, save it anyway."
+                ),
             ),
             (false, _) => (
                 "Zmail couldn't reach the server",
