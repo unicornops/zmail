@@ -228,6 +228,9 @@ struct SyncServiceInner {
     /// When a server search last ran a sync for each account, so a burst
     /// of searches cannot run back-to-back full syncs.
     search_syncs: Mutex<std::collections::HashMap<i64, std::time::Instant>>,
+    /// What each JMAP server refused in a search's filter this session,
+    /// so later searches do not ask again (#642).
+    jmap_search_filters: zmail_jmap::SearchFilterMemory,
     /// When each IMAP account's ManageSieve server is next asked for its
     /// automatic reply, and the endpoint and user name it was asked for
     /// (`auto_reply.rs`).
@@ -405,6 +408,7 @@ impl SyncService {
                 indexing_accounts: Mutex::new(HashSet::new()),
                 power_monitor: Mutex::new(Arc::new(power::SystemPowerMonitor)),
                 search_syncs: Mutex::new(std::collections::HashMap::new()),
+                jmap_search_filters: zmail_jmap::SearchFilterMemory::default(),
                 sieve_checks: Mutex::new(HashMap::new()),
                 wake: WakeSignal::new(),
                 wake_watchdog_started: AtomicBool::new(false),

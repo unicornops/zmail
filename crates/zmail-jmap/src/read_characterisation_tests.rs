@@ -1180,11 +1180,11 @@ fn in_flagged_thread_not_only_in_bulk(email: &Value) -> bool {
 /// A narrowing test's search: its text, its scope and which of the
 /// server's hits the store keeps (those in the scope, as the store checks
 /// it).
-type NarrowingCase = (&'static str, SearchFolder<'static>, fn(&Value) -> bool);
+type NarrowingCase<'a> = (&'static str, SearchFolder<'a>, fn(&Value) -> bool);
 
 /// The searches the narrowing tests run across the account. Flagged
 /// keeps conversations with a flagged email, wherever the hit is in it.
-fn narrowing_cases() -> Vec<NarrowingCase> {
+fn narrowing_cases() -> Vec<NarrowingCase<'static>> {
     vec![
         (
             "report budget in:archive",
@@ -1222,7 +1222,7 @@ fn narrowing_cases() -> Vec<NarrowingCase> {
 async fn narrowed_searches_keep_what_an_account_search_kept() {
     let mail = narrowing_mail();
     let folder = vec!["Archive".to_owned()];
-    let mut cases: Vec<(&str, SearchFolder<'_>, fn(&Value) -> bool)> = narrowing_cases();
+    let mut cases: Vec<NarrowingCase<'_>> = narrowing_cases();
     cases.push((
         "report budget",
         SearchFolder::Mailboxes(&folder),
@@ -1344,7 +1344,11 @@ async fn a_refused_filter_is_asked_for_once() {
         ]
     );
     let (_, sent) = narrowing_search(&replay, "report", SearchFolder::Flagged, 200, &memory).await;
-    assert_eq!(sent, [account.clone()], "James is not asked again");
+    assert_eq!(
+        sent,
+        std::slice::from_ref(&account),
+        "James is not asked again"
+    );
     // What it takes, it is still sent: a negated `in:` in Flagged.
     let (hits, sent) = narrowing_search(
         &replay,
@@ -1415,7 +1419,7 @@ async fn a_refused_filter_is_asked_for_once() {
         ]
     );
     let (_, sent) = narrowing_search(&replay, "report budget", folder, 200, &memory).await;
-    assert_eq!(sent, [two_words.clone()], "not asked again");
+    assert_eq!(sent, std::slice::from_ref(&two_words), "not asked again");
     let (_, sent) = narrowing_search(&replay, "report", folder, 200, &memory).await;
     assert_eq!(sent, [json!({"inMailbox": "mb-archive", "text": "report"})]);
     let (_, sent) = narrowing_search(

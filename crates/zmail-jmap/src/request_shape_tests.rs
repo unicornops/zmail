@@ -270,14 +270,23 @@ fn every_request_is_the_json_it_was() {
         else {
             panic!("{search:?} in {scope:?} asks the server");
         };
+        let per_mailbox = matches!(scope, crate::SearchFolder::Mailboxes(_))
+            || zmail_core::search::SearchQuery::parse(search)
+                .mailbox_clause()
+                .is_some();
         let scope = match scope {
             crate::SearchFolder::Mailboxes(names) => format!(" in the folder {names:?}"),
             crate::SearchFolder::Flagged => " in Flagged".to_owned(),
             crate::SearchFolder::Account => String::new(),
         };
         for (index, filter) in filters.into_iter().enumerate() {
+            let which = if per_mailbox {
+                format!(", mailbox {index}")
+            } else {
+                String::new()
+            };
             pin(
-                &format!("Email/query, the search {search:?}{scope}, query {index}"),
+                &format!("Email/query, the search {search:?}{scope}{which}"),
                 &wire(crate::search_query(ACCOUNT, filter, 40)),
             );
         }

@@ -7,6 +7,7 @@ mod changes;
 mod identities;
 mod paths;
 mod push;
+mod search_filters;
 mod snoozed;
 mod wording;
 
@@ -37,6 +38,8 @@ pub use identities::{create_server_identity, destroy_server_identity, update_ser
 pub use push::{
     PUSH_PING_INTERVAL, PushEnd, PushEvent, PushPreference, PushTransport, watch_mail_changes,
 };
+pub(crate) use search_filters::Features;
+pub use search_filters::{SearchFilterMemory, SearchFolder};
 pub use snoozed::ensure_snoozed_mailbox;
 
 /// How JMAP is implemented: ADR 0008, which superseded the Phase 0
@@ -1497,73 +1500,61 @@ fn sync_query(account_id: &str, position: i64) -> Query<Email> {
 /// wraps a condition in a `NOT` operator. The store re-checks the
 /// non-text clauses locally.
 ///
-/// `folder` scopes the search to mailboxes, by the names the mirror
-/// stores them under (their paths, [`paths`]); with no folder the search
-/// covers the account. An `in:` clause names the mailboxes instead (each
-/// by full path, last path segment or role,
-/// [`zmail_core::search::mailbox_matches`]). Mailboxes the server has
-/// none of find nothing, and the server is not asked. See
-/// [`mailbox_search`] for how the mailboxes are asked about (#187, #594).
+/// `folder` scopes the search: the account, mailboxes by the names the
+/// mirror stores them under (their paths, [`paths`]), or Flagged. An
+/// `in:` clause names the mailboxes instead (each by full path, last path
+/// segment or role, [`zmail_core::search::mailbox_matches`]). Mailboxes
+/// the server has none of find nothing, and the server is not asked. See
+/// [`mailbox_search`] for how the search is narrowed (#187, #594, #642).
+///
+/// A server that answers `unsupportedFilter` to a narrowed query is asked
+/// again with less, down to the account's query, and `memory` keeps what
+/// it refused for the session (see [`SearchFilterMemory`]), so later
+/// searches send only what it takes.
 pub async fn search_emails(
     target: &SyncTarget,
     secret: &str,
     query: &zmail_core::search::SearchQuery,
-    folder: Option<&[String]>,
+    folder: SearchFolder<'_>,
     now: &zmail_core::time::ZonedDateTime,
     max_hits: usize,
+    memory: &SearchFilterMemory,
 ) -> Result<Vec<zmail_core::ServerHitRef>> {
     if target.protocol != ProtocolKind::Jmap {
         bail!("JMAP adapter received a non-JMAP sync target");
     }
     let client = connect_client(&target.endpoint, &target.username, secret, target.auth).await?;
     let (mailboxes, _) = fetch_mailboxes(&client).await?;
-    let per_mailbox = match mailbox_search(query, &mailboxes, folder, now) {
-        MailboxSearch::Account => Vec::new(),
-        MailboxSearch::Nothing => return Ok(Vec::new()),
-        MailboxSearch::PerMailbox(filters) => filters,
-    };
-    let mut account_wide = per_mailbox.is_empty();
-    let mut ids = Vec::new();
-    for mailbox_filter in per_mailbox {
-        match client
-            .call(search_query(client.account_id(), mailbox_filter, max_hits))
-            .await
-        {
-            Ok(response) => {
-                // An email in two of the mailboxes is one hit.
-                for id in response.ids {
-                    if !ids.contains(&id) {
-                        ids.push(id);
-                    }
+    let mut support = memory.recall(&target.endpoint, &target.username);
+    let mut allowed = support.allowed();
+    let searched = loop {
+        let MailboxSearch::Queries(filters, used) =
+            mailbox_search(query, &mailboxes, folder, now, allowed)
+        else {
+            break Ok(Vec::new());
+        };
+        match run_search_queries(&client, filters, max_hits).await {
+            Ok(ids) => {
+                support.took(used);
+                break Ok(ids);
+            }
+            // A filter the server does not take: ask again without the
+            // feature most likely refused, down to the account's query.
+            Err(jmap_wire::Error::Method(refusal))
+                if refusal.error_type == jmap_wire::MethodErrorType::UnsupportedFilter
+                    && used != Features::NONE =>
+            {
+                if let Some(feature) = support.refused(used) {
+                    allowed = allowed.without(feature);
                 }
             }
-            // A server that cannot filter by mailbox and text together:
-            // the whole account is searched instead, and the store keeps
-            // the mailboxes' hits.
-            Err(jmap_wire::Error::Method(refusal))
-                if refusal.error_type == jmap_wire::MethodErrorType::UnsupportedFilter =>
-            {
-                ids.clear();
-                account_wide = true;
-                break;
-            }
-            Err(error) => {
-                return Err(wording::reported(error)).context("failed to search JMAP emails");
-            }
+            Err(error) => break Err(error),
         }
-    }
-    if account_wide {
-        ids = client
-            .call(search_query(
-                client.account_id(),
-                search_filter(query, now),
-                max_hits,
-            ))
-            .await
-            .map_err(wording::reported)
-            .context("failed to search JMAP emails")?
-            .ids;
-    }
+    };
+    memory.learn(&target.endpoint, &target.username, support);
+    let ids = searched
+        .map_err(wording::reported)
+        .context("failed to search JMAP emails")?;
     Ok(ids
         .into_iter()
         .map(|id| zmail_core::ServerHitRef {
@@ -1573,47 +1564,80 @@ pub async fn search_emails(
         .collect())
 }
 
+/// Runs one `Email/query` per filter, for the newest `max_hits` of each,
+/// and returns their ids, an email that two find counted once.
+async fn run_search_queries(
+    client: &Connection,
+    filters: Vec<Filter<EmailFilterCondition>>,
+    max_hits: usize,
+) -> Result<Vec<String>, jmap_wire::Error> {
+    let mut ids = Vec::new();
+    for filter in filters {
+        let response = client
+            .call(search_query(client.account_id(), filter, max_hits))
+            .await?;
+        for id in response.ids {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    Ok(ids)
+}
+
 /// How a search asks the server ([`mailbox_search`]).
 #[derive(Debug, Clone, PartialEq)]
 enum MailboxSearch {
-    /// One `Email/query` per mailbox searched, with these filters.
-    PerMailbox(Vec<Filter<EmailFilterCondition>>),
-    /// The account's `Email/query` ([`search_filter`]); the store keeps
-    /// the hits of the mailboxes searched.
-    Account,
+    /// One `Email/query` with each of these filters, which narrow the
+    /// search with these features ([`Features::NONE`] for the account's
+    /// query, [`search_filter`]). The store keeps the hits in scope.
+    Queries(Vec<Filter<EmailFilterCondition>>, Features),
     /// Nothing: the server has none of the mailboxes searched.
     Nothing,
 }
 
-/// How to ask the server about `query`, in `folder` (mailboxes by the
-/// names the mirror stores them under) or the whole account.
+/// How to ask the server about `query` in `folder`, narrowed with the
+/// `allowed` features only (those the server is not known to refuse).
 ///
 /// The mailboxes searched are those every positive `in:` clause names,
 /// or else the folder's, less those a negated `in:` names; an `in:`
 /// chooses the folder, as the sync and the store have it. These are the
 /// mailboxes IMAP searches, and the ones the store keeps the server's
-/// hits in.
-///
-/// RFC 8621 lets `inMailbox` sit anywhere in a filter, but Apache James
-/// answers `unsupportedFilter` to it inside an operator (`AND`, `OR`,
-/// `NOT`), which every query with more than one clause is. So each of the
-/// mailboxes is asked about with one *FilterCondition*: its `inMailbox`
-/// and the query's other clauses as the condition's other properties,
-/// which every server that takes `inMailbox` reads. A mailbox's newest
+/// hits in. Each is asked about with one `Email/query`, and its newest
 /// `max_hits` count, as for IMAP's per-mailbox searches, so the newest
 /// hits elsewhere in the account cannot use up the mailboxes' (#187,
-/// #594).
+/// #594):
 ///
-/// A query that one condition cannot hold (a negated clause other than
-/// `in:`, or two clauses setting the same property, such as two words or
-/// `is:read is:flagged`), and a query with no folder and no positive
-/// `in:`, searches the whole account without `inMailbox`, and the store
-/// keeps the mailboxes' hits.
+/// - When the query's other clauses fit one *FilterCondition*, the filter
+///   is that condition with `inMailbox` added ([`Features::MAILBOX`]),
+///   which every server that takes `inMailbox` reads.
+/// - Otherwise (a negated clause other than `in:`, or two clauses setting
+///   the same property, such as two words or `is:read is:flagged`) it is
+///   an `AND` of `{inMailbox}` and the query's conditions
+///   ([`Features::NESTED_MAILBOX`], #642). RFC 8621 lets `inMailbox` sit
+///   anywhere; Apache James takes it there, alone directly under the
+///   top-level `AND`, but refuses it deeper in an operator.
+///
+/// Across the account and in Flagged, the search is one query. A negated
+/// `in:` leaves out mail that is only in its mailboxes
+/// (`inMailboxOtherThan`, [`Features::OTHER_THAN`]); mail in them and in
+/// another mailbox still matches, as the store keeps its other copy.
+/// Flagged asks for conversations with a flagged email
+/// (`someInThreadHaveKeyword`, [`Features::THREAD_KEYWORD`]), as the
+/// store lists a conversation there when any of its emails is flagged
+/// (James refuses it). They join the query's conditions as one
+/// condition, or, when those do not fit one, as a condition under the
+/// top-level `AND` (nested, for `inMailboxOtherThan`).
+///
+/// With no feature to narrow with, the account's query is sent
+/// ([`search_filter`]); the store keeps the hits in scope, so narrowing
+/// changes what is asked for, never what is shown.
 fn mailbox_search(
     query: &zmail_core::search::SearchQuery,
     mailboxes: &[JmapMailbox],
-    folder: Option<&[String]>,
+    folder: SearchFolder<'_>,
     now: &zmail_core::time::ZonedDateTime,
+    allowed: Features,
 ) -> MailboxSearch {
     use zmail_core::search::{SearchMailbox, SearchTerm, mailbox_matches};
 
@@ -1636,30 +1660,95 @@ fn mailbox_search(
             _ => true,
         })
     };
+    let account = || MailboxSearch::Queries(vec![search_filter(query, now)], Features::NONE);
+    let one = one_condition(query, now);
     let ids = match (query.mailbox_clause(), folder) {
         (Some(_), _) => mailboxes
             .iter()
             .filter(|mailbox| in_scope(mailbox))
             .map(|mailbox| mailbox.id.clone())
             .collect::<Vec<_>>(),
-        (None, Some(folder)) => mailboxes
+        (None, SearchFolder::Mailboxes(folder)) => mailboxes
             .iter()
             .filter(|mailbox| folder.contains(&mailbox.name) && in_scope(mailbox))
             .map(|mailbox| mailbox.id.clone())
             .collect(),
-        (None, None) => return MailboxSearch::Account,
+        (None, SearchFolder::Account | SearchFolder::Flagged) => {
+            // Across the account: one query, narrowed by a negated `in:`
+            // and by Flagged.
+            let excluded = mailboxes
+                .iter()
+                .filter(|mailbox| !in_scope(mailbox))
+                .map(|mailbox| mailbox.id.clone())
+                .collect::<Vec<_>>();
+            let nested_allowed = one.is_some() || allowed.contains(Features::NESTED_MAILBOX);
+            let mut used = Features::NONE;
+            let other_than =
+                (!excluded.is_empty() && allowed.contains(Features::OTHER_THAN) && nested_allowed)
+                    .then_some(excluded);
+            if other_than.is_some() {
+                used = used.with(Features::OTHER_THAN);
+                if one.is_none() {
+                    used = used.with(Features::NESTED_MAILBOX);
+                }
+            }
+            let thread_keyword =
+                folder == SearchFolder::Flagged && allowed.contains(Features::THREAD_KEYWORD);
+            if thread_keyword {
+                used = used.with(Features::THREAD_KEYWORD);
+            }
+            if used == Features::NONE {
+                return account();
+            }
+            let narrowed = |condition: EmailFilterCondition| {
+                let condition = match &other_than {
+                    Some(ids) => condition.in_mailbox_other_than(ids.iter().cloned()),
+                    None => condition,
+                };
+                if thread_keyword {
+                    condition.some_in_thread_have_keyword("$flagged")
+                } else {
+                    condition
+                }
+            };
+            let filter = match one {
+                Some(condition) => Filter::Condition(narrowed(condition)),
+                None => Filter::and(
+                    std::iter::once(Filter::Condition(narrowed(EmailFilterCondition::new())))
+                        .chain(search_conditions(query, now)),
+                ),
+            };
+            return MailboxSearch::Queries(vec![filter], used);
+        }
     };
     if ids.is_empty() {
         return MailboxSearch::Nothing;
     }
-    let Some(condition) = one_condition(query, now) else {
-        return MailboxSearch::Account;
-    };
-    MailboxSearch::PerMailbox(
-        ids.into_iter()
-            .map(|id| Filter::Condition(condition.clone().in_mailbox(id)))
-            .collect(),
-    )
+    if !allowed.contains(Features::MAILBOX) {
+        return account();
+    }
+    match one {
+        Some(condition) => MailboxSearch::Queries(
+            ids.into_iter()
+                .map(|id| Filter::Condition(condition.clone().in_mailbox(id)))
+                .collect(),
+            Features::MAILBOX,
+        ),
+        None if allowed.contains(Features::NESTED_MAILBOX) => MailboxSearch::Queries(
+            ids.into_iter()
+                .map(|id| {
+                    Filter::and(
+                        std::iter::once(Filter::Condition(
+                            EmailFilterCondition::new().in_mailbox(id),
+                        ))
+                        .chain(search_conditions(query, now)),
+                    )
+                })
+                .collect(),
+            Features::MAILBOX.with(Features::NESTED_MAILBOX),
+        ),
+        None => account(),
+    }
 }
 
 /// The query's clauses but `in:` as the properties of one
@@ -1762,13 +1851,22 @@ fn search_query(
 }
 
 /// Builds the `Email/query` filter for a query across the account (see
-/// [`search_emails`]). An `in:` is left out: inside an operator, Apache
-/// James refuses `inMailbox` (#594), and the store keeps the hits of the
-/// mailboxes an `in:` names.
+/// [`search_emails`]): an `AND` of [`search_conditions`].
 fn search_filter(
     query: &zmail_core::search::SearchQuery,
     now: &zmail_core::time::ZonedDateTime,
 ) -> Filter<EmailFilterCondition> {
+    Filter::and(search_conditions(query, now))
+}
+
+/// The query's clauses as `Email/query` filters, each its own condition
+/// and a negated one in a `NOT` operator. An `in:` is left out: Apache
+/// James refuses `inMailbox` inside an operator (#594), and the mailboxes
+/// are chosen apart from the clauses ([`mailbox_search`]).
+fn search_conditions(
+    query: &zmail_core::search::SearchQuery,
+    now: &zmail_core::time::ZonedDateTime,
+) -> Vec<Filter<EmailFilterCondition>> {
     let today = zmail_core::time::Date::of(now);
     let mut conditions: Vec<Filter<EmailFilterCondition>> = Vec::new();
     for clause in &query.clauses {
@@ -1783,7 +1881,7 @@ fn search_filter(
             filter
         });
     }
-    Filter::and(conditions)
+    conditions
 }
 
 /// Fetches email details, downloading attachment blobs into the store's

@@ -22,10 +22,12 @@
 //! asks the server about that folder's mailboxes only, so the newest hits
 //! elsewhere in the account cannot use up the folder's (#187): IMAP
 //! searches each of them, and JMAP sends an `Email/query` for each
-//! (`inMailbox`) when the query fits one filter condition
-//! ([`zmail_jmap::search_emails`]); a query that does not searches the
-//! account, and the store keeps the folder's hits. An `in:` clause in the
-//! query names the mailboxes instead. A search across every
+//! (`inMailbox`, [`zmail_jmap::search_emails`]). An `in:` clause in the
+//! query names the mailboxes instead. JMAP also narrows a negated `in:`
+//! (`inMailboxOtherThan`) and Flagged (flagged conversations), and falls
+//! back to the account's query where the server refuses a filter; the
+//! service keeps what each server refused for the session, so it is asked
+//! once (#642). The store keeps the scope's hits. A search across every
 //! account runs this once per account; each account's failure is its own.
 //! Should a sync window or partial folder sync ever be added, unknown hits
 //! would need a targeted header fetch (`UID FETCH` / `Email/get` on the
@@ -162,9 +164,10 @@ impl SyncService {
                     &target,
                     &secret,
                     &parsed,
-                    folder.as_deref(),
+                    folder.search_folder(),
                     &zmail_core::time::now(),
                     SERVER_SEARCH_MAX_HITS,
+                    &self.inner.jmap_search_filters,
                 )
                 .await?
             }
@@ -242,20 +245,37 @@ fn mailbox_in_folder(folder: Option<&MailboxSelection>, mailbox: &MailboxSummary
     }
 }
 
-/// The mailboxes a JMAP search scoped to `folder` asks for, by the names
-/// the mirror stores them under, or `None` for the whole account: with no
-/// folder, and for Flagged, which spans every mailbox (the store keeps
-/// the flagged hits), as IMAP searches every mailbox for it.
-fn jmap_folder(
-    folder: Option<&MailboxSelection>,
-    mailboxes: &[MailboxSummary],
-) -> Option<Vec<String>> {
-    match folder {
-        None
-        | Some(MailboxSelection::Virtual(VirtualMailbox::Flagged | VirtualMailbox::Reminders)) => {
-            None
+/// Where a JMAP search looks ([`jmap_folder`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum JmapFolder {
+    /// The whole account.
+    Account,
+    /// These mailboxes, by the names the mirror stores them under.
+    Mailboxes(Vec<String>),
+    /// Flagged: the server is asked for flagged conversations (#642).
+    Flagged,
+}
+
+impl JmapFolder {
+    fn search_folder(&self) -> zmail_jmap::SearchFolder<'_> {
+        match self {
+            Self::Account => zmail_jmap::SearchFolder::Account,
+            Self::Mailboxes(names) => zmail_jmap::SearchFolder::Mailboxes(names),
+            Self::Flagged => zmail_jmap::SearchFolder::Flagged,
         }
-        Some(_) => Some(
+    }
+}
+
+/// Where a JMAP search scoped to `folder` looks: the folder's mailboxes,
+/// by the names the mirror stores them under; with no folder, and for
+/// Reminders, which spans every mailbox, the whole account (the store
+/// keeps the hits it lists); and Flagged, which spans every mailbox too
+/// but which the server can narrow to flagged conversations.
+fn jmap_folder(folder: Option<&MailboxSelection>, mailboxes: &[MailboxSummary]) -> JmapFolder {
+    match folder {
+        None | Some(MailboxSelection::Virtual(VirtualMailbox::Reminders)) => JmapFolder::Account,
+        Some(MailboxSelection::Virtual(VirtualMailbox::Flagged)) => JmapFolder::Flagged,
+        Some(_) => JmapFolder::Mailboxes(
             mailboxes
                 .iter()
                 .filter(|mailbox| mailbox_in_folder(folder, mailbox))

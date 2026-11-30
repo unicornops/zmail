@@ -74,6 +74,28 @@
 {"methodCalls":[["Email/query",{"accountId":"a1","filter":{"inMailbox":"mb-junk","text":"budget"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
 # Email/query, the search "budget is:read in:inbox -in:spam", mailbox 0
 {"methodCalls":[["Email/query",{"accountId":"a1","filter":{"hasKeyword":"$seen","inMailbox":"mb-inbox","text":"budget"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
+# Email/query, the search "budget report" in the folder ["Inbox"], mailbox 0
+{"methodCalls":[["Email/query",{"accountId":"a1","filter":{"conditions":[{"inMailbox":"mb-inbox"},{"text":"budget"},{"text":"report"}],"operator":"AND"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
+# Email/query, the search "budget -is:read" in the folder ["Inbox"], mailbox 0
+{"methodCalls":[["Email/query",{"accountId":"a1","filter":{"conditions":[{"inMailbox":"mb-inbox"},{"text":"budget"},{"conditions":[{"hasKeyword":"$seen"}],"operator":"NOT"}],"operator":"AND"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
+# Email/query, the search "is:read is:flagged" in the folder ["Inbox"], mailbox 0
+{"methodCalls":[["Email/query",{"accountId":"a1","filter":{"conditions":[{"inMailbox":"mb-inbox"},{"hasKeyword":"$seen"},{"hasKeyword":"$flagged"}],"operator":"AND"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
+# Email/query, the search "budget report in:spam", mailbox 0
+{"methodCalls":[["Email/query",{"accountId":"a1","filter":{"conditions":[{"inMailbox":"mb-junk"},{"text":"budget"},{"text":"report"}],"operator":"AND"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
+# Email/query, the search "budget -is:read in:spam", mailbox 0
+{"methodCalls":[["Email/query",{"accountId":"a1","filter":{"conditions":[{"inMailbox":"mb-junk"},{"text":"budget"},{"conditions":[{"hasKeyword":"$seen"}],"operator":"NOT"}],"operator":"AND"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
+# Email/query, the search "budget -in:spam"
+{"methodCalls":[["Email/query",{"accountId":"a1","filter":{"inMailboxOtherThan":["mb-junk"],"text":"budget"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
+# Email/query, the search "budget report -in:spam"
+{"methodCalls":[["Email/query",{"accountId":"a1","filter":{"conditions":[{"inMailboxOtherThan":["mb-junk"]},{"text":"budget"},{"text":"report"}],"operator":"AND"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
+# Email/query, the search "budget" in Flagged
+{"methodCalls":[["Email/query",{"accountId":"a1","filter":{"someInThreadHaveKeyword":"$flagged","text":"budget"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
+# Email/query, the search "budget report" in Flagged
+{"methodCalls":[["Email/query",{"accountId":"a1","filter":{"conditions":[{"someInThreadHaveKeyword":"$flagged"},{"text":"budget"},{"text":"report"}],"operator":"AND"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
+# Email/query, the search "budget -in:spam" in Flagged
+{"methodCalls":[["Email/query",{"accountId":"a1","filter":{"inMailboxOtherThan":["mb-junk"],"someInThreadHaveKeyword":"$flagged","text":"budget"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
+# Email/query, the search "budget -is:read -in:spam" in Flagged
+{"methodCalls":[["Email/query",{"accountId":"a1","filter":{"conditions":[{"inMailboxOtherThan":["mb-junk"],"someInThreadHaveKeyword":"$flagged"},{"text":"budget"},{"conditions":[{"hasKeyword":"$seen"}],"operator":"NOT"}],"operator":"AND"},"limit":40,"sort":[{"isAscending":false,"property":"receivedAt"}]},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
 # Email/set, setting $seen
 {"methodCalls":[["Email/set",{"accountId":"a1","update":{"e1":{"keywords/$seen":true}}},"c0"]],"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]}
 # Email/set, clearing $seen
