@@ -38,8 +38,8 @@ use futures_channel::mpsc::unbounded;
 use gpui::{
     App, AppContext as _, AsyncApp, Bounds, ClipboardItem, Corners, CursorStyle, DispatchPhase,
     Hitbox, Image, ImageFormat, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, PlatformInput, Point, RenderImage, ScrollDelta, ScrollWheelEvent, Task,
-    TouchPhase, Window, WindowCompositionSurface, point, px, size,
+    MouseUpEvent, Pixels, PlatformInput, Point, RenderImage, ScrollDelta, ScrollEvent,
+    ScrollSource, Task, TouchPhase, Window, WindowCompositionSurface, point, px, size,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -231,7 +231,7 @@ impl Backend {
                             lines,
                             control,
                         } => {
-                            let event = ScrollWheelEvent {
+                            let event = ScrollEvent {
                                 position: task_origin.get() + point(px(x as f32), px(y as f32)),
                                 // GPUI's lines are positive upwards.
                                 delta: ScrollDelta::Lines(point(
@@ -243,9 +243,10 @@ impl Backend {
                                     ..Modifiers::default()
                                 },
                                 touch_phase: TouchPhase::Moved,
+                                source: ScrollSource::Pointer,
                             };
                             let _ = cx.update_window(handle, |_, window, cx| {
-                                window.dispatch_event(PlatformInput::ScrollWheel(event), cx);
+                                window.dispatch_event(PlatformInput::Scroll(event), cx);
                             });
                         }
                         ViewEvent::Snapshot(snapshot) => {

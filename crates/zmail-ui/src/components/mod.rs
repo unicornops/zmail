@@ -2,6 +2,21 @@
 //!
 //! Each component lives in its own module and is re-exported from here.
 
+/// A static keystroke with the secondary modifier, spelled for the platform
+/// this binary was built for: `secondary!("z")` is `"cmd-z"` on macOS and
+/// `"ctrl-z"` elsewhere. GPUI's `KeyBinding::new` and `Keystroke::parse`
+/// take no host operating system, so they refuse `secondary-`; this is the
+/// same choice GPUI's native backends make at run time.
+macro_rules! secondary {
+    ($keys:literal) => {
+        if cfg!(target_os = "macos") {
+            concat!("cmd-", $keys)
+        } else {
+            concat!("ctrl-", $keys)
+        }
+    };
+}
+
 pub(crate) mod actions;
 pub(crate) mod avatar;
 pub(crate) mod badge;

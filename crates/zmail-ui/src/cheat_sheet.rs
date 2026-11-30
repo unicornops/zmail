@@ -79,7 +79,7 @@ fn stack(contexts: &[&str]) -> Vec<KeyContext> {
     contexts
         .iter()
         .map(|name| {
-            let mut context = KeyContext::new_with_defaults();
+            let mut context = KeyContext::new_with_defaults(Platform::current().gpui_os());
             context.add(*name);
             context
         })

@@ -86,9 +86,8 @@ use std::{
 };
 
 use gpui::{
-    AppContext as _, Entity, Modifiers, Pixels, Point, ScrollDelta, ScrollStrategy,
-    ScrollWheelEvent, TestAppContext, TestDispatcher, TouchPhase, VisualTestContext, point, px,
-    size,
+    AppContext as _, Entity, Modifiers, Pixels, Point, ScrollDelta, ScrollEvent, ScrollSource,
+    ScrollStrategy, TestAppContext, TestDispatcher, TouchPhase, VisualTestContext, point, px, size,
 };
 use zmail_core::{AccountSyncSnapshot, MailboxSnapshot};
 use zmail_security::{InMemorySecretStore, Keychain, SecretStore, Zeroizing};
@@ -395,11 +394,12 @@ fn over_list() -> Point<Pixels> {
 }
 
 fn scroll_wheel(dy: f32, cx: &mut VisualTestContext) {
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
         position: over_list(),
         delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
         modifiers: Modifiers::none(),
         touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
     });
 }
 
@@ -616,11 +616,12 @@ fn measure_reader_open(
     let mut samples = Samples::new("reader scroll frame (1 MB HTML body)", FRAME_BUDGET);
     for _ in 0..240 {
         samples.time(|| {
-            cx.simulate_event(ScrollWheelEvent {
+            cx.simulate_event(ScrollEvent {
                 position: over_reader,
                 delta: ScrollDelta::Pixels(point(px(0.), px(-64.))),
                 modifiers: Modifiers::none(),
                 touch_phase: TouchPhase::Moved,
+                source: ScrollSource::Pointer,
             })
         });
     }

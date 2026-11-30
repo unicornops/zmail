@@ -6,7 +6,8 @@ Accepted on October 15, 2026 (issue #113).
 
 Temporarily set aside in October 2026: for the macOS web renderer
 (ADR 0006) GPUI is pinned to the head of Zed PR #62379 until a Zed stable
-release contains it. See "Deviation From ADR 0003" in
+release contains it. The pull request closed unmerged in November 2026, and
+the pin is now its last head. See "Deviation From ADR 0003" in
 [`docs/upstream/zed.md`](../upstream/zed.md).
 
 ## Context

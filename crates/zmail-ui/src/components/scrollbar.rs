@@ -20,9 +20,9 @@ use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use gpui::{
     App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId, Hitbox, HitboxBehavior,
-    InspectorElementId, IntoElement, LayoutId, Length, ListState, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Orientation, Pixels, Position, Role, ScrollHandle, Size, Style,
-    Task, UniformListScrollHandle, Window, accesskit, fill, point, px, rgb, size,
+    InspectorElementId, LayoutId, Length, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Orientation, Pixels, Position, Role, ScrollHandle, Size, Style, Task,
+    UniformListScrollHandle, Window, accesskit, fill, point, px, rgb, size,
 };
 
 use crate::styles::{Platform, ScrollbarBehavior, contrast::mix};
@@ -192,14 +192,6 @@ impl Scrollbar {
             id: id.into(),
             source: ScrollSource::List(state.clone()),
         }
-    }
-}
-
-impl IntoElement for Scrollbar {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 

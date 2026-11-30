@@ -4,7 +4,7 @@
 
 use gpui::{
     AppContext as _, Bounds, Entity, Modifiers, MouseButton, Pixels, Role, ScrollDelta,
-    ScrollWheelEvent, TestAppContext, TouchPhase, VisualTestContext, point, px,
+    ScrollEvent, ScrollSource, TestAppContext, TouchPhase, VisualTestContext, point, px,
 };
 use zmail_core::{AccountSyncSnapshot, MailboxSnapshot, MessageSnapshot, ThreadSnapshot};
 use zmail_store::LocalStore;
@@ -116,11 +116,12 @@ fn scroll_reader(at: gpui::Point<Pixels>, pixels: f32, cx: &mut VisualTestContex
     let mut left = pixels;
     while left > 0. {
         let step = left.min(200.);
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: at,
             delta: ScrollDelta::Pixels(point(px(0.), px(-step))),
             modifiers: Modifiers::none(),
             touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
         });
         cx.run_until_parked();
         left -= step;

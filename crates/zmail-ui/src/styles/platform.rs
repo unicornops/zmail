@@ -28,6 +28,17 @@ impl Platform {
             Self::Linux
         }
     }
+
+    /// GPUI's name for the platform, which key contexts, keystroke parsing
+    /// (`secondary-`) and keystroke spelling take. It is what GPUI's native
+    /// backend reports through `App::platform_info` for this platform.
+    pub const fn gpui_os(self) -> gpui::OperatingSystem {
+        match self {
+            Self::MacOs => gpui::OperatingSystem::Mac,
+            Self::Windows => gpui::OperatingSystem::Windows,
+            Self::Linux => gpui::OperatingSystem::Linux,
+        }
+    }
 }
 
 /// The modifier the default keymap's `secondary-` bindings use.

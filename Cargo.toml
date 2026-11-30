@@ -55,14 +55,15 @@ cssparser = { version = "0.38.0", default-features = false }
 # in the lock through GPUI and rPGP; pure Rust (miniz_oxide).
 flate2 = "1"
 futures-util = "0.3"
-# GPUI is pinned by commit to the head of Zed PR #62379 ("native window
-# composition", from the huacnlee/zed fork) for the macOS web renderer
-# (ADR 0006): a deviation from ADR 0003's stable release tags, recorded in
-# docs/upstream/zed.md. The weekly `zed-upstream` workflow leaves this pin
-# alone until a Zed stable release contains the PR. Keep both lines on the
-# same commit.
-gpui = { git = "https://github.com/huacnlee/zed", rev = "840e095adddab3b7a644b137c22254fb2d111491" }
-gpui_platform = { git = "https://github.com/huacnlee/zed", rev = "840e095adddab3b7a644b137c22254fb2d111491", default-features = false, features = ["font-kit", "wayland", "x11"] }
+# GPUI is pinned by commit to the last head of Zed PR #62379 ("native window
+# composition", from the huacnlee/zed fork; closed unmerged on 2026-11-21)
+# for the web renderer (ADR 0006): a deviation from ADR 0003's stable release
+# tags, recorded in docs/upstream/zed.md. This is an interim pin until the
+# standalone zed-industries/gpui repository publishes its source (#556). The
+# weekly `zed-upstream` workflow leaves this pin alone. Keep both lines on
+# the same commit.
+gpui = { git = "https://github.com/huacnlee/zed", rev = "91d0a514a558fd0894d936c0b20469d51675e22b" }
+gpui_platform = { git = "https://github.com/huacnlee/zed", rev = "91d0a514a558fd0894d936c0b20469d51675e22b", default-features = false, features = ["font-kit", "wayland", "x11"] }
 # SRV and MX lookups for account autodiscovery, through the system's own
 # resolver configuration (resolv.conf, the macOS dynamic store, the Windows
 # adapters) on the Tokio runtime. No DNS-over-HTTPS/TLS/QUIC transports.
@@ -173,13 +174,15 @@ unwrap_used = "deny"
 # Zed's root Cargo.toml patches these crates.io crates, but `[patch]` sections
 # only apply to the workspace that declares them, so a git consumer of GPUI
 # gets the unpatched crates.io releases unless it repeats the patches. We
-# mirror the two that change GPUI's own runtime behaviour: the async-task
-# executor (gpui) and the calloop event loop's idle budgeting (gpui_linux).
-# Zed's other patches (tree-sitter, livekit, notify, async-process's macOS
-# PID adoption, windows-capture) cover crates this build does not compile.
-# The `zed-upstream` workflow re-syncs these revisions from the pinned tag.
+# mirror the three that change GPUI's own runtime behaviour: the async-task
+# executor (gpui), the calloop event loop's idle budgeting (gpui_linux) and
+# khronos-egl's handling of a failed EGL call that reports EGL_SUCCESS
+# (wgpu's GL backend under gpui_wgpu on Linux). Zed's other patches
+# (tree-sitter, livekit, notify, cpal, crash-context, async-process's macOS
+# PID adoption, windows-capture) cover crates this build does not compile or
+# code paths GPUI does not use. The `zed-upstream` workflow re-syncs these
+# revisions from the pinned tag.
 [patch.crates-io]
-async-task = { git = "https://github.com/smol-rs/async-task.git", rev = "b4486cd71e4e94fbda54ce6302444de14f4d190e" }
-# Zed's manifest at the #62379 head names calloop without a revision; this
-# is the commit its Cargo.lock resolves.
-calloop = { git = "https://github.com/zed-industries/calloop", rev = "eb6b4fd17b9af5ecc226546bdd04185391b3e265" }
+async-task = { git = "https://github.com/smol-rs/async-task", rev = "41fd3359c75e221bd8b187a8ee361aa309c1714c" }
+calloop = { git = "https://github.com/zed-industries/calloop", rev = "3759371fee14c40066d64777e2a36b6ffcc22590" }
+khronos-egl = { git = "https://github.com/zed-industries/khronos-egl", rev = "42214b36347b108fd9630ca6254b96dde59e04fe" }

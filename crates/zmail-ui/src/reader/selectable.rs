@@ -91,14 +91,6 @@ impl SelectableText {
     }
 }
 
-impl IntoElement for SelectableText {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 /// The body offset under `position` in a paragraph laid out by `layout`,
 /// the nearest one when the position is beside or between characters.
 fn offset_at(layout: &TextLayout, range: &Range<usize>, position: Point<Pixels>) -> usize {

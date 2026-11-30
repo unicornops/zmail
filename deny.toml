@@ -12,7 +12,7 @@ ignore = [
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive is pulled transitively by the pinned GPUI Linux accessibility stack (accesskit_unix, atspi) and folds into zbus 6, which that stack does not use yet; zmail-app's Linux wake watcher (#171) uses the same zbus 5 so as not to carry two, and moves to zbus 6 with GPUI" },
     { id = "RUSTSEC-2023-0071", reason = "rsa (Marvin) is a hard dependency of pgp (rPGP); zmail only decrypts locally and never exposes a decryption oracle to the network, see docs/adr/0004-proton-native.md; no upstream fix in rsa 0.9 or 0.10.0-rc.19 (RustCrypto/RSA#626), revisit when rsa ships one" },
     { id = "RUSTSEC-2026-0441", reason = "pin-utils (unmaintained, archived 2026-10-01; not a vulnerability) is pulled only by async-imap, and every release up to 0.12.0 still depends on it; upstream fixed it by switching to pin-project (chatmail/async-imap#155, merged but unreleased as of 2026-11-09); drop this once async-imap 0.13 ships" },
-    { id = "RUSTSEC-2026-0543", reason = "chrono (unmaintained notice; not a vulnerability, no fixed version exists) is no longer used by any Zmail crate (#489) and is pulled only by async-imap (the type of INTERNALDATE; chatmail/async-imap#165 is open to drop it) and by the pinned GPUI (gpui, scheduler, zlog); drop this when those have moved off it. The [bans] entry below keeps it out of Zmail's own crates" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono (unmaintained notice; not a vulnerability, no fixed version exists) is no longer used by any Zmail crate (#489) and is pulled only by async-imap (the type of INTERNALDATE; chatmail/async-imap#165 is open to drop it) and by the pinned GPUI (gpui, scheduler); drop this when those have moved off it. The [bans] entry below keeps it out of Zmail's own crates" },
 ]
 
 [licenses]
@@ -32,7 +32,6 @@ allow = [
     "Unicode-DFS-2016",
     "Zlib",
     "CC0-1.0",
-    "bzip2-1.0.6",
     "CDLA-Permissive-2.0",
 ]
 private = { ignore = true }
@@ -62,7 +61,7 @@ deny = [
     # Zmail's own crates left chrono for jiff behind `zmail_core::time`
     # (#489, RUSTSEC-2026-0543). Only the dependencies that still bring it
     # may depend on it; take a name off this list when that crate drops it.
-    { crate = "chrono", wrappers = ["async-imap", "gpui", "scheduler", "zlog"], reason = "unmaintained (RUSTSEC-2026-0543); use zmail_core::time" },
+    { crate = "chrono", wrappers = ["async-imap", "gpui", "scheduler"], reason = "unmaintained (RUSTSEC-2026-0543); use zmail_core::time" },
 ]
 
 [sources]
@@ -86,18 +85,19 @@ allow-git = [
     "https://github.com/lazzurs/proton-crypto-rs",
     # GPUI and its platform crates, pinned to a Zed stable release tag.
     "https://github.com/zed-industries/zed",
-    # GPUI from the fork behind Zed PR #62379 while Zmail pins it
-    # (docs/upstream/zed.md, "Deviation From ADR 0003").
+    # GPUI from the fork behind Zed PR #62379 (closed unmerged; pinned to its
+    # last head) while Zmail pins it (docs/upstream/zed.md, "Deviation From
+    # ADR 0003").
     "https://github.com/huacnlee/zed",
-    # Zed forks GPUI depends on directly (Linux/Windows fonts, X11 input
-    # methods, and wasm threads for gpui_web/scheduler on wasm targets).
+    # Git dependencies of GPUI at that pin: Zed's forks for Linux/Windows
+    # fonts, X11 input methods and the Secret Service client (gpui_linux),
+    # and the wgpu revision gpui_wgpu renders with on Linux.
     "https://github.com/zed-industries/font-kit",
     "https://github.com/zed-industries/xim-rs.git",
-    "https://github.com/zed-industries/wasm_thread",
-    # GPUI's `test-support` feature (zmail-ui dev-dependencies only) pulls
-    # the proptest revision Zed pins.
-    "https://github.com/proptest-rs/proptest",
+    "https://github.com/zed-industries/oo7",
+    "https://github.com/gfx-rs/wgpu",
     # Mirrors of the [patch.crates-io] entries in Zed's root Cargo.toml.
-    "https://github.com/smol-rs/async-task.git",
+    "https://github.com/smol-rs/async-task",
     "https://github.com/zed-industries/calloop",
+    "https://github.com/zed-industries/khronos-egl",
 ]

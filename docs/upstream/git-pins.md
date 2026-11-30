@@ -12,13 +12,13 @@ on its own. The weekly `git-pins` workflow watches them instead (issue
 
 | Crates | Fork | Follows | The fork can be dropped when | Details |
 | --- | --- | --- | --- | --- |
-| `gpui`, `gpui_platform` | [`huacnlee/zed`](https://github.com/huacnlee/zed) | [zed-industries/zed#62379](https://github.com/zed-industries/zed/pull/62379) (native window composition) | A Zed stable release contains the merged pull request, or whatever replaces it. The `zed-upstream` workflow then moves both lines back to that release tag; GPUI stays a git dependency, on a Zed tag, as ADR 0003 says. | [zed.md](./zed.md), "Deviation From ADR 0003" |
+| `gpui`, `gpui_platform` | [`huacnlee/zed`](https://github.com/huacnlee/zed) | [zed-industries/zed#62379](https://github.com/zed-industries/zed/pull/62379) (native window composition; closed unmerged, pinned to its last head) | Upstream GPUI (a Zed stable release, or the standalone `zed-industries/gpui` repository once it has code) contains native window composition, from #62379 or whatever replaces it. The `zed-upstream` workflow then moves both lines back to that release tag; GPUI stays a git dependency, on a Zed tag, as ADR 0003 says. | [zed.md](./zed.md), "Deviation From ADR 0003" |
 | `pgp` | [`lazzurs/rpgp`](https://github.com/lazzurs/rpgp) | [rpgp/rpgp#573](https://github.com/rpgp/rpgp/pull/573) (RustCrypto 0.14, `crypto-bigint` 0.7.6) | A crates.io `pgp` release contains #573, so `pgp` no longer pulls the `crypto-bigint` 0.5.5 of RUSTSEC-2026-0387. | [proton.md](./proton.md), "rPGP" |
 | `proton-srp` | [`lazzurs/proton-crypto-rs`](https://github.com/lazzurs/proton-crypto-rs) | [ProtonMail/proton-crypto-rs](https://github.com/ProtonMail/proton-crypto-rs) releases (a read-only mirror: no pull request to follow) | A crates.io `proton-srp` release depends on `crypto-bigint` 0.7.6 or later instead of 0.5. | [proton.md](./proton.md), "proton-srp" |
 
-The `[patch.crates-io]` git entries (`async-task`, `calloop`) are not forks
-of Zmail's: they mirror Zed's own patches at the pinned GPUI, and
-`scripts/bump-zed-gpui.sh` keeps them in step.
+The `[patch.crates-io]` git entries (`async-task`, `calloop`,
+`khronos-egl`) are not forks of Zmail's: they mirror Zed's own patches at
+the pinned GPUI, and `scripts/bump-zed-gpui.sh` keeps them in step.
 
 ## The Weekly Check
 

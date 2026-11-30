@@ -35,7 +35,7 @@ pub fn run_gallery(assets: impl AssetSource) {
             cx.bind_keys([
                 KeyBinding::new("tab", FocusNext, Some(GALLERY_CONTEXT)),
                 KeyBinding::new("shift-tab", FocusPrevious, Some(GALLERY_CONTEXT)),
-                KeyBinding::new("secondary-z", UndoLatest, Some(GALLERY_CONTEXT)),
+                KeyBinding::new(secondary!("z"), UndoLatest, Some(GALLERY_CONTEXT)),
             ]);
             let appearance = match std::env::var("ZMAIL_GALLERY_APPEARANCE").as_deref() {
                 Ok("light") => ThemeAppearance::Light,

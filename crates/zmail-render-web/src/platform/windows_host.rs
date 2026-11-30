@@ -44,7 +44,7 @@ use std::{
 use anyhow::{Context as _, Result, bail};
 use gpui::{
     App, Bounds, CursorStyle, DevicePixels, DispatchPhase, Hitbox, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, Window,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, Window,
     WindowCompositionSurface,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -419,7 +419,7 @@ impl Backend {
         });
 
         let (view, hitbox_wheel) = (slot.view.clone(), hitbox.clone());
-        window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble || !hitbox_wheel.is_hovered(window) {
                 return;
             }

@@ -150,7 +150,7 @@ impl MessageListView {
         if modifiers.shift {
             let anchor = self.selection_anchor.unwrap_or(index);
             self.select_span(anchor, index, cx);
-        } else if modifiers.secondary() {
+        } else if modifiers.secondary(cx) {
             let mut ids = self.state.selection.thread_ids.clone();
             if ids.is_empty() {
                 ids.extend(self.state.selected_thread_id);

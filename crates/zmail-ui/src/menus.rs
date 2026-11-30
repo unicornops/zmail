@@ -418,7 +418,7 @@ pub(crate) fn menu_binding<'a>(
 
 /// The key context a menu is evaluated in: just the window root.
 fn workspace_context() -> KeyContext {
-    let mut context = KeyContext::new_with_defaults();
+    let mut context = KeyContext::new_with_defaults(Platform::current().gpui_os());
     context.add(crate::workspace::KEY_CONTEXT);
     context
 }
@@ -429,7 +429,7 @@ pub(crate) fn binding_label(binding: &KeyBinding) -> String {
     binding
         .keystrokes()
         .iter()
-        .map(|keystroke| keystroke.unparse())
+        .map(|keystroke| keystroke.unparse(Platform::current().gpui_os()))
         .collect::<Vec<_>>()
         .join(" ")
 }

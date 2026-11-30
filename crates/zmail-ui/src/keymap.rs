@@ -75,6 +75,7 @@ use zmail_core::preferences::KeymapName;
 use zmail_store::LocalStore;
 
 use crate::components;
+use crate::styles::Platform;
 
 /// The keymap bundled with the app.
 pub(crate) const DEFAULT_KEYMAP: &str = include_str!("../keymaps/default.json");
@@ -203,15 +204,8 @@ fn parse_entries(source: &str, cx: &App) -> Result<Vec<Entry>> {
             let action = cx
                 .build_action(name, arguments)
                 .map_err(|error| anyhow!("{place}: action {name}: {error}"))?;
-            let binding = KeyBinding::load(
-                keystrokes,
-                action,
-                context.clone(),
-                false,
-                None,
-                cx.keyboard_mapper().as_ref(),
-            )
-            .map_err(|error| anyhow!("{place}: {error}"))?;
+            let binding = KeyBinding::load(keystrokes, action, context.clone(), false, None, cx)
+                .map_err(|error| anyhow!("{place}: {error}"))?;
             entries.push(Entry { place, binding });
         }
     }
@@ -332,7 +326,7 @@ fn excludes_text_input(predicate: &KeyBindingContextPredicate) -> bool {
 
 /// The key context of the bare window, where a binding applies everywhere.
 fn window_context() -> KeyContext {
-    let mut context = KeyContext::new_with_defaults();
+    let mut context = KeyContext::new_with_defaults(Platform::current().gpui_os());
     context.add(crate::workspace::KEY_CONTEXT);
     context
 }
@@ -342,7 +336,7 @@ fn keys_of(binding: &KeyBinding) -> Vec<String> {
     binding
         .keystrokes()
         .iter()
-        .map(KeybindingKeystroke::unparse)
+        .map(|keystroke| keystroke.unparse(Platform::current().gpui_os()))
         .collect()
 }
 
@@ -837,7 +831,7 @@ mod tests {
         contexts
             .iter()
             .map(|name| {
-                let mut context = KeyContext::new_with_defaults();
+                let mut context = KeyContext::new_with_defaults(Platform::current().gpui_os());
                 context.add(*name);
                 context
             })
@@ -848,7 +842,10 @@ mod tests {
     fn action_for(keys: &str, contexts: &[&str], cx: &App) -> Option<String> {
         let keystrokes = keys
             .split_whitespace()
-            .map(|key| Keystroke::parse(key).expect("the keystroke parses"))
+            .map(|key| {
+                Keystroke::parse_with_os(key, Platform::current().gpui_os())
+                    .expect("the keystroke parses")
+            })
             .collect::<Vec<_>>();
         let keymap = cx.key_bindings();
         let keymap = keymap.borrow();

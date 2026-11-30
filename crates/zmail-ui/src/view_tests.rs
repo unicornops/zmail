@@ -1062,14 +1062,15 @@ fn modifier_clicks_build_a_selection_and_the_reader_counts_it(cx: &mut TestAppCo
     assert_eq!(selected_thread(&view, cx), Some(threads[0]));
 
     // Cmd/Ctrl-click adds a row to the one already selected.
-    click_row(2, Modifiers::secondary_key(), cx);
+    let secondary = cx.update(|_, cx| Modifiers::secondary_key(cx));
+    click_row(2, secondary, cx);
     assert_eq!(selection(&view, cx), [threads[0], threads[2]]);
     assert_eq!(reader_shows(&view, cx), (2, false));
     assert!(cx.debug_bounds("bulk-bar").is_some(), "the bulk bar shows");
     assert_eq!(focused_pane(&view, cx), Some(Pane::MessageList));
 
     // Cmd/Ctrl-click again removes it; one row left is a plain selection.
-    click_row(2, Modifiers::secondary_key(), cx);
+    click_row(2, secondary, cx);
     assert_eq!(selection(&view, cx), Vec::<i64>::new());
     assert_eq!(selected_thread(&view, cx), Some(threads[0]));
     assert_eq!(reader_shows(&view, cx), (0, true));

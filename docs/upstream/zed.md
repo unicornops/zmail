@@ -10,7 +10,9 @@ workflow proposes a bump whenever Zed ships a newer stable release (issue
 
 Since October 2026 the `gpui` and `gpui_platform` lines pin GPUI by commit
 to the head of [Zed PR #62379](https://github.com/zed-industries/zed/pull/62379)
-("native window composition"), an unmerged pull request from a fork. Rob
+("native window composition"), an unmerged pull request from a fork. Since
+November 30, 2026 the pin is the pull request's last head, after it closed
+unmerged (see "Pull request #62379 closed" below). Rob
 decided this for ADR 0006: the web renderer for HTML mail needs GPUI to
 place a native web view (`WKWebView` on macOS, a WebView2 visual on
 Windows) between its base and overlay surfaces, which no Zed release can
@@ -19,21 +21,20 @@ ships in normal releases built on this pin instead of a preview build.
 
 | | |
 | --- | --- |
-| Pull request | [zed-industries/zed#62379](https://github.com/zed-industries/zed/pull/62379), closed without being merged on November 21, 2026, with its head moved on from the pin (see below) |
+| Pull request | [zed-industries/zed#62379](https://github.com/zed-industries/zed/pull/62379), closed without being merged on November 21, 2026 |
 | Repository | [`huacnlee/zed`](https://github.com/huacnlee/zed), branch `window-composition-tree` |
-| Commit | [`840e095adddab3b7a644b137c22254fb2d111491`](https://github.com/huacnlee/zed/commit/840e095adddab3b7a644b137c22254fb2d111491) (committed 2026-09-27, based on Zed `main` of that time) |
+| Commit | [`91d0a514a558fd0894d936c0b20469d51675e22b`](https://github.com/huacnlee/zed/commit/91d0a514a558fd0894d936c0b20469d51675e22b) (committed 2026-11-18, the pull request's last head, based on Zed `main` of that time) |
 | Rust toolchain (the PR's `rust-toolchain.toml`) | `1.98.1`, the same as `v1.24.2` |
 
 What changes while the pin is on the pull request:
 
 - `Cargo.toml`: both lines use `git = "https://github.com/huacnlee/zed"`
   with the same `rev`. `deny.toml` allows the fork.
-- `[patch.crates-io]` follows the PR's root manifest: `async-task` is
-  unchanged; the PR's manifest names `calloop` without a revision, so the
-  patch pins the commit its `Cargo.lock` resolves
-  (`eb6b4fd17b9af5ecc226546bdd04185391b3e265`).
-- Zmail needed no source changes for this pin. Only
-  `crates/zmail-render-web` uses the composition API
+- `[patch.crates-io]` follows the PR's root manifest at that commit:
+  `async-task` at `41fd3359c75e`, `calloop` at `3759371fee14` and
+  `khronos-egl` at `42214b36347b` (Zed's fork, which stops a failed EGL
+  call that reports `EGL_SUCCESS` from panicking in wgpu's GL backend).
+- Only `crates/zmail-render-web` uses the composition API
   (`Window::enable_window_composition`,
   `WindowComposition::create_native_surface`, and on Windows
   `WindowComposition::reparent` and the surfaces' compositor-recreated
@@ -59,12 +60,38 @@ What changes while the pin is on the pull request:
 ### Pull request #62379 closed
 
 The weekly `git-pins` check found #62379 closed without being merged
-(November 21, 2026), its head at `91d0a514a558` instead of the pinned
-`840e095addda`. The pin still builds and works, so nothing changes until
-there is a decision on where GPUI goes next: a pull request that replaces
-#62379, a fork Zmail maintains, or a stable tag without native window
-composition (which the web renderer of ADR 0006 needs on macOS, Windows and
-X11). Until then `scripts/bump-zed-gpui.sh` stops with a warning.
+(November 21, 2026; the Zed community bot closed it because the author's
+self-review notice was still in place), its head at `91d0a514a558`
+instead of the then pinned `840e095addda`. Zed has also started a
+standalone GPUI repository,
+[zed-industries/gpui](https://github.com/zed-industries/gpui), but as of
+November 30, 2026 it holds only a README, so there is nothing to pin there
+yet (issue #556 has the investigation).
+
+As an interim step (issue #556) the pin moved to that last head,
+`91d0a514a558`, on November 30, 2026. It brings in about seven weeks of Zed
+`main` (September 26 to November 18) with the composition API unchanged.
+The GPUI API changes Zmail had to follow:
+
+- `ScrollWheelEvent` is now `ScrollEvent`, with a `source`
+  (`ScrollSource::Pointer` or `Touch`); `PlatformInput::ScrollWheel` is
+  `PlatformInput::Scroll`, and `on_scroll_wheel` is `on_scroll`.
+- `IntoElement` has a blanket implementation for every `Element`, so the
+  hand-written identity implementations went.
+- Key handling takes the host operating system: `KeyContext::new_with_defaults`,
+  `KeybindingKeystroke::unparse` and `Keystroke::parse_with_os` take a
+  `gpui::OperatingSystem` (Zmail passes `Platform::current().gpui_os()`),
+  `Modifiers::secondary` and `Modifiers::secondary_key` take the `App`,
+  and `KeyBinding::load` takes the `App` instead of the keyboard mapper.
+  `KeyBinding::new` and `Keystroke::parse` no longer accept `secondary-`:
+  GPUI now panics on it at startup, so the built-in bindings spell it at
+  compile time with the `secondary!` macro in `zmail-ui`'s `components`.
+
+Where GPUI goes next is still open: a replacement for #62379 (in Zed or in
+the standalone repository once it has code), a fork Zmail maintains, or a
+stable tag without native window composition (which the web renderer of
+ADR 0006 needs on macOS, Windows and X11). Until then
+`scripts/bump-zed-gpui.sh` stops with a warning.
 
 ### Windows composition issues at this pin
 
@@ -74,14 +101,17 @@ DirectComposition visual, an `IUnknown` from the `windows` 0.62 crate that
 `zmail-render-web` also uses, so the handle downcasts directly. Two bugs in the
 pull request's Windows backend were found on CI (windows-latest) and are worked
 around in Zmail. Rob decided (October 26, 2026) not to report them upstream for
-now; drop the workarounds once the pin moves to code that fixes them.
+now; drop the workarounds once the pin moves to code that fixes them. Both are
+still present, unchanged, at `91d0a51` (checked November 30, 2026: the body of
+`set_surface_order` is identical to `840e095`'s, and `set_visible` still casts
+to `IDCompositionVisual3`), so the workarounds stay.
 
 1. **Nested native surfaces break the second tree rebuild.**
    `DirectComposition::set_surface_order`
-   (`crates/gpui_windows/src/directx_renderer.rs:1349` at `840e095`) empties the
-   root visual (line 1402) and GPUI's own visuals (line 1408), then adds every
+   (`crates/gpui_windows/src/directx_renderer.rs:1367` at `91d0a51`) empties the
+   root visual (line 1420) and GPUI's own visuals (line 1426), then adds every
    surface to its parent's visual (`container.AddVisual(visual, true, previous)`,
-   line 1419). A native parent's visual is never emptied, so a native surface
+   line 1437). A native parent's visual is never emptied, so a native surface
    reparented under another native surface (`WindowComposition::reparent`) is
    still attached at the next rebuild, and DirectComposition refuses to add a
    visual that already has a parent: `AddVisual` returns E_INVALIDARG
@@ -100,9 +130,9 @@ now; drop the workarounds once the pin moves to code that fixes them.
    GPUI rebuild: creating or reparenting a surface, and the end of any frame
    in which a surface's bounds changed.
 2. **A native surface cannot be hidden.** `DirectCompositionPortal::set_visible`
-   (line 1468) and `rebind_portal` (around line 1338) cast the surface's visual
+   (line 1486) and `rebind_portal` (line 1337) cast the surface's visual
    to `IDCompositionVisual3` for `SetOpacity2`, but the device comes from
-   `DCompositionCreateDevice` (`get_comp_device`, line 1812), whose visuals do
+   `DCompositionCreateDevice` (`get_comp_device`, line 1855), whose visuals do
    not implement it, so the call fails with E_NOINTERFACE (0x80004002, "No such
    interface supported"). Repro: `create_native_surface()`, then
    `platform_surface()?.set_visible(false)`. `remove_surface` and the rebind
@@ -110,28 +140,11 @@ now; drop the workarounds once the pin moves to code that fixes them.
    through WebView2 (`ICoreWebView2Controller::put_IsVisible`); GPUI's
    `set_visible` is still called.
 
-### Linux issue at this pin
-
-Not part of #62379's composition code, but present at this pin because the
-pull request is based on Zed `main` of September 26, 2026:
-`crates/gpui_linux/src/linux/wayland/client.rs:948` (at `840e095`) does
-`seat.unwrap()` and panics when the Wayland compositor offers no `wl_seat`.
-Only seatless compositors hit it, such as `weston --backend=headless`
-(repro: `zmail-app launch-ui-fixture reader-html light` with
-`WAYLAND_DISPLAY` set to one); desktop compositors always offer a seat. Zed
-fixed it upstream in
-[zed-industries/zed#64969](https://github.com/zed-industries/zed/pull/64969)
-(merged October 2, 2026): `main` now returns the error "Wayland compositor
-does not provide wl_seat" instead. No issue was filed, since it is already
-fixed. In CI the app itself runs under weston's X11 backend, which has a
-seat (the headless weston of the Wayland canary does not start GPUI).
-When the pin moves past
-#64969, check that the panic is gone and drop this note.
-
 To follow a new head of the pull request by hand: change the `rev` on both
 lines, run `cargo update -p gpui -p gpui_platform`, compare the PR's root
-`[patch.crates-io]` and `Cargo.lock` entries for `async-task` and `calloop`
-with ours, update the table above, and fix any API breakage in the same
+`[patch.crates-io]` and `Cargo.lock` entries for `async-task`, `calloop` and
+`khronos-egl` with ours, check `deny.toml`'s `allow-git` against the git
+sources in `Cargo.lock`, update the table above, and fix any API breakage in the same
 pull request.
 
 ## Current Pin
@@ -140,7 +153,7 @@ pull request.
 | | |
 | --- | --- |
 | Zed pull request | [#62379](https://github.com/zed-industries/zed/pull/62379) (closed unmerged; see the deviation above) |
-| Commit | [`840e095adddab3b7a644b137c22254fb2d111491`](https://github.com/huacnlee/zed/commit/840e095adddab3b7a644b137c22254fb2d111491) |
+| Commit | [`91d0a514a558fd0894d936c0b20469d51675e22b`](https://github.com/huacnlee/zed/commit/91d0a514a558fd0894d936c0b20469d51675e22b) |
 | Last stable tag before it | [`v1.24.2`](https://github.com/zed-industries/zed/releases/tag/v1.24.2) (`fb69067729cb16a7f6135e2c1600c26a28c59659`, 2026-10-14) |
 | Rust toolchain (the PR's `rust-toolchain.toml`) | `1.98.1` |
 <!-- zed-pin:end -->
@@ -167,8 +180,9 @@ Other upstream inputs:
   can no longer start from `gpui::Application::new()`.
 - `Cargo.toml` `[patch.crates-io]`: Zed's root manifest patches some
   crates.io crates, but `[patch]` only applies to the workspace that
-  declares it. Zmail repeats the two that change GPUI's runtime behaviour,
-  `async-task` (GPUI's executor) and `calloop` (the Linux event loop), at
+  declares it. Zmail repeats the three that change GPUI's runtime
+  behaviour, `async-task` (GPUI's executor), `calloop` (the Linux event
+  loop) and `khronos-egl` (EGL error handling under wgpu's GL backend), at
   the revisions Zed uses. The bump script re-syncs them.
 - `rust-toolchain.toml` and `rust-version`: the toolchain Zed pins at that
   tag. GPUI follows new stable Rust quickly (v1.24.2 needs at least 1.95
@@ -176,9 +190,8 @@ Other upstream inputs:
   build on what upstream tests. CI reads the channel from
   `rust-toolchain.toml`.
 - `deny.toml` `allow-git`: exactly the git repositories the pinned graph
-  uses (Zed itself, its `font-kit`, `xim-rs` and `wasm_thread` forks, the
-  `proptest` revision GPUI's `test-support` feature needs for `zmail-ui`'s
-  view tests, and the two patch sources).
+  uses (Zed itself, its `font-kit`, `xim-rs` and `oo7` forks, the `wgpu`
+  revision `gpui_wgpu` uses, and the three patch sources).
 
 ## Why Stable Release Tags
 
@@ -254,3 +267,7 @@ the same branch.
 - **October 2026 (ADR 0006):** moved off the stable tag to the head of Zed
   PR #62379 (`huacnlee/zed@840e095`) for the macOS web renderer, which
   the Windows web renderer uses too; see "Deviation From ADR 0003" above.
+- **November 30, 2026 (issue #556):** #62379 closed unmerged and the
+  standalone `zed-industries/gpui` repository has no code yet, so the pin
+  moved to the pull request's last head (`huacnlee/zed@91d0a51`) as an
+  interim step; see "Pull request #62379 closed" above.

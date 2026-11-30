@@ -187,14 +187,6 @@ pub struct WebViewport {
     child: AnyElement,
 }
 
-impl IntoElement for WebViewport {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for WebViewport {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -252,14 +244,6 @@ pub struct WebBody {
     key: WebKey,
     document: Rc<WebDocument>,
     height: Pixels,
-}
-
-impl IntoElement for WebBody {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for WebBody {

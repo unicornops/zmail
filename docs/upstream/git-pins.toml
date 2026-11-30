@@ -31,7 +31,7 @@ upstream = "zed-industries/zed"
 pull_request = 62379
 releases = "github"
 docs = "docs/upstream/zed.md"
-drop_when = "A Zed stable release contains the merged #62379 (or whatever replaces it): the weekly zed-upstream workflow then moves both lines back to that release tag."
+drop_when = "Upstream GPUI (a Zed stable release, or the standalone zed-industries/gpui repository once it has code) contains native window composition, from #62379 or whatever replaces it; #62379 closed unmerged, so Zmail pins its last head until then."
 
 [[pin]]
 crates = ["pgp"]
