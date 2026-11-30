@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.55.0](https://github.com/unicornops/zmail/compare/v0.54.0...v0.55.0) (2026-11-30)
+
+
+### Features
+
+* **accounts:** automatic replies for JMAP accounts ([#611](https://github.com/unicornops/zmail/issues/611)) ([c85046d](https://github.com/unicornops/zmail/commit/c85046dc51444327fb068dc666a85ed3eb699e53))
+
 ## [0.54.0](https://github.com/unicornops/zmail/compare/v0.53.0...v0.54.0) (2026-11-29)
 
 
