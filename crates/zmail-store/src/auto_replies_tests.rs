@@ -3,7 +3,8 @@
 //! the account.
 
 use zmail_core::{
-    AuthKind, CachePolicySummary, NewAccount, NewIdentity, ProtocolKind, auto_reply::AutoReply,
+    AuthKind, CachePolicySummary, NewAccount, NewIdentity, ProtocolKind,
+    auto_reply::{AutoReply, AutoReplyLimits},
 };
 
 use crate::LocalStore;
@@ -80,4 +81,69 @@ fn an_auto_reply_goes_with_its_account() {
     store.record_auto_reply(jane, Some(&away())).expect("kept");
     store.delete_account(jane).expect("removed");
     assert!(store.auto_replies().expect("reads").is_empty());
+}
+
+#[test]
+fn what_a_sieve_server_allows_is_kept_with_the_reply() {
+    let store = LocalStore::open_ephemeral().expect("a store");
+    let jane = jmap_account(&store, "jane@example.test");
+    // Nothing known: no limits either.
+    assert_eq!(
+        store.auto_reply_limits(jane).expect("reads"),
+        AutoReplyLimits::default()
+    );
+    let limits = AutoReplyLimits {
+        no_days: true,
+        own_filters: true,
+    };
+    store
+        .record_auto_reply_with_limits(jane, Some(&away()), limits)
+        .expect("kept");
+    assert_eq!(store.auto_reply(jane).expect("reads"), Some(away()));
+    assert_eq!(store.auto_reply_limits(jane).expect("reads"), limits);
+
+    // A reply recorded without limits (a JMAP server's) has none.
+    store
+        .record_auto_reply(jane, Some(&away()))
+        .expect("replaced");
+    assert_eq!(
+        store.auto_reply_limits(jane).expect("reads"),
+        AutoReplyLimits::default()
+    );
+
+    // Cleared with the reply.
+    store
+        .record_auto_reply_with_limits(jane, Some(&away()), limits)
+        .expect("kept");
+    store
+        .record_auto_reply_with_limits(jane, None, limits)
+        .expect("cleared");
+    assert_eq!(store.auto_reply(jane).expect("reads"), None);
+    assert_eq!(
+        store.auto_reply_limits(jane).expect("reads"),
+        AutoReplyLimits::default()
+    );
+}
+
+#[test]
+fn the_limits_migration_keeps_the_replies_recorded_before_it() {
+    let store = LocalStore::open_ephemeral().expect("a store");
+    let jane = jmap_account(&store, "jane@example.test");
+    store.record_auto_reply(jane, Some(&away())).expect("kept");
+    // The store as it was before migration 0045.
+    store
+        .connection()
+        .expect("connection")
+        .execute_batch(
+            "ALTER TABLE account_auto_replies DROP COLUMN no_days;
+             ALTER TABLE account_auto_replies DROP COLUMN own_filters;
+             DELETE FROM schema_migrations WHERE version = '0045_auto_reply_limits';",
+        )
+        .expect("rolled back");
+    store.apply_migrations().expect("migrates");
+    assert_eq!(store.auto_reply(jane).expect("reads"), Some(away()));
+    assert_eq!(
+        store.auto_reply_limits(jane).expect("reads"),
+        AutoReplyLimits::default()
+    );
 }

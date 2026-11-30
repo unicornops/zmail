@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod connection_tests;
 mod qresync;
+pub mod sieve;
 #[cfg(test)]
 mod search_tests;
 mod stall;

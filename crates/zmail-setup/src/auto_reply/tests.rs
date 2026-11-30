@@ -1,12 +1,12 @@
 use zmail_core::{
     ProtocolKind,
-    auto_reply::{AutoReply, AutoReplyChange},
+    auto_reply::{AutoReply, AutoReplyChange, AutoReplyLimits, NO_DAYS_REFUSAL},
     time::{Date, TimeZone, clock_at},
 };
 
 use super::{
     AutoReplyField, AutoReplyForm, Availability, availability, change, messages, notice, status,
-    validate,
+    validate, validate_with,
 };
 
 /// One hour ahead of UTC, as Dublin and London are not in winter; a fixed
@@ -188,7 +188,7 @@ fn a_change_holds_only_what_the_user_changed() {
 #[test]
 fn what_each_account_says() {
     let now = clock_at("2026-11-29T10:00:00+01:00").expect("a clock");
-    let jmap = |stored| availability(ProtocolKind::Jmap, stored);
+    let jmap = |stored| availability(ProtocolKind::Jmap, stored, AutoReplyLimits::default());
     assert_eq!(
         status(&jmap(Some(away())), &now),
         "From 20 Dec to 4 Jan 2027"
@@ -226,15 +226,15 @@ fn what_each_account_says() {
         "Not available for this account: its server doesn't offer automatic replies."
     );
     assert_eq!(
-        status(&availability(ProtocolKind::Imap, Some(away())), &now),
-        "Not available for this account yet: Zmail sets automatic replies on JMAP accounts only."
-    );
-    assert_eq!(
-        status(&availability(ProtocolKind::Proton, None), &now),
+        status(
+            &availability(ProtocolKind::Proton, None, AutoReplyLimits::default()),
+            &now
+        ),
         "Not available for this account yet: Zmail can't set Proton Mail's automatic replies."
     );
-    assert!(availability(ProtocolKind::Jmap, Some(away())).can_change());
-    assert!(!availability(ProtocolKind::Imap, Some(away())).can_change());
+    assert!(
+        availability(ProtocolKind::Jmap, Some(away()), AutoReplyLimits::default()).can_change()
+    );
 
     // The quiet notice beside the account.
     assert_eq!(
@@ -260,5 +260,88 @@ fn what_each_account_says() {
     assert_eq!(
         messages::refused("Fastmail", "forbidden"),
         "Fastmail's server didn't take the automatic replies: forbidden"
+    );
+}
+
+#[test]
+fn imap_accounts_have_them_through_their_sieve_server() {
+    let now = clock_at("2026-11-29T10:00:00+01:00").expect("a clock");
+    let imap = |stored, limits| availability(ProtocolKind::Imap, stored, limits);
+    let none = AutoReplyLimits::default();
+
+    // A sync found ManageSieve with the vacation extension.
+    let available = imap(Some(away()), none);
+    assert_eq!(available, Availability::Available(away()));
+    assert!(available.can_change());
+    assert!(available.days_allowed());
+    assert_eq!(status(&available, &now), "From 20 Dec to 4 Jan 2027");
+
+    // Without the date extension: the reply, but no days.
+    let undated = imap(
+        Some(AutoReply::default()),
+        AutoReplyLimits {
+            no_days: true,
+            ..none
+        },
+    );
+    assert_eq!(undated, Availability::Undated(AutoReply::default()));
+    assert!(undated.can_change());
+    assert!(!undated.days_allowed());
+    assert_eq!(undated.reply(), Some(&AutoReply::default()));
+    assert_eq!(status(&undated, &now), "Off");
+
+    // The user's own filters are active: Zmail won't touch them.
+    let own = imap(
+        Some(AutoReply::default()),
+        AutoReplyLimits {
+            own_filters: true,
+            no_days: true,
+        },
+    );
+    assert_eq!(own, Availability::OwnFilters);
+    assert!(!own.can_change());
+    assert_eq!(own.reply(), None);
+    assert_eq!(
+        status(&own, &now),
+        "Not available for this account: your server already runs its own mail filters, \
+         and Zmail won't change them."
+    );
+
+    // No ManageSieve found (or not looked for yet).
+    assert_eq!(imap(None, none), Availability::NotOffered);
+    assert_eq!(
+        status(&imap(None, none), &now),
+        "Not available for this account: its server doesn't offer automatic replies."
+    );
+}
+
+#[test]
+fn a_server_without_days_refuses_them_in_the_form() {
+    let today = day("2026-11-29");
+    assert!(validate_with(&form(), today, true).is_empty());
+    assert_eq!(
+        validate(&form(), today),
+        validate_with(&form(), today, true)
+    );
+    assert_eq!(
+        validate_with(&form(), today, false),
+        [
+            (AutoReplyField::FirstDay, NO_DAYS_REFUSAL.to_owned()),
+            (AutoReplyField::LastDay, NO_DAYS_REFUSAL.to_owned()),
+        ]
+    );
+    let mut last_only = form();
+    last_only.set_value(AutoReplyField::FirstDay, String::new());
+    assert_eq!(
+        validate_with(&last_only, today, false),
+        [(AutoReplyField::LastDay, NO_DAYS_REFUSAL.to_owned())]
+    );
+    let mut undated = last_only;
+    undated.set_value(AutoReplyField::LastDay, " ".to_owned());
+    assert!(validate_with(&undated, today, false).is_empty());
+    assert_eq!(
+        NO_DAYS_REFUSAL,
+        "This server can't keep automatic replies to set days. Leave the days empty, \
+         and switch them off when you are back."
     );
 }

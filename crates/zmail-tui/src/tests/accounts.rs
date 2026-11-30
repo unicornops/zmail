@@ -1958,7 +1958,8 @@ fn change_shows_automatic_replies_and_their_form_checks_them() {
     let (mut app, _) = setup_app(store.clone(), environment(), true);
     keys(&mut app, "sa");
 
-    // An IMAP account: why there are none.
+    // An IMAP account whose server Zmail found no ManageSieve on: why
+    // there are none.
     keys(&mut app, "c");
     for _ in 0..crate::accounts::AUTO_REPLY_ROW {
         key(&mut app, KeyCode::Down);
@@ -1968,9 +1969,7 @@ fn change_shows_automatic_replies_and_their_form_checks_them() {
     key(&mut app, KeyCode::Enter);
     assert_eq!(
         app.status.as_deref(),
-        Some(
-            "Not available for this account yet: Zmail sets automatic replies on JMAP accounts only"
-        )
+        Some("Not available for this account: its server doesn't offer automatic replies")
     );
     assert!(
         app.edit

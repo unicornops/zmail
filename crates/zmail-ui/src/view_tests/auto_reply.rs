@@ -6,7 +6,8 @@
 
 use gpui::{TestAppContext, px, size};
 use zmail_core::{
-    AuthKind, CachePolicySummary, NewAccount, NewIdentity, ProtocolKind, auto_reply::AutoReply,
+    AuthKind, CachePolicySummary, NewAccount, NewIdentity, ProtocolKind,
+    auto_reply::{AutoReply, AutoReplyLimits},
 };
 use zmail_setup::auto_reply::AutoReplyField;
 use zmail_store::LocalStore;
@@ -91,11 +92,10 @@ fn accounts_say_whether_automatic_replies_are_on(cx: &mut TestAppContext) {
         status(plain, &mut window_cx).as_deref(),
         Some("Not available for this account: its server doesn't offer automatic replies.")
     );
+    // An IMAP account whose server Zmail found no ManageSieve on.
     assert_eq!(
         status(imap, &mut window_cx).as_deref(),
-        Some(
-            "Not available for this account yet: Zmail sets automatic replies on JMAP accounts only."
-        )
+        Some("Not available for this account: its server doesn't offer automatic replies.")
     );
     for account_id in [away, plain, imap] {
         assert!(drawn(
@@ -183,5 +183,108 @@ fn the_dialog_shows_the_reply_and_checks_it_before_sending(cx: &mut TestAppConte
     assert!(
         root.read_with(&window_cx, |root, cx| root.toast_messages(cx))
             .contains(&"Nothing changed.".to_owned())
+    );
+}
+
+/// Two IMAP accounts whose syncs found ManageSieve: one free to have
+/// Zmail's script, one whose own filters are active.
+fn seed_sieve_accounts(store: &LocalStore) -> (i64, i64) {
+    let account = |name: &str, email: &str| NewAccount {
+        display_name: name.to_owned(),
+        protocol: ProtocolKind::Imap,
+        auth: AuthKind::Password,
+        endpoint: "imaps://mail.example.test".to_owned(),
+        username: email.to_owned(),
+        cache_policy: CachePolicySummary::performance_first(),
+        outgoing: None,
+        identities: vec![NewIdentity {
+            display_name: "Rob".to_owned(),
+            email_address: email.to_owned(),
+            signature: String::new(),
+            is_primary: true,
+        }],
+    };
+    let free = store
+        .insert_account(&account("Dovecot", "rob@dovecot.test"))
+        .expect("stored");
+    let filtered = store
+        .insert_account(&account("Filtered", "rob@filtered.test"))
+        .expect("stored");
+    store
+        .record_auto_reply_with_limits(
+            free,
+            Some(&AutoReply {
+                enabled: true,
+                from_date: None,
+                to_date: None,
+                subject: None,
+                text_body: Some("Away this week.".to_owned()),
+                html_body: None,
+            }),
+            AutoReplyLimits {
+                no_days: true,
+                own_filters: false,
+            },
+        )
+        .expect("kept");
+    store
+        .record_auto_reply_with_limits(
+            filtered,
+            Some(&AutoReply::default()),
+            AutoReplyLimits {
+                no_days: false,
+                own_filters: true,
+            },
+        )
+        .expect("kept");
+    (free, filtered)
+}
+
+#[gpui::test]
+fn imap_accounts_with_managesieve_have_them_unless_their_own_filters_run(cx: &mut TestAppContext) {
+    let mut seeded = (0, 0);
+    let (_view, cx, _harness) = open_workspace_with(
+        cx,
+        Setup::Mail,
+        |_| InitialView::Settings(SettingsSection::Accounts),
+        |store| seeded = seed_sieve_accounts(store),
+    );
+    let (free, filtered) = seeded;
+    let (root, mut window_cx) = settings_window(cx);
+    window_cx.simulate_resize(size(px(820.0), px(3200.0)));
+    window_cx.run_until_parked();
+    let accounts = root.read_with(&window_cx, |root, _| root.accounts().clone());
+    let status = |account_id: i64, cx: &mut gpui::VisualTestContext| {
+        accounts.read_with(cx, |accounts, _| accounts.auto_reply_status(account_id))
+    };
+    assert_eq!(status(free, &mut window_cx).as_deref(), Some("On"));
+    assert_eq!(
+        status(filtered, &mut window_cx).as_deref(),
+        Some(
+            "Not available for this account: your server already runs its own mail filters, \
+             and Zmail won't change them."
+        )
+    );
+    assert!(drawn(format!("auto-reply-edit-{free}"), &mut window_cx));
+    assert!(!drawn(
+        format!("auto-reply-edit-{filtered}"),
+        &mut window_cx
+    ));
+
+    // A server without days says so when a day is given.
+    click_on(format!("auto-reply-edit-{free}"), &mut window_cx);
+    let first_day = accounts.read_with(&window_cx, |accounts, _| {
+        accounts.auto_reply_input(AutoReplyField::FirstDay)
+    });
+    first_day.update(&mut window_cx, |input, cx| input.set_text("2099-01-01", cx));
+    window_cx.run_until_parked();
+    click_on("auto-reply-save".into(), &mut window_cx);
+    assert!(accounts.read_with(&window_cx, |accounts, _| accounts.auto_reply_editor_open()));
+    assert_eq!(
+        accounts.read_with(&window_cx, |accounts, _| accounts.auto_reply_errors()),
+        [(
+            AutoReplyField::FirstDay,
+            zmail_core::auto_reply::NO_DAYS_REFUSAL.to_owned()
+        )]
     );
 }

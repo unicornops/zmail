@@ -10507,6 +10507,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "async-imap",
+ "base64 0.23.1",
  "futures-util",
  "mail-parser",
  "serde",

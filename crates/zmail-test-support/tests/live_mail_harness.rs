@@ -1915,3 +1915,158 @@ fn snoozes_into_a_folder_it_makes_and_wakes_back_to_the_inbox_unread() -> Result
     harness.down()?;
     Ok(())
 }
+
+/// Automatic replies on an IMAP account through Dovecot's ManageSieve
+/// (Pigeonhole, port 4190, STARTTLS with the test CA's certificate,
+/// #138): a sync finds the server offers them; switching them on from
+/// Zmail uploads and activates its own `zmail-vacation` script, which
+/// reads back as it was saved, subject and message escaped whatever they
+/// hold; switching them off deactivates it and keeps it; and with the
+/// user's own script active, Zmail refuses and leaves it as it was.
+#[test]
+#[ignore = "requires docker compose and the Phase 2b live mail harness"]
+fn automatic_replies_go_through_managesieve_on_dovecot() -> Result<()> {
+    use zmail_core::auto_reply::{
+        AutoReplyChange, AutoReplyLimits, AutoReplyPhase, OWN_FILTERS_REFUSAL,
+    };
+    use zmail_imap::sieve::{
+        SCRIPT_NAME, SieveAutoReply, managesieve::ManageSieve, managesieve::SieveServer,
+        read_auto_reply, script::MARKER,
+    };
+
+    let _harness_lock = live_harness_lock();
+    let harness = DockerMailHarness::start()?;
+    zmail_security::tls::test_ca::trust();
+    let runtime = Builder::new_current_thread().enable_all().build()?;
+    let server = SieveServer::for_imap_endpoint(MAIL_HARNESS_DOVECOT_ENDPOINT)?;
+    ensure!(server.port == 4190, "ManageSieve's own port");
+
+    let store = Arc::new(LocalStore::open_ephemeral()?);
+    let account_id = store.insert_account(&dovecot_account())?;
+    let secrets: Arc<dyn SecretStore> = InMemorySecretStore::shared();
+    secrets.set_account_secret(account_id, MAIL_HARNESS_DOVECOT_PASSWORD)?;
+    let background = BackgroundRuntime::start(2)?;
+    let sync_service = SyncService::new(background.handle().clone(), store.clone(), secrets);
+
+    // The sync finds ManageSieve with vacation, date and relational.
+    sync_service
+        .sync_account_and_wait(account_id)
+        .with_context(|| harness.logs("dovecot", 60))?;
+    ensure!(
+        store.auto_reply(account_id)? == Some(zmail_core::auto_reply::AutoReply::default()),
+        "off, and offered: {:?}\n{}",
+        store.auto_reply(account_id)?,
+        harness.logs("dovecot", 60)
+    );
+    ensure!(store.auto_reply_limits(account_id)? == AutoReplyLimits::default());
+
+    // On, from Zmail, with text that has to be escaped.
+    let subject = "Away \"for now\" \\ back soon";
+    let message = ".\n..\n.hidden\nkeep;\n}\n# not a comment\n${hex:41}\nGrüße, Rob";
+    let saved = runtime
+        .block_on(sync_service.set_auto_reply_and_wait(
+            account_id,
+            AutoReplyChange {
+                enabled: Some(true),
+                from_date: Some(Some("2020-01-01T00:00:00Z".to_owned())),
+                to_date: Some(Some("2099-01-01T00:00:00Z".to_owned())),
+                subject: Some(Some(subject.to_owned())),
+                text_body: Some(Some(message.to_owned())),
+                html_body: None,
+            },
+        ))
+        .with_context(|| harness.logs("dovecot", 60))?;
+    ensure!(saved.enabled, "{saved:?}");
+    ensure!(saved.subject.as_deref() == Some(subject), "{saved:?}");
+    ensure!(saved.text_body.as_deref() == Some(message), "{saved:?}");
+    ensure!(saved.from_date.as_deref() == Some("2020-01-01T00:00:00Z"));
+    ensure!(saved.to_date.as_deref() == Some("2099-01-01T00:00:00Z"));
+    ensure!(saved.phase_at(zmail_core::time::Stamp::now()) == AutoReplyPhase::On);
+    ensure!(store.auto_reply(account_id)? == Some(saved.clone()));
+
+    // Read back on its own: the script is Zmail's, and active.
+    let read = runtime.block_on(read_auto_reply(
+        &server,
+        MAIL_HARNESS_DOVECOT_LOGIN,
+        MAIL_HARNESS_DOVECOT_PASSWORD,
+        AuthKind::Password,
+    ))?;
+    ensure!(
+        read == SieveAutoReply::Read {
+            reply: saved.clone(),
+            limits: AutoReplyLimits::default(),
+        },
+        "{read:?}"
+    );
+    let mut session = runtime.block_on(ManageSieve::connect(&server))?;
+    runtime.block_on(session.authenticate(
+        MAIL_HARNESS_DOVECOT_LOGIN,
+        MAIL_HARNESS_DOVECOT_PASSWORD,
+        AuthKind::Password,
+    ))?;
+    let scripts = runtime.block_on(session.list_scripts())?;
+    ensure!(
+        scripts.len() == 1 && scripts[0].name == SCRIPT_NAME && scripts[0].active,
+        "{scripts:?}"
+    );
+    let script = runtime.block_on(session.get_script(SCRIPT_NAME))?;
+    ensure!(script.starts_with(MARKER), "{script}");
+
+    // Off: deactivated, kept.
+    let off = runtime.block_on(sync_service.set_auto_reply_and_wait(
+        account_id,
+        AutoReplyChange {
+            enabled: Some(false),
+            ..AutoReplyChange::default()
+        },
+    ))?;
+    ensure!(
+        !off.enabled && off.text_body.as_deref() == Some(message),
+        "{off:?}"
+    );
+    let scripts = runtime.block_on(session.list_scripts())?;
+    ensure!(
+        scripts.len() == 1 && !scripts[0].active,
+        "kept, inactive: {scripts:?}"
+    );
+
+    // The user's own filters, active: Zmail refuses and changes nothing.
+    let filters = "require \"fileinto\";\r\nif header :contains \"subject\" \"[list]\" {\r\n  fileinto \"INBOX\";\r\n}\r\n";
+    runtime.block_on(session.put_script("my-filters", filters))?;
+    runtime.block_on(session.set_active("my-filters"))?;
+    let error = runtime
+        .block_on(sync_service.set_auto_reply_and_wait(
+            account_id,
+            AutoReplyChange {
+                enabled: Some(true),
+                ..AutoReplyChange::default()
+            },
+        ))
+        .err()
+        .context("Zmail should refuse beside the user's own filters")?;
+    ensure!(error.to_string() == OWN_FILTERS_REFUSAL, "{error:#}");
+    ensure!(
+        store.auto_reply_limits(account_id)?.own_filters,
+        "the store knows why"
+    );
+    let scripts = runtime.block_on(session.list_scripts())?;
+    ensure!(
+        scripts
+            .iter()
+            .any(|script| script.name == "my-filters" && script.active),
+        "{scripts:?}"
+    );
+    ensure!(runtime.block_on(session.get_script("my-filters"))? == filters);
+    ensure!(
+        runtime
+            .block_on(session.get_script(SCRIPT_NAME))?
+            .starts_with(MARKER),
+        "Zmail's own script is still there"
+    );
+    runtime.block_on(session.set_active(""))?;
+    runtime.block_on(session.delete_script("my-filters"))?;
+    runtime.block_on(session.logout());
+
+    harness.down()?;
+    Ok(())
+}
