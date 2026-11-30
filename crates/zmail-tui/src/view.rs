@@ -1544,7 +1544,9 @@ when others got it too, Zmail asks whether to reply to all
   F          forward the message, with its text
   T          the Outbox, from the Main Menu (or Outbox in the Folder List): \
 messages waiting to send or that couldn't be sent. R sends a failed one \
-again; D takes back one that hasn't started sending.
+again; D takes back one that hasn't started sending; F forgets the keys \
+saved for the recipient whose keys stopped one, after warning that it may \
+then go unencrypted, and sends it again.
   Compose works like Pico. Up and Down, Enter and Tab move between the \
 fields; Tab in To, Cc and Bcc completes an address you have used before, \
 again to go through the matches.

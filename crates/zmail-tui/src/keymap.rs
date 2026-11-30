@@ -80,6 +80,7 @@ pub const ACTIONS: &[(&str, Cmd)] = &[
     ("Forward", Cmd::Forward),
     ("Outbox", Cmd::Outbox),
     ("Retry", Cmd::Retry),
+    ("ForgetKeys", Cmd::ForgetKeys),
     ("CancelSend", Cmd::CancelSend),
     ("DeleteDraft", Cmd::DeleteDraft),
     ("AddressBook", Cmd::AddressBook),

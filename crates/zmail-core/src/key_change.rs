@@ -299,6 +299,35 @@ impl fmt::Display for EncryptionKeyMissing {
 
 impl std::error::Error for EncryptionKeyMissing {}
 
+/// The recipient whose saved keys stopped `job`, read from its failure
+/// ([`PinnedKeyChanged`] or [`EncryptionKeyMissing`]): the address whose
+/// keys "Forget saved keys and send" forgets. `None` for a job that is not
+/// failed, or failed for another reason.
+pub fn stopped_over_keys(job: &crate::OutboxJobSummary) -> Option<String> {
+    let message = job
+        .last_error_message
+        .as_deref()
+        .filter(|_| job.state == crate::OutboxJobState::Failed)?;
+    PinnedKeyChanged::of_message(message)
+        .map(|change| change.recipient)
+        .or_else(|| EncryptionKeyMissing::of_message(message).map(|missing| missing.recipient))
+}
+
+/// The title of the question asked before forgetting the keys saved for
+/// `recipient` and sending again (#649).
+pub fn forget_saved_keys_title(recipient: &str) -> String {
+    format!("Forget the saved keys for {recipient} and send?")
+}
+
+/// What the question says: once the saved keys are forgotten, the message
+/// goes as the contact says now, which may mean unencrypted (#649). The
+/// same words in the desktop app and the terminal UI.
+pub fn forget_saved_keys_warning(recipient: &str) -> String {
+    format!(
+        "Zmail forgets the keys it saved for {recipient} and sends this message again as your Proton contact for them says now. That may mean sending it unencrypted, so that the mail servers it passes through can read it, or encrypting it to a key you have not checked. Go on only if you changed the contact on purpose."
+    )
+}
+
 /// A fingerprint in groups of four, for reading aloud or comparing by eye.
 pub fn grouped_fingerprint(fingerprint: &str) -> String {
     fingerprint

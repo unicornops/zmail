@@ -1070,6 +1070,38 @@ impl MailActions {
         Ok(())
     }
 
+    /// Forgets every key Zmail saved for the recipient whose keys stopped
+    /// outbox job `job_id` (the pins remembered from their contact card
+    /// and the keys the user trusted, on the job's account), then requeues
+    /// the job, as if Zmail had never seen the card. Returns the job's
+    /// account, whose outbox the caller asks the sync service to process.
+    ///
+    /// `recipient` is the address the user was shown and warned about
+    /// ([`zmail_core::key_change::forget_saved_keys_warning`]); if the
+    /// job's failure names another, or the job did not stop over a
+    /// recipient's keys, nothing is forgotten.
+    pub fn forget_saved_keys_and_retry(
+        &mut self,
+        job_id: i64,
+        recipient: &str,
+        events: &mut impl FnMut(MailEvent),
+    ) -> Result<i64> {
+        let job = self
+            .store
+            .list_outbox_jobs(None)?
+            .into_iter()
+            .find(|job| job.id == job_id)
+            .with_context(|| format!("outbox job {job_id} does not exist"))?;
+        let named = zmail_core::key_change::stopped_over_keys(&job)
+            .with_context(|| format!("outbox job {job_id} did not stop over a recipient's keys"))?;
+        if !named.trim().eq_ignore_ascii_case(recipient.trim()) {
+            bail!("outbox job {job_id} stopped over the keys of {named}, not {recipient}");
+        }
+        self.store.forget_recipient_keys(job.account_id, &named)?;
+        self.retry_outbox_job(job_id, events)?;
+        Ok(job.account_id)
+    }
+
     // -----------------------------------------------------------------------
     // Helpers
     // -----------------------------------------------------------------------

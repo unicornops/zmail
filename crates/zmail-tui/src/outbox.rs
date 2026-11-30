@@ -9,9 +9,12 @@
 //!   that hasn't started sending (the store can't take back the others),
 //!   which returns it to the postponed messages. A message scheduled with
 //!   Send Later says when it goes; `D` takes it back too, and Send Now and
-//!   Change Time are in the Zmail window. A refused sign-in points to
-//!   Setup → Accounts, where the account signs in again; key decisions
-//!   are made in the Zmail window.
+//!   Change Time are in the Zmail window. `F` forgets the keys Zmail
+//!   saved for the recipient whose keys stopped a message, after warning
+//!   that it may then go unencrypted, and sends it again
+//!   ([`MailActions::forget_saved_keys_and_retry`], #649). A refused
+//!   sign-in points to Setup → Accounts, where the account signs in
+//!   again; trusting a recipient's new key is done in the Zmail window.
 //!
 //! Store refusals (a message queued or sent behind the screen's back)
 //! are said in the window's plain sentences ([`App::report`]).
@@ -19,10 +22,14 @@
 //!   deletes one after asking.
 //!
 //! [`MailActions::retry_outbox_job`]: zmail_actions::MailActions::retry_outbox_job
+//! [`MailActions::forget_saved_keys_and_retry`]: zmail_actions::MailActions::forget_saved_keys_and_retry
 
 use zmail_core::{
     DraftSummary, OutboxJobState, OutboxJobSummary, is_interrupted_send,
-    key_change::{EncryptionKeyMissing, PinnedKeyChanged},
+    key_change::{
+        EncryptionKeyMissing, PinnedKeyChanged, forget_saved_keys_title, forget_saved_keys_warning,
+        stopped_over_keys,
+    },
     reauth::ReauthReason,
     text::count_noun,
     time::{HourCycle, Stamp, ZonedDateTime, format_wake_time, parse_timestamp},
@@ -104,16 +111,19 @@ fn status(
             false,
             false,
         ),
+        // Trusting the new key is done in the Zmail window, where the
+        // fingerprints can be compared; `F` forgets the saved keys.
         OutboxJobState::Failed if key_change => (
-            "A recipient\u{2019}s key changed (decide in the Zmail window)".to_owned(),
+            "A recipient\u{2019}s key changed (F forgets saved keys; trust in the Zmail window)"
+                .to_owned(),
             true,
             false,
             false,
         ),
-        // `R` sends it again once the contact is fixed in Proton Mail;
-        // forgetting the saved keys is done in the Zmail window.
+        // `R` sends it again once the contact is fixed in Proton Mail; `F`
+        // forgets the saved keys.
         OutboxJobState::Failed if saved_keys => (
-            "Can\u{2019}t encrypt to a recipient (decide in the Zmail window)".to_owned(),
+            "Can\u{2019}t encrypt to a recipient (F forgets saved keys)".to_owned(),
             true,
             true,
             false,
@@ -276,6 +286,45 @@ impl App {
         self.load_outbox();
     }
 
+    /// `F` in the Outbox: asks before forgetting the keys Zmail saved for
+    /// the recipient whose keys stopped the message, since it may then go
+    /// unencrypted.
+    pub(crate) fn ask_forget_saved_keys(&mut self) {
+        let Some(row) = self.outbox.get(self.outbox_cursor) else {
+            self.status = Some("The Outbox is empty".to_owned());
+            return;
+        };
+        match stopped_over_keys(&row.job) {
+            Some(recipient) => {
+                self.prompt = Some(Prompt::ForgetSavedKeys {
+                    job_id: row.job.id,
+                    recipient,
+                });
+            }
+            None => self.status = Some(format!("{}: no saved keys to forget", row.status)),
+        }
+    }
+
+    /// Forgets the keys saved for `recipient`, confirmed, and sends job
+    /// `job_id` again.
+    pub(crate) fn forget_saved_keys(&mut self, job_id: i64, recipient: &str) {
+        match self
+            .actions
+            .forget_saved_keys_and_retry(job_id, recipient, &mut |_| {})
+        {
+            Ok(account_id) => {
+                // As `R`: the pass runs here when this Zmail syncs, else
+                // the one that does picks it up.
+                if let Some(sync) = &self.sync {
+                    let _ = sync.process_outbox(Some(account_id));
+                }
+                self.status = Some("Saved keys forgotten. Sending the message again.".to_owned());
+            }
+            Err(error) => self.report(error),
+        }
+        self.load_outbox();
+    }
+
     /// `D` in the Outbox: takes back a message that hasn't started sending.
     pub(crate) fn cancel_outbox(&mut self) {
         let Some(row) = self.outbox.get(self.outbox_cursor).cloned() else {
@@ -366,6 +415,16 @@ impl App {
             },
         )
     }
+}
+
+/// The warning `F` asks before forgetting the keys saved for
+/// `recipient`: the desktop app's words, filtered for the terminal.
+pub(crate) fn forget_question(recipient: &str) -> String {
+    sanitize_line(&format!(
+        "{} {} (y/n)",
+        forget_saved_keys_title(recipient),
+        forget_saved_keys_warning(recipient)
+    ))
 }
 
 #[cfg(test)]

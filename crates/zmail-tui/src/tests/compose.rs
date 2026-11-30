@@ -1167,6 +1167,11 @@ fn f_in_the_outbox_forgets_saved_keys_after_a_warning() {
     // F asks first, naming the recipient and saying the message may go
     // unencrypted. N forgets nothing.
     app.outbox_cursor = row(&app, "Key changed");
+    // Such a message can't be taken back: F takes D's place on the bar.
+    let screen = text_of(&draw(&mut app, 80, 24));
+    assert!(screen.contains("F ForgetKeys"), "{screen}");
+    assert!(!screen.contains("D TakeBack"), "{screen}");
+    assert!(screen.contains("Q Quit"), "{screen}");
     keys(&mut app, "f");
     let question = app.prompt_text().expect("asked");
     assert!(question.contains("kai@example.test"), "{question}");

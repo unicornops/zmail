@@ -188,6 +188,9 @@ pub enum Cmd {
     Outbox,
     /// Send a failed message again (the Outbox).
     Retry,
+    /// Forget the keys saved for the recipient whose keys stopped a
+    /// message, after a warning, and send it again (the Outbox, #649).
+    ForgetKeys,
     /// Take a queued message back (the Outbox).
     CancelSend,
     /// Delete a postponed message.
@@ -286,6 +289,7 @@ impl Cmd {
             Self::Forward => "Forward the message",
             Self::Outbox => "Go to the Outbox",
             Self::Retry => "Send a failed message again",
+            Self::ForgetKeys => "Forget a recipient's saved keys and send again",
             Self::CancelSend => "Take a queued message back",
             Self::DeleteDraft => "Delete the postponed message",
             Self::AddressBook => "The address book",
@@ -403,6 +407,15 @@ pub enum Prompt {
         message_id: i64,
         /// What is offered.
         offer: Box<zmail_security::unsubscribe::Unsubscribe>,
+    },
+    /// "Forget the saved keys for … and send?" (#649): the warning before
+    /// the keys saved for a recipient are forgotten and the message is
+    /// sent again, maybe unencrypted.
+    ForgetSavedKeys {
+        /// The outbox job.
+        job_id: i64,
+        /// The recipient whose saved keys stopped it.
+        recipient: String,
     },
     /// "Remove this account from this computer?"
     RemoveAccount {
@@ -1493,6 +1506,7 @@ impl App {
                 'r' if triage => Cmd::Reply,
                 'f' if triage => Cmd::Forward,
                 'r' if self.screen == Screen::Outbox => Cmd::Retry,
+                'f' if self.screen == Screen::Outbox => Cmd::ForgetKeys,
                 'd' if self.screen == Screen::Outbox => Cmd::CancelSend,
                 'd' if self.screen == Screen::Postponed => Cmd::DeleteDraft,
                 // Undo, and Undo Send while its delay lasts.
@@ -1616,6 +1630,7 @@ impl App {
             }
             Some(
                 Prompt::Confirm(_)
+                | Prompt::ForgetSavedKeys { .. }
                 | Prompt::RemoveAccount { .. }
                 | Prompt::RemoveIdentity { .. }
                 | Prompt::IdentityToServer { .. },
@@ -1859,7 +1874,15 @@ impl App {
                 entry("P", "PrevMsg", Prev),
                 entry("N", "NextMsg", Next),
                 entry("R", "Retry", Retry),
-                entry("D", "TakeBack", CancelSend),
+                // A message stopped over a recipient's keys has failed, so
+                // it can't be taken back: `F` takes `D`'s place.
+                if self.outbox.get(self.outbox_cursor).is_some_and(|row| {
+                    zmail_core::key_change::stopped_over_keys(&row.job).is_some()
+                }) {
+                    entry("F", "ForgetKeys", ForgetKeys)
+                } else {
+                    entry("D", "TakeBack", CancelSend)
+                },
                 entry("C", "Compose", Compose),
                 entry("M", "Main Menu", MainMenu),
                 entry("H", "Privacy", Privacy),
@@ -1965,6 +1988,7 @@ impl App {
             Cmd::Forward => self.forward(),
             Cmd::Outbox => self.open_outbox(),
             Cmd::Retry => self.retry_outbox(),
+            Cmd::ForgetKeys => self.ask_forget_saved_keys(),
             Cmd::CancelSend => self.cancel_outbox(),
             Cmd::DeleteDraft => self.delete_postponed(),
             Cmd::Pico(pico) => self.pico(pico),
@@ -2549,6 +2573,14 @@ impl App {
             Prompt::Unsubscribe { message_id, offer } => {
                 self.prompt = None;
                 self.unsubscribe_answer(message_id, *offer, key.code);
+            }
+            Prompt::ForgetSavedKeys { job_id, recipient } => {
+                self.prompt = None;
+                if matches!(key.code, KeyCode::Char('y' | 'Y')) {
+                    self.forget_saved_keys(job_id, &recipient);
+                } else {
+                    self.status = Some("Nothing forgotten".to_owned());
+                }
             }
             Prompt::RemoveAccount { account_id, .. } => {
                 self.prompt = None;
@@ -3228,6 +3260,7 @@ impl App {
                 permanent,
             } => crate::triage::delete_for_good_question(*permanent, thread_ids.len()),
             Prompt::Unsubscribe { offer, .. } => crate::unsubscribe::question(offer),
+            Prompt::ForgetSavedKeys { recipient, .. } => crate::outbox::forget_question(recipient),
             Prompt::RemoveAccount { account_id, lines } => self.remove_question(*account_id, lines),
             Prompt::RemoveIdentity {
                 email,

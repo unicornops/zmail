@@ -504,15 +504,20 @@ message to. ...". It is never sent in clear. A record that does not
 require encryption leaves an external recipient with no key to Bridge's
 rules.
 
-The user can forget a recipient's record: "Forget saved keys and send"
-in the key change dialog, and "Forget Saved Keys…" on an outbox row
-stopped by `EncryptionKeyMissing`, whose dialog also offers "Send
+The user can forget a recipient's record: "Forget saved keys and
+send…" in the key change dialog, and "Forget Saved Keys…" on an outbox
+row stopped by `EncryptionKeyMissing`, whose dialog also offers "Send
 again" once the contact is fixed. Forgetting removes the remembered
 pins and every key trusted for that address on that account, then sends
-again as if Zmail had never seen the card, which may mean unencrypted;
-the dialog says so. The terminal UI points to the Zmail window for
-this, as for a key change. Bridge keeps nothing of the kind, so this is
-a deviation for the same reason as pinned keys that no longer match.
+again as if Zmail had never seen the card, which may mean unencrypted.
+So nothing is forgotten until the user has answered a warning saying so
+(#649): "Forget the saved keys for `<recipient>` and send?", with Cancel
+focused and "Forget and Send" (`zmail_core::key_change::
+forget_saved_keys_warning`). The terminal UI's Outbox does the same with
+`F`, after the same warning as a y/n question; trusting a new key is
+still done in the Zmail window, where the fingerprints can be compared.
+Bridge keeps nothing of the kind, so this is a deviation for the same
+reason as pinned keys that no longer match.
 
 If Proton accounts with post-quantum keys need support later, `pgp`'s
 `pqc` feature adds them. Messages compressed with bzip2 by external

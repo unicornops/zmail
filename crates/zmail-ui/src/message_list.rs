@@ -30,7 +30,10 @@ use std::sync::Arc;
 use zmail_core::{
     AccountColor, DraftSummary, MailboxRole, MailboxSelection, MailboxSummary, OutboxJobSummary,
     SearchHit, ThreadFilter, ThreadSummary, VirtualMailbox,
-    key_change::{EncryptionKeyMissing, PinnedKeyChanged, grouped_fingerprint},
+    key_change::{
+        EncryptionKeyMissing, PinnedKeyChanged, forget_saved_keys_title, forget_saved_keys_warning,
+        grouped_fingerprint,
+    },
     preferences::Density,
     time::HourCycle,
 };
@@ -369,6 +372,13 @@ pub(crate) struct MessageListView {
     /// Rows a background store refresh read, for the next `set_state`,
     /// which takes them with the counts read with them.
     staged_rows: Option<ReadRows>,
+    /// The outbox job and recipient whose saved keys the user chose to
+    /// forget, while the warning that the message may then go unencrypted
+    /// waits for an answer (#649).
+    forget_keys: Option<(i64, String)>,
+    forget_keys_modal: ModalState,
+    /// The warning's Cancel, focused when it opens.
+    forget_keys_cancel: FocusHandle,
     /// Test instrumentation: renders and store queries for rows.
     #[cfg(test)]
     pub(crate) counters: crate::pane::RenderCounters,
@@ -415,6 +425,9 @@ impl MessageListView {
             saved_keys: None,
             saved_keys_modal: ModalState::new(cx),
             saved_keys_cancel: cx.focus_handle(),
+            forget_keys: None,
+            forget_keys_modal: ModalState::new(cx),
+            forget_keys_cancel: cx.focus_handle(),
             context_menu: None,
             staged_rows: None,
             #[cfg(test)]
@@ -901,6 +914,7 @@ impl Render for MessageListView {
             })
             .children(self.render_key_change_dialog(cx))
             .children(self.render_saved_keys_dialog(cx))
+            .children(self.render_forget_keys_dialog(cx))
     }
 }
 
@@ -1439,8 +1453,9 @@ impl MessageListView {
         }
     }
 
-    /// The dialog's "Forget saved keys and send": the shell forgets what
-    /// Zmail saved for this recipient, and sends again.
+    /// The dialog's "Forget saved keys and send": first a warning that the
+    /// message may then go unencrypted (#649), which forgets and sends
+    /// only when the user goes on.
     fn forget_saved_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let recipient = self
             .key_change
@@ -1455,9 +1470,70 @@ impl MessageListView {
             });
         self.close_key_change(window, cx);
         self.close_saved_keys(window, cx);
-        if let Some((job_id, recipient)) = recipient {
-            cx.emit(MessageListEvent::ForgetSavedKeys { job_id, recipient });
+        if let Some(recipient) = recipient {
+            self.forget_keys = Some(recipient);
+            let cancel = self.forget_keys_cancel.clone();
+            self.forget_keys_modal.open_focusing(&cancel, window, cx);
+            cx.notify();
         }
+    }
+
+    /// Whether the forget warning's Cancel has the focus.
+    #[cfg(test)]
+    pub(crate) fn forget_keys_cancel_focused(&self, window: &Window) -> bool {
+        self.forget_keys_cancel.is_focused(window)
+    }
+
+    fn close_forget_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.forget_keys = None;
+        self.forget_keys_modal.close(window, cx);
+        cx.notify();
+    }
+
+    /// The warning's "Forget and Send": the shell forgets what Zmail saved
+    /// for this recipient, and sends again.
+    fn confirm_forget_saved_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((job_id, recipient)) = self
+            .forget_keys
+            .clone()
+            .filter(|_| self.forget_keys_modal.is_open())
+        else {
+            return;
+        };
+        self.close_forget_keys(window, cx);
+        cx.emit(MessageListEvent::ForgetSavedKeys { job_id, recipient });
+    }
+
+    fn render_forget_keys_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (_, recipient) = self
+            .forget_keys
+            .as_ref()
+            .filter(|_| self.forget_keys_modal.is_open())?;
+        Some(
+            Modal::new("forget-keys-dialog", self.forget_keys_modal.focus_handle())
+                .title(forget_saved_keys_title(recipient))
+                .description(forget_saved_keys_warning(recipient))
+                .footer(
+                    div().debug_selector(|| "forget-keys-cancel".into()).child(
+                        Button::new("forget-keys-cancel", "Cancel")
+                            .track_focus(&self.forget_keys_cancel)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_forget_keys(window, cx)
+                            })),
+                    ),
+                )
+                .footer(
+                    div().debug_selector(|| "forget-keys-send".into()).child(
+                        Button::new("forget-keys-send", "Forget and Send")
+                            .danger()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.confirm_forget_saved_keys(window, cx)
+                            })),
+                    ),
+                )
+                .on_dismiss(cx.listener(|this, _, window, cx| this.close_forget_keys(window, cx)))
+                .into_any_element(),
+        )
     }
 
     /// The dialogs' "Forget saved keys and send", in the body under the
@@ -1468,7 +1544,7 @@ impl MessageListView {
             .flex()
             .debug_selector(move || id.into())
             .child(
-                Button::new(id, "Forget saved keys and send")
+                Button::new(id, "Forget saved keys and send\u{2026}")
                     .size(ButtonSize::Small)
                     .danger()
                     .on_click(

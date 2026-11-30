@@ -1399,17 +1399,7 @@ impl SyncService {
             .into_iter()
             .find(|job| job.id == job_id)
             .with_context(|| format!("outbox job {job_id} does not exist"))?;
-        let named = job
-            .last_error_message
-            .as_deref()
-            .filter(|_| job.state == OutboxJobState::Failed)
-            .and_then(|message| {
-                PinnedKeyChanged::of_message(message)
-                    .map(|change| change.recipient)
-                    .or_else(|| {
-                        EncryptionKeyMissing::of_message(message).map(|missing| missing.recipient)
-                    })
-            })
+        let named = zmail_core::key_change::stopped_over_keys(&job)
             .with_context(|| format!("outbox job {job_id} did not stop over a recipient's keys"))?;
         if !named.trim().eq_ignore_ascii_case(recipient.trim()) {
             bail!("outbox job {job_id} stopped over the keys of {named}, not {recipient}");
