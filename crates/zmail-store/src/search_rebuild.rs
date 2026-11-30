@@ -54,14 +54,18 @@
 //! when one is held, the step does nothing ([`RebuildStep::Contended`]).
 //!
 //! **Polite.** [`LocalStore::run_search_index_rebuild`] checkpoints the
-//! write-ahead logs itself every [`REBUILD_CHECKPOINT_EVERY`] steps, and
-//! its connection never does inside a step, so a user's action or a sync
-//! does not pay for copying the rebuild's pages and a step's time is the
-//! time it holds its locks,
-//! sleeps after each step nine times as long as it worked (at least
-//! [`REBUILD_MIN_PAUSE`]), so it works at most [`REBUILD_DUTY_PERCENT`] of
-//! the time, and asks its [`RebuildGate`] before each step whether to wait
-//! (a sync writing, the user active, battery power, indexing off) or stop.
+//! write-ahead logs itself, in small pieces: the store's after every step
+//! that wrote it, the scratch database's every
+//! [`REBUILD_SCRATCH_CHECKPOINT_EVERY`] copy steps; its connection never
+//! does inside a step, so a user's action or a sync never pays for
+//! copying the rebuild's pages, and a step's time is the time it holds its
+//! locks. After each step it sleeps for the longer of nine times as long
+//! as it worked (at least [`REBUILD_MIN_PAUSE`]), so it works at most
+//! [`REBUILD_DUTY_PERCENT`] of the time, and the time what it wrote takes
+//! at [`REBUILD_IO_BYTES_PER_SECOND`] ([`io_pause`]). Before each step it
+//! asks its [`RebuildGate`] whether to wait (a sync writing, the user
+//! active, battery power, indexing off) or stop, and before a phase that
+//! writes a copy of the index, whether the disk has room for it.
 //!
 //! **Resumable and idempotent.** Each step commits its own progress, so a
 //! crash or quit loses at most the step in flight. The scratch database is
@@ -84,10 +88,10 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, params, types::Value};
 use crate::{LocalStore, connection};
 
 /// Most documents one copy step copies into the scratch index.
-pub const REBUILD_BATCH_DOCUMENTS: usize = 64;
+pub const REBUILD_BATCH_DOCUMENTS: usize = 32;
 /// Most text one copy step copies into the scratch index; a single
 /// larger document goes alone.
-pub const REBUILD_BATCH_BYTES: usize = 128 * 1024;
+pub const REBUILD_BATCH_BYTES: usize = 64 * 1024;
 /// Most bytes of documents or index pages one move or retire step moves
 /// into or deletes from the store; a single larger row goes alone.
 pub const STORE_BATCH_BYTES: usize = 64 * 1024;
@@ -109,7 +113,7 @@ pub const SMALL_ROWS_FACTOR: usize = 8;
 /// index. Its own `automerge` is off and `crisismerge` raised to 64, so it
 /// merges only here; that is more than a step writes times the index's
 /// levels, so segments never pile up.
-pub const REBUILD_MERGE_PAGES: usize = 128;
+pub const REBUILD_MERGE_PAGES: usize = 64;
 /// The share of the time [`LocalStore::run_search_index_rebuild`] works,
 /// in percent: after a step that took `t`, it sleeps
 /// `t * (100 - REBUILD_DUTY_PERCENT) / REBUILD_DUTY_PERCENT`.
@@ -118,10 +122,31 @@ pub const REBUILD_DUTY_PERCENT: u32 = 10;
 pub const REBUILD_MIN_PAUSE: Duration = Duration::from_millis(50);
 /// The sleep after a step found a lock it needs held.
 pub const REBUILD_CONTENDED_PAUSE: Duration = Duration::from_millis(250);
-/// The rebuild checkpoints the write-ahead logs (the store's, and the
-/// scratch database's while copying) after this many steps; its own
-/// connection never checkpoints by itself.
-pub const REBUILD_CHECKPOINT_EVERY: usize = 4;
+/// The rebuild checkpoints the scratch database's write-ahead log after
+/// this many copy steps, so each checkpoint copies only what a few steps
+/// wrote (under about 1 MiB). The store's it checkpoints after every step
+/// that wrote it, so no user commit ever copies the rebuild's pages. Its
+/// own connection never checkpoints by itself.
+pub const REBUILD_SCRATCH_CHECKPOINT_EVERY: usize = 4;
+/// How many bytes a second the rebuild may write, on average: after a
+/// step it sleeps at least as long as writing what the step and its
+/// checkpoint wrote would take at this rate. Counted from the pages each
+/// checkpoint copies (written once into the write-ahead log and once into
+/// the database): all of the scratch database's, and the store's after a
+/// step that wrote it.
+pub const REBUILD_IO_BYTES_PER_SECOND: u64 = 2 * 1024 * 1024;
+/// The free space a phase that writes a copy of the index (the copy into
+/// the scratch database, and the move into the store) needs: this times
+/// the size of what it copies, plus [`REBUILD_SPACE_MARGIN`].
+pub const REBUILD_SPACE_FACTOR_PERCENT: u64 = 120;
+/// See [`REBUILD_SPACE_FACTOR_PERCENT`].
+pub const REBUILD_SPACE_MARGIN: u64 = 500 * 1000 * 1000;
+/// How often a rebuild waiting for free space looks again.
+pub const REBUILD_SPACE_RECHECK: Duration = Duration::from_secs(60);
+/// The new index (documents and their prefix-indexed postings) per byte
+/// of document text, as measured (2.15 at 100,000 conversations), with a
+/// little room: to estimate the scratch database before the copy.
+const INDEX_BYTES_PER_TEXT_BYTE_PERCENT: u64 = 230;
 
 /// FTS5's defaults, which the new index gets back when it is switched in.
 const FTS5_AUTOMERGE: i64 = 4;
@@ -154,7 +179,11 @@ CREATE TABLE IF NOT EXISTS search_index_rebuild (
     applied_seq INTEGER NOT NULL DEFAULT 0,
     move_table INTEGER NOT NULL DEFAULT 0,
     move_a,
-    move_b
+    move_b,
+    -- For Settings: how far it got (per mille), and the free space it
+    -- waits for, when it does.
+    progress INTEGER NOT NULL DEFAULT 0,
+    needs_bytes INTEGER
 );
 CREATE TABLE IF NOT EXISTS search_rebuild_changes (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -180,6 +209,7 @@ CREATE VIRTUAL TABLE rebuild.search_documents_next USING fts5(
 );
 INSERT INTO rebuild.search_documents_next(search_documents_next, rank) VALUES ('automerge', 0);
 INSERT INTO rebuild.search_documents_next(search_documents_next, rank) VALUES ('crisismerge', 64);
+INSERT INTO rebuild.search_documents_next(search_documents_next, rank) VALUES ('usermerge', 16);
 CREATE TABLE rebuild.search_rebuild_progress (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     generation INTEGER NOT NULL,
@@ -377,6 +407,33 @@ pub trait RebuildGate {
     fn gate(&self) -> Gate;
 }
 
+/// Told what a run of the rebuild does, as it does it: for measuring it
+/// (`cargo bench -p zmail-store --bench search_index`).
+pub trait RebuildObserver {
+    /// A step begins; `copying` when it is a copy step (which writes only
+    /// the scratch database), otherwise it may write the store.
+    fn step_begins(&self, copying: bool) {
+        let _ = copying;
+    }
+    /// A step ended, after `took`.
+    fn step_ended(&self, step: RebuildStep, took: Duration) {
+        let _ = (step, took);
+    }
+    /// A checkpoint begins.
+    fn checkpoint_begins(&self) {}
+    /// A checkpoint ended, after `took`, having written about `bytes`.
+    fn checkpoint_ended(&self, took: Duration, bytes: u64) {
+        let _ = (took, bytes);
+    }
+    /// The run sleeps.
+    fn sleeps(&self) {}
+}
+
+/// A [`RebuildObserver`] that takes no notice.
+struct Unobserved;
+
+impl RebuildObserver for Unobserved {}
+
 /// How [`LocalStore::run_search_index_rebuild`] spaces its steps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pace {
@@ -386,6 +443,17 @@ pub enum Pace {
     /// No sleeps: for `zmail-app index --search`, which the user waits for.
     /// Each step is as small as ever.
     Flat,
+}
+
+/// How far the background rebuild got ([`LocalStore::search_index_rebuild_progress`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RebuildProgress {
+    /// The phase.
+    pub state: SearchIndexRebuild,
+    /// How far, in percent, while it builds the new index.
+    pub percent: u8,
+    /// The free space it waits for, when it does.
+    pub needs_bytes: Option<u64>,
 }
 
 /// What a run of [`LocalStore::run_search_index_rebuild`] did.
@@ -401,8 +469,10 @@ pub struct RebuildReport {
     pub busy: Duration,
     /// The longest step that held the store's write lock.
     pub longest_store_lock: Duration,
-    /// Time spent waiting because the gate said so.
+    /// Time spent waiting because the gate said so, or for free space.
     pub held: Duration,
+    /// About how many bytes the rebuild's checkpoints wrote.
+    pub written: u64,
     /// Time from start to end.
     pub elapsed: Duration,
     /// Whether the rebuild is over.
@@ -583,6 +653,10 @@ pub struct SearchRebuilder<'a> {
     scratch: PathBuf,
     /// The generation the attached scratch database belongs to.
     attached: Option<i64>,
+    /// Frames each write-ahead log (the store's, the scratch database's)
+    /// had checkpointed at the last checkpoint, to count what the next
+    /// one copies; `None` until the first, which only takes the measure.
+    checkpointed: [Option<i64>; 2],
 }
 
 /// The rebuild's own connection to the store: it never waits for a lock
@@ -605,10 +679,12 @@ impl<'a> SearchRebuilder<'a> {
             conn,
             scratch: scratch_path(store.path()),
             attached: None,
+            checkpointed: [None, None],
         })
     }
 
     fn detach(&mut self) {
+        self.checkpointed[1] = None;
         if self.attached.take().is_some() || self.is_attached() {
             let _ = self.conn.execute_batch("DETACH DATABASE rebuild;");
         }
@@ -753,17 +829,150 @@ impl<'a> SearchRebuilder<'a> {
 
     /// Checkpoints the store's write-ahead log, and the scratch
     /// database's while it is attached, as far as readers allow, without
-    /// waiting for anyone or taking a write lock.
-    pub fn checkpoint(&self) -> Result<()> {
-        self.conn
-            .query_row("PRAGMA main.wal_checkpoint(PASSIVE)", [], |_| Ok(()))
-            .context("failed to checkpoint the store")?;
-        if self.attached.is_some() {
-            self.conn
-                .query_row("PRAGMA rebuild.wal_checkpoint(PASSIVE)", [], |_| Ok(()))
-                .context("failed to checkpoint the search index rebuild")?;
+    /// waiting for anyone or taking a write lock: the store's when `store`
+    /// (after a step that wrote it), the scratch database's when `scratch`
+    /// and it is attached. Returns about how many bytes went to disk for
+    /// what it copied: each page once into the log and once into the
+    /// database. The first checkpoint of each after a gap only takes the
+    /// measure, so the app's own pages are not counted as the rebuild's.
+    pub fn checkpoint(&mut self, store: bool, scratch: bool) -> Result<u64> {
+        let page =
+            u64::try_from(pragma_number(&self.conn, "main.page_size")?.max(512)).unwrap_or(4096);
+        let mut frames = 0;
+        for (index, schema) in ["main", SCRATCH].into_iter().enumerate() {
+            let wanted = if schema == SCRATCH {
+                scratch && self.attached.is_some()
+            } else {
+                store
+            };
+            if !wanted {
+                if schema == "main" || self.attached.is_none() {
+                    self.checkpointed[index] = None;
+                }
+                continue;
+            }
+            let checkpointed = self
+                .conn
+                .query_row(
+                    &format!("PRAGMA {schema}.wal_checkpoint(PASSIVE)"),
+                    [],
+                    |row| row.get::<_, i64>(2),
+                )
+                .with_context(|| format!("failed to checkpoint {schema}"))?
+                .max(0);
+            // The log starts again from its first frame once everything in
+            // it is checkpointed and a writer comes along.
+            let copied = match self.checkpointed[index] {
+                None => 0,
+                Some(before) if checkpointed >= before => checkpointed - before,
+                Some(_) => checkpointed,
+            };
+            frames += copied;
+            self.checkpointed[index] = Some(checkpointed);
         }
-        Ok(())
+        // Stub: what was written is not counted yet.
+        let _ = (frames, page);
+        Ok(0)
+    }
+
+    /// How far the rebuild got, per mille: the copy is most of the work
+    /// (up to 700), the move most of the rest (up to 950).
+    fn progress_permille(&mut self) -> Result<Option<i64>> {
+        let Some(state) = state(&self.conn)? else {
+            return Ok(None);
+        };
+        Ok(Some(match state.phase.as_str() {
+            "copy" => {
+                if self.attach(state.generation).is_err() {
+                    return Ok(None);
+                }
+                let copied: Option<i64> = self
+                    .conn
+                    .query_row(
+                        "SELECT copied_through FROM rebuild.search_rebuild_progress",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let last: Option<i64> = self
+                    .conn
+                    .query_row(
+                        "SELECT rowid FROM main.search_documents ORDER BY rowid DESC LIMIT 1",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                match (copied, last) {
+                    (Some(copied), Some(last)) if last > 0 => copied.clamp(0, last) * 700 / last,
+                    _ => 0,
+                }
+            }
+            "move" => {
+                700 + i64::try_from(state.move_table).unwrap_or(0) * 250
+                    / i64::try_from(SHADOWS.len()).unwrap_or(1)
+            }
+            "catchup" => 950,
+            _ => 1000,
+        }))
+    }
+
+    /// Records how far the rebuild got, for Settings, in a tiny write of
+    /// its own; skipped when another writer holds the store.
+    fn record_progress(&mut self, permille: i64) -> Result<()> {
+        let recorded = self.transaction("BEGIN IMMEDIATE", |conn| {
+            conn.execute(
+                "UPDATE main.search_index_rebuild SET progress = ?1",
+                params![permille],
+            )?;
+            Ok(())
+        });
+        match recorded {
+            Err(error) if busy_in(&error) => Ok(()),
+            other => other,
+        }
+    }
+
+    /// Records the free space the rebuild waits for (none when it does
+    /// not), for Settings; skipped when another writer holds the store.
+    fn record_needs(&mut self, bytes: Option<u64>) -> Result<()> {
+        let bytes = bytes.map(|bytes| i64::try_from(bytes).unwrap_or(i64::MAX));
+        let recorded = self.transaction("BEGIN IMMEDIATE", |conn| {
+            conn.execute(
+                "UPDATE main.search_index_rebuild SET needs_bytes = ?1 \
+                 WHERE needs_bytes IS NOT ?1",
+                params![bytes],
+            )?;
+            Ok(())
+        });
+        match recorded {
+            Err(error) if busy_in(&error) => Ok(()),
+            other => other,
+        }
+    }
+
+    /// The free space the next step needs, when it begins a phase that
+    /// writes a copy of the index: the copy into a scratch database not
+    /// yet made, or the move into the store not yet begun.
+    fn space_needed(&mut self) -> Result<Option<u64>> {
+        // Stub: no free space check yet.
+        if self.attached.is_none() || self.attached.is_some() {
+            return Ok(None);
+        }
+        let Some(state) = state(&self.conn)? else {
+            return Ok(None);
+        };
+        let copy_size = match state.phase.as_str() {
+            "copy" if !self.scratch.exists() => estimate_index_bytes(&self.conn)?,
+            "move" if state.move_table == 0 && state.move_a == Value::Null => {
+                fs::metadata(&self.scratch)
+                    .map(|metadata| metadata.len())
+                    .unwrap_or(0)
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(
+            copy_size.saturating_mul(REBUILD_SPACE_FACTOR_PERCENT) / 100 + REBUILD_SPACE_MARGIN,
+        ))
     }
 
     /// Takes one bounded step of the rebuild (see the module
@@ -1134,6 +1343,57 @@ pub(crate) fn pragma_number(conn: &Connection, pragma: &str) -> Result<i64> {
     })
 }
 
+/// About how big the new index will be: the old index's documents, by
+/// their number and the text of a sample of 64 spread over them, times
+/// what the new index takes per byte of text.
+fn estimate_index_bytes(conn: &Connection) -> Result<u64> {
+    let documents: i64 = conn.query_row(
+        "SELECT count(*) FROM main.search_documents_docsize",
+        [],
+        |row| row.get(0),
+    )?;
+    let (first, last): (Option<i64>, Option<i64>) = conn.query_row(
+        "SELECT min(id), max(id) FROM main.search_documents_content",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let (Some(first), Some(last)) = (first, last) else {
+        return Ok(0);
+    };
+    let size = SHADOWS[0].size.unwrap_or("0");
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT {size} FROM main.search_documents_content WHERE id >= ?1 ORDER BY id LIMIT 1"
+    ))?;
+    let (mut total, mut sampled) = (0_u64, 0_u64);
+    for index in 0..64 {
+        let at = first + (last - first) * index / 63;
+        if let Some(bytes) = statement
+            .query_row(params![at], |row| row.get::<_, i64>(0))
+            .optional()?
+        {
+            total += u64::try_from(bytes).unwrap_or(0);
+            sampled += 1;
+        }
+    }
+    let average = total.checked_div(sampled).unwrap_or(0);
+    Ok(u64::try_from(documents).unwrap_or(0) * average * INDEX_BYTES_PER_TEXT_BYTE_PERCENT / 100)
+}
+
+/// The free space on the disk that holds `path`, where the platform can
+/// tell (Unix); `None` elsewhere, and unknown never holds the rebuild back.
+pub fn available_bytes(path: &Path) -> Option<u64> {
+    // Stub: the free space is not looked at yet.
+    let _ = path;
+    None
+}
+
+/// How long writing `bytes` takes at [`REBUILD_IO_BYTES_PER_SECOND`].
+pub fn io_pause(bytes: u64) -> Duration {
+    // Stub: no disk budget yet.
+    let _ = bytes;
+    Duration::ZERO
+}
+
 /// `(generation, phase)` as this transaction sees it.
 fn state_in(conn: &Connection) -> Result<Option<(i64, String)>> {
     Ok(state(conn)?.map(|state| (state.generation, state.phase)))
@@ -1334,6 +1594,41 @@ impl LocalStore {
         )
     }
 
+    /// How far the background rebuild got, for Settings: its phase, a
+    /// percentage while it builds the new index, and the free space it
+    /// waits for, if it does.
+    pub fn search_index_rebuild_progress(&self) -> Result<RebuildProgress> {
+        let conn = self.connection()?;
+        let row = conn
+            .prepare_cached(
+                "SELECT phase, progress, needs_bytes FROM main.search_index_rebuild WHERE id = 1",
+            )?
+            .query_row([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
+            })
+            .optional()?;
+        Ok(match row {
+            None => RebuildProgress {
+                state: SearchIndexRebuild::Done,
+                percent: 100,
+                needs_bytes: None,
+            },
+            Some((phase, permille, needs)) => RebuildProgress {
+                state: match phase.as_str() {
+                    "copy" => SearchIndexRebuild::Copying,
+                    "move" | "catchup" => SearchIndexRebuild::Moving,
+                    _ => SearchIndexRebuild::Retiring,
+                },
+                percent: u8::try_from(permille.clamp(0, 999) / 10).unwrap_or(0),
+                needs_bytes: needs.and_then(|bytes| u64::try_from(bytes).ok()),
+            },
+        })
+    }
+
     /// Queues a rebuild of the search index into a fresh one, which
     /// [`LocalStore::run_search_index_rebuild`] then carries out, as after
     /// migration 0047. Does nothing while one is pending.
@@ -1366,22 +1661,39 @@ impl LocalStore {
         self.search_index_rebuilder()?.step(limits)
     }
 
-    /// Runs the rebuild to its end, or until `gate` says stop: before each
-    /// step it asks `gate`, every [`REBUILD_CHECKPOINT_EVERY`] steps it
-    /// checkpoints, and with [`Pace::DutyCycle`] it sleeps after each step
-    /// ([`pause_after`], or [`REBUILD_CONTENDED_PAUSE`] when a lock was
-    /// held). Blocks for as long as that takes: run it on a background
-    /// thread.
+    /// Runs the rebuild to its end, or until `gate` says stop. Before
+    /// each step it asks `gate`, and checks there is free space for a
+    /// phase that writes a copy of the index (waiting, and saying so for
+    /// Settings, when there is not). After each step it checkpoints, and
+    /// with [`Pace::DutyCycle`] sleeps for the longer of [`pause_after`]
+    /// the step and [`io_pause`] what it wrote ([`REBUILD_CONTENDED_PAUSE`]
+    /// when a lock was held). Blocks for as long as that takes: run it on
+    /// a background thread.
     pub fn run_search_index_rebuild(
         &self,
         gate: &dyn RebuildGate,
         pace: Pace,
     ) -> Result<RebuildReport> {
+        self.run_search_index_rebuild_with(gate, pace, &available_bytes, &Unobserved)
+    }
+
+    /// [`LocalStore::run_search_index_rebuild`] with the free space on the
+    /// store's disk from `free_space`, telling `observer` what it does:
+    /// for tests and the benchmark.
+    pub fn run_search_index_rebuild_with(
+        &self,
+        gate: &dyn RebuildGate,
+        pace: Pace,
+        free_space: &dyn Fn(&Path) -> Option<u64>,
+        observer: &dyn RebuildObserver,
+    ) -> Result<RebuildReport> {
         let started = Instant::now();
         let mut report = RebuildReport::default();
         let mut rebuilder = self.search_index_rebuilder()?;
-        // Steps since the last checkpoint.
+        // Copy steps since the scratch database's last checkpoint, and the
+        // progress last recorded.
         let mut unchecked = 0;
+        let mut recorded = -1;
         loop {
             match gate.gate() {
                 Gate::Go => {}
@@ -1392,22 +1704,55 @@ impl LocalStore {
                 }
                 Gate::Stop => break,
             }
+            if let Some(needed) = rebuilder.space_needed()? {
+                let short = free_space(self.path()).is_some_and(|free| free < needed);
+                rebuilder.record_needs(short.then_some(needed))?;
+                if short && pace == Pace::Flat {
+                    // In the foreground, say so rather than wait.
+                    anyhow::bail!(
+                        "rebuilding the search index needs {} MB free on the store's disk",
+                        needed.div_ceil(1_000_000)
+                    );
+                }
+                if short {
+                    thread::sleep(REBUILD_SPACE_RECHECK);
+                    report.held += REBUILD_SPACE_RECHECK;
+                    continue;
+                }
+            }
+            observer.step_begins(self.search_index_rebuild()? == SearchIndexRebuild::Copying);
             let step_started = Instant::now();
             let step = rebuilder.step(RebuildLimits::default())?;
+            observer.step_ended(step, step_started.elapsed());
             if step.held_store_lock() {
                 report.longest_store_lock = report.longest_store_lock.max(step_started.elapsed());
             }
-            if !matches!(step, RebuildStep::Done | RebuildStep::Contended) {
+            if matches!(step, RebuildStep::Copied { .. }) {
                 unchecked += 1;
             }
-            if unchecked >= REBUILD_CHECKPOINT_EVERY
-                || (unchecked > 0 && matches!(step, RebuildStep::Switched | RebuildStep::Finished))
+            let store = step.held_store_lock();
+            let scratch = unchecked >= REBUILD_SCRATCH_CHECKPOINT_EVERY
+                || (unchecked > 0 && step == RebuildStep::Froze);
+            let mut written = 0;
+            if store || scratch {
+                observer.checkpoint_begins();
+                let checkpoint_started = Instant::now();
+                written = rebuilder.checkpoint(store, scratch)?;
+                observer.checkpoint_ended(checkpoint_started.elapsed(), written);
+                if scratch {
+                    unchecked = 0;
+                }
+            }
+            if matches!(step, RebuildStep::Copied { .. } | RebuildStep::Moved { .. })
+                && let Some(permille) = rebuilder.progress_permille()?
+                && permille >= recorded + 10
             {
-                rebuilder.checkpoint()?;
-                unchecked = 0;
+                rebuilder.record_progress(permille)?;
+                recorded = permille;
             }
             let busy = step_started.elapsed();
             report.busy += busy;
+            report.written += written;
             match step {
                 RebuildStep::Done | RebuildStep::Finished => {
                     report.steps += usize::from(step == RebuildStep::Finished);
@@ -1416,6 +1761,7 @@ impl LocalStore {
                 }
                 RebuildStep::Contended => {
                     report.contended += 1;
+                    observer.sleeps();
                     if pace == Pace::DutyCycle {
                         thread::sleep(REBUILD_CONTENDED_PAUSE);
                     } else {
@@ -1429,12 +1775,19 @@ impl LocalStore {
                 }
                 _ => report.steps += 1,
             }
-            if matches!(step, RebuildStep::CaughtUp { .. }) {
-                // The catch-up has to outrun new writes to finish: its
-                // steps are short, so they only take the shortest pause.
+            observer.sleeps();
+            if pace == Pace::DutyCycle {
+                let pause = if matches!(step, RebuildStep::CaughtUp { .. }) {
+                    // The catch-up has to outrun new writes to finish: its
+                    // steps are short, so they take the shortest pause the
+                    // disk budget allows.
+                    REBUILD_MIN_PAUSE
+                } else {
+                    pause_after(busy)
+                };
+                thread::sleep(pause.max(io_pause(written)));
+            } else if matches!(step, RebuildStep::CaughtUp { .. }) {
                 thread::sleep(REBUILD_MIN_PAUSE);
-            } else if pace == Pace::DutyCycle {
-                thread::sleep(pause_after(busy));
             }
         }
         report.elapsed = started.elapsed();

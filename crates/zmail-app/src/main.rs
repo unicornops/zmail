@@ -1533,10 +1533,19 @@ fn print_progress(step: MigrationProgress) {
 /// `compact`: gives the store file's free space back.
 fn compact_store() -> Result<()> {
     let store = open_store().context("failed to open the local store")?;
-    println!("Compacting the store; on a large one this takes a few minutes…");
+    // Sync pauses for the whole VACUUM: holding the sync lock, no other
+    // Zmail starts syncing until it is over (ADR 0007).
+    let _sync_lock = store.try_sync_lock()?.context(
+        "another Zmail syncs this store; quit it first, or use Settings → Mail → Compact Store \
+         there, which pauses its sync",
+    )?;
+    println!(
+        "Compacting the store; on a large one this takes a few minutes. No Zmail syncs it \
+         meanwhile…"
+    );
     let report = store.compact()?;
     println!(
-        "The store went from {:.1} MB to {:.1} MB.",
+        "The store went from {:.1} MB to {:.1} MB; syncing can resume.",
         report.before_bytes as f64 / 1_000_000.,
         report.after_bytes as f64 / 1_000_000.
     );

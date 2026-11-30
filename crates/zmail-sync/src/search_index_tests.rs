@@ -254,3 +254,43 @@ fn the_rebuild_waits_for_syncs_the_user_and_battery_power() {
     assert!(matches!(service.search_rebuild_gate(), Gate::Wait(_)));
     assert!(matches!(quiet.search_rebuild_gate(), Gate::Wait(_)));
 }
+
+/// Compact Store pauses sync (`pause.rs`): taking the pause waits for a
+/// running sync to end, nothing starts while it is held, and dropping it
+/// lets everything run again.
+#[test]
+fn a_pause_holds_sync_and_background_work_until_dropped() {
+    let runtime = runtime();
+    let (store, account_id) = store_with_pending_rebuild(1);
+    let service = service(&runtime, &store);
+    mark_syncing(&service, account_id, true);
+    let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let pausing = {
+        let service = service.clone();
+        thread::spawn(move || {
+            let pause = service.pause_sync();
+            paused_tx.send(()).expect("the test waits");
+            let _ = release_rx.recv();
+            drop(pause);
+        })
+    };
+    assert!(
+        paused_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "the pause waits for the running sync"
+    );
+    mark_syncing(&service, account_id, false);
+    paused_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the pause is taken once the sync ends");
+
+    assert!(service.is_paused());
+    assert!(!service.sync_account(account_id).expect("asks"));
+    assert!(matches!(service.search_rebuild_gate(), Gate::Wait(_)));
+
+    release_tx.send(()).expect("the pause is held");
+    pausing.join().expect("the pause ends");
+    // Resuming syncs every account again (the demo account's fails at
+    // once, having no server), and new syncs may start.
+    assert!(!service.is_paused());
+}

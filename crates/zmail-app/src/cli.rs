@@ -800,10 +800,11 @@ pub(crate) static COMMANDS: &[Spec] = &[
         options: &[],
         summary: "Give the store's free space back (takes a while)",
         details: "Rewrites the store without the space deleted mail and replaced search \
-                  indexes left (SQLite's VACUUM). On a large store this takes minutes, \
-                  and changes and syncing wait for it, so it is best run with Zmail \
-                  closed. It also lets later search index rebuilds give their space back \
-                  by themselves.",
+                  indexes left (SQLite's VACUUM). On a large store this takes minutes. \
+                  It stops with an error while another Zmail syncs the store (quit it, \
+                  or use its Settings → Mail → Compact Store, which pauses its sync), and \
+                  no Zmail starts syncing until it is over. It also lets later search \
+                  index rebuilds give their space back by themselves.",
         group: Group::Store,
         available: true,
         build: |_| Ok(Command::Compact),

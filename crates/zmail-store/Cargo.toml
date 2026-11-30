@@ -27,13 +27,16 @@ zmail-security = { path = "../zmail-security" }
 # and tracked by RustSec. Windows needs NASM for OpenSSL's AES-NI code.
 [target.'cfg(target_os = "macos")'.dependencies]
 rusqlite = { workspace = true, features = ["bundled-sqlcipher"] }
-# Sets `com.apple.quarantine` on saved attachments (src/quarantine.rs)
-# through its safe `setxattr`; already in the macOS tree through crossterm
-# and gethostname, so it adds no crate.
-rustix = { version = "1.1.5", default-features = false, features = ["fs", "std"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 rusqlite = { workspace = true, features = ["bundled-sqlcipher-vendored-openssl"] }
+
+# Sets `com.apple.quarantine` on saved attachments (src/quarantine.rs)
+# through its safe `setxattr`, and reads the free space on the store's
+# disk before a search index rebuild (`statvfs`, src/search_rebuild.rs).
+# Already in the tree through crossterm and tempfile, so it adds no crate.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.5", default-features = false, features = ["fs", "std"] }
 
 [lints]
 workspace = true

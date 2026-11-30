@@ -1844,7 +1844,11 @@ fn mail_settings_show_search_optimising_and_compact_the_store(cx: &mut TestAppCo
     cx.run_until_parked();
     let (root, mut window_cx) = settings_window(cx);
     let mail = root.read_with(&window_cx, |root, _| root.mail().clone());
-    assert!(mail.read_with(&window_cx, |mail, _| mail.optimising_search()));
+    assert_eq!(
+        mail.read_with(&window_cx, |mail, _| mail.optimising_search())
+            .as_deref(),
+        Some("Optimising search… 0%")
+    );
 
     mail.update(&mut window_cx, |mail, cx| mail.press_compact(cx));
     window_cx.run_until_parked();
@@ -1852,7 +1856,8 @@ fn mail_settings_show_search_optimising_and_compact_the_store(cx: &mut TestAppCo
     assert!(
         toasts
             .iter()
-            .any(|message| message.starts_with("Compacted the store from")),
+            .any(|message| message.starts_with("Compacted the store from")
+                && message.ends_with("syncing has resumed.")),
         "{toasts:?}"
     );
 
@@ -1868,5 +1873,8 @@ fn mail_settings_show_search_optimising_and_compact_the_store(cx: &mut TestAppCo
         .run_search_index_rebuild(&NoWaiting, zmail_store::search_rebuild::Pace::Flat)
         .expect("the rebuild runs");
     mail.update(&mut window_cx, |mail, cx| mail.reload(cx));
-    assert!(!mail.read_with(&window_cx, |mail, _| mail.optimising_search()));
+    assert_eq!(
+        mail.read_with(&window_cx, |mail, _| mail.optimising_search()),
+        None
+    );
 }

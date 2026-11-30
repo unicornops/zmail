@@ -145,7 +145,7 @@ impl SyncService {
             .lock()
             .expect("indexing account mutex should not be poisoned")
             .is_empty();
-        if syncing || indexing {
+        if syncing || indexing || self.is_paused() {
             return Gate::Wait(REBUILD_SYNC_RECHECK);
         }
         if let Some(idle) = self.user_idle_for()

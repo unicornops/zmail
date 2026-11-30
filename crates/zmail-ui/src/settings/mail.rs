@@ -68,8 +68,9 @@ pub(crate) struct MailSettings {
     indexing: Switch,
     index_on_battery: Switch,
     index_on_metered: Switch,
-    /// Whether the search index's rebuild is still building the new index.
-    optimising_search: bool,
+    /// What the "Optimising search…" line says, while the search index's
+    /// rebuild is still building the new index.
+    optimising_search: Option<SharedString>,
     /// Whether a compaction runs.
     compacting: bool,
     _subscriptions: Vec<Subscription>,
@@ -166,7 +167,7 @@ impl MailSettings {
             indexing,
             index_on_battery,
             index_on_metered,
-            optimising_search: false,
+            optimising_search: None,
             compacting: false,
             _subscriptions: subscriptions,
         };
@@ -179,8 +180,15 @@ impl MailSettings {
         let store = &SettingsHost::get(cx).store;
         let preferences = store.ui_preferences().unwrap_or_default();
         self.optimising_search = store
-            .search_index_rebuild()
-            .is_ok_and(|rebuild| rebuild.is_optimising());
+            .search_index_rebuild_progress()
+            .ok()
+            .filter(|progress| progress.state.is_optimising())
+            .map(|progress| match progress.needs_bytes {
+                Some(bytes) => {
+                    format!("Optimising search… needs {} free", format_size(bytes)).into()
+                }
+                None => format!("Optimising search… {}%", progress.percent).into(),
+            });
         for switch in self.switches() {
             let on = (switch.get)(&preferences);
             let index = switch.choice.iter().position(|(value, _)| *value == on);
@@ -204,22 +212,35 @@ impl MailSettings {
         }
     }
 
-    /// Compacts the store on a background thread and says how it went.
+    /// Compacts the store on a background thread, with sync paused, and
+    /// says how it went.
     fn compact(&mut self, cx: &mut Context<Self>) {
         if self.compacting {
             return;
         }
+        let host = SettingsHost::get(cx);
+        let (store, sync) = (host.store.clone(), host.sync_service.clone());
+        if !sync.runs_sync() {
+            cx.emit(SettingsEvent::Error(
+                "Another Zmail is syncing this store: quit it, then compact from here.".to_owned(),
+            ));
+            return;
+        }
         self.compacting = true;
         cx.notify();
-        let store = SettingsHost::get(cx).store.clone();
-        let compacting = cx.background_spawn(async move { store.compact() });
+        let compacting = cx.background_spawn(async move {
+            // Writers would wait for the whole VACUUM: none start meanwhile,
+            // and everything syncs again once it is over.
+            let _paused = sync.pause_sync();
+            store.compact()
+        });
         cx.spawn(async move |this, cx| {
             let report = compacting.await;
             let _ = this.update(cx, |this, cx| {
                 this.compacting = false;
                 match report {
                     Ok(report) => cx.emit(SettingsEvent::Status(format!(
-                        "Compacted the store from {} to {}.",
+                        "Compacted the store from {} to {}; syncing has resumed.",
                         format_size(report.before_bytes),
                         format_size(report.after_bytes)
                     ))),
@@ -246,8 +267,8 @@ impl MailSettings {
 
     /// Whether the "Optimising search…" line shows, for tests.
     #[cfg(test)]
-    pub(crate) fn optimising_search(&self) -> bool {
-        self.optimising_search
+    pub(crate) fn optimising_search(&self) -> Option<SharedString> {
+        self.optimising_search.clone()
     }
 
     /// Presses Compact Store, for tests.
@@ -331,9 +352,9 @@ impl Render for MailSettings {
                 self.index_on_metered.select.clone(),
                 &colors,
             ))
-            .when(self.optimising_search, |section| {
+            .when_some(self.optimising_search.clone(), |section, line| {
                 section.child(setting_row(
-                    "Optimising search…",
+                    line,
                     Some(
                         "Zmail is rebuilding its search index so that short words search faster. It works a little at a time while you are not using Zmail, and search works as before meanwhile."
                             .into(),
@@ -346,7 +367,7 @@ impl Render for MailSettings {
             .child(setting_row(
                 "Compact store",
                 Some(
-                    "Gives back the space deleted mail and replaced search indexes leave inside the store file. On a large mailbox this takes a few minutes, and syncing and changes wait until it finishes. Zmail never does this by itself."
+                    "Gives back the space deleted mail and replaced search indexes leave inside the store file. On a large mailbox this takes a few minutes: syncing pauses until it finishes and then resumes, and changes you make meanwhile wait. Zmail never does this by itself."
                         .into(),
                 ),
                 div().debug_selector(|| "compact-store".into()).child(

@@ -61,6 +61,8 @@ pub enum IndexPause {
     OnBattery,
     /// The network connection is metered.
     Metered,
+    /// Sync is paused while the store is compacted ([`crate::SyncPause`]).
+    Paused,
 }
 
 /// Outcome of one indexing pass over an account.
@@ -170,6 +172,9 @@ impl SyncService {
     }
 
     fn index_pause(&self) -> Option<IndexPause> {
+        if self.is_paused() {
+            return Some(IndexPause::Paused);
+        }
         let preferences = self
             .inner
             .store

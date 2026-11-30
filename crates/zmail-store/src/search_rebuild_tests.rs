@@ -21,8 +21,9 @@ use crate::{
     search::store_tests::{MAIL, Mail, snapshot},
     search_rebuild::{
         Gate, Pace, REBUILD_BATCH_BYTES, REBUILD_BATCH_DOCUMENTS, REBUILD_DUTY_PERCENT,
-        REBUILD_MIN_PAUSE, RebuildGate, RebuildLimits, RebuildStep, SMALL_ROWS_FACTOR,
-        SearchIndexRebuild, pause_after, scratch_path,
+        REBUILD_IO_BYTES_PER_SECOND, REBUILD_MIN_PAUSE, RebuildGate, RebuildLimits,
+        RebuildObserver, RebuildStep, SMALL_ROWS_FACTOR, SearchIndexRebuild, io_pause, pause_after,
+        scratch_path,
     },
 };
 
@@ -1183,4 +1184,137 @@ fn a_run_waits_and_stops_when_its_gate_says_so() {
     );
     assert!(!scratch_exists(&old.store));
     assert_eq!(results(&old.store, old.account_id), old.before);
+}
+
+#[test]
+fn the_rebuild_writes_at_most_its_disk_budget() {
+    assert_eq!(
+        io_pause(REBUILD_IO_BYTES_PER_SECOND),
+        Duration::from_secs(1)
+    );
+    assert_eq!(io_pause(0), Duration::ZERO);
+}
+
+/// Records the bytes each checkpoint of a run wrote.
+#[derive(Default)]
+struct Checkpoints(std::sync::Mutex<Vec<u64>>);
+
+impl RebuildObserver for Checkpoints {
+    fn checkpoint_ended(&self, _took: Duration, bytes: u64) {
+        self.0.lock().expect("checkpoints").push(bytes);
+    }
+}
+
+/// The most and the total bytes the checkpoints of a whole rebuild wrote,
+/// for a store with `extra` generated conversations.
+fn checkpoint_bytes(extra: usize) -> (u64, u64) {
+    let old = OldStore::new(&all_mail(extra));
+    // What the store wrote before the rebuild is not the rebuild's.
+    old.store
+        .search_index_rebuilder()
+        .expect("opens")
+        .checkpoint(true, true)
+        .expect("checkpoints");
+    let checkpoints = Checkpoints::default();
+    let report = old
+        .store
+        .run_search_index_rebuild_with(
+            &Scripted {
+                waits: AtomicUsize::new(0),
+                steps: AtomicUsize::new(usize::MAX),
+            },
+            Pace::Flat,
+            &|_| None,
+            &checkpoints,
+        )
+        .expect("the run ends");
+    assert!(report.finished);
+    let bytes = checkpoints.0.into_inner().expect("checkpoints");
+    assert_eq!(bytes.iter().sum::<u64>(), report.written);
+    (bytes.iter().copied().max().unwrap_or(0), bytes.iter().sum())
+}
+
+#[test]
+fn each_checkpoint_writes_a_bounded_amount_whatever_the_store_size() {
+    // The store's log is checkpointed after every step that wrote it, the
+    // scratch database's after every few copy steps, so no checkpoint
+    // flushes a backlog: each stays under 2 MiB (a second of the disk
+    // budget) in a store of 150 or 1,200 conversations, while the whole
+    // rebuild writes several times as much.
+    let (small_largest, small_total) = checkpoint_bytes(150);
+    let (large_largest, large_total) = checkpoint_bytes(1_200);
+    eprintln!(
+        "checkpoints: largest {small_largest} then {large_largest} bytes, \
+         total {small_total} then {large_total}"
+    );
+    assert!(
+        large_total > 2 * small_total,
+        "{small_total} then {large_total}"
+    );
+    for largest in [small_largest, large_largest] {
+        assert!(
+            largest <= 2 * 1024 * 1024,
+            "a checkpoint wrote {largest} bytes"
+        );
+    }
+    assert!(large_largest * 4 < large_total);
+}
+
+#[test]
+fn the_rebuild_waits_for_free_space_and_says_how_much_it_needs() {
+    let old = OldStore::new(&all_mail(150));
+    // No room: it makes no scratch database, and says how much it needs
+    // (in the foreground it stops with that; in the background it waits).
+    let stopped = old.store.run_search_index_rebuild_with(
+        &Scripted {
+            waits: AtomicUsize::new(0),
+            steps: AtomicUsize::new(1),
+        },
+        Pace::Flat,
+        &|_| Some(0),
+        &Checkpoints::default(),
+    );
+    let error = format!("{:#}", stopped.expect_err("no room"));
+    assert!(error.contains("MB free"), "{error}");
+    let progress = old.store.search_index_rebuild_progress().expect("reads");
+    assert_eq!(progress.state, SearchIndexRebuild::Copying);
+    assert!(
+        progress
+            .needs_bytes
+            .is_some_and(|bytes| bytes > 500_000_000),
+        "{progress:?}"
+    );
+    assert!(!scratch_exists(&old.store), "nothing was written");
+
+    // With room, it goes on, and the line says how far it got.
+    let mut seen = Vec::new();
+    for _ in 0..200 {
+        old.store
+            .run_search_index_rebuild_with(
+                &Scripted {
+                    waits: AtomicUsize::new(0),
+                    steps: AtomicUsize::new(1),
+                },
+                Pace::Flat,
+                &|_| Some(u64::MAX),
+                &Checkpoints::default(),
+            )
+            .expect("the run ends");
+        let progress = old.store.search_index_rebuild_progress().expect("reads");
+        assert_eq!(progress.needs_bytes, None);
+        if progress.state == SearchIndexRebuild::Done {
+            break;
+        }
+        seen.push(progress.percent);
+    }
+    assert_eq!(
+        old.store.search_index_rebuild().expect("reads"),
+        SearchIndexRebuild::Done
+    );
+    assert!(seen.windows(2).all(|pair| pair[0] <= pair[1]), "{seen:?}");
+    assert!(
+        seen.iter().any(|percent| (1..70).contains(percent)),
+        "{seen:?}"
+    );
+    assert!(seen.iter().any(|percent| *percent >= 70), "{seen:?}");
 }

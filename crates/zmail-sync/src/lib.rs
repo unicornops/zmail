@@ -51,6 +51,7 @@ use zmail_store::{LocalStore, SyncLock};
 mod indexer;
 #[cfg(test)]
 mod indexer_tests;
+mod pause;
 pub mod power;
 mod search_index;
 #[cfg(test)]
@@ -61,6 +62,7 @@ mod server_search;
 pub mod unsubscribe;
 
 pub use indexer::{INDEX_BATCH_SIZE, INDEX_MAX_MESSAGE_BYTES, IndexPause, IndexReport};
+pub use pause::SyncPause;
 pub use server_search::{SEARCH_SYNC_COOLDOWN, SERVER_SEARCH_MAX_HITS, ServerSearchReport};
 
 const OUTBOX_POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -226,6 +228,8 @@ struct SyncServiceInner {
     /// Whether the search index's background rebuild was started
     /// (`search_index.rs`).
     search_rebuild_started: AtomicBool,
+    /// How many [`SyncPause`]s are held (`pause.rs`).
+    paused: std::sync::atomic::AtomicUsize,
     /// When the service was built: [`SyncService::note_user_activity`]
     /// records times as milliseconds since.
     started_at: Instant,
@@ -415,6 +419,7 @@ impl SyncService {
                 notifier: Mutex::new(None),
                 indexer_started: AtomicBool::new(false),
                 search_rebuild_started: AtomicBool::new(false),
+                paused: std::sync::atomic::AtomicUsize::new(0),
                 started_at: Instant::now(),
                 last_user_activity: AtomicU64::new(0),
                 index_wake: tokio::sync::Notify::new(),
@@ -578,7 +583,7 @@ impl SyncService {
     /// Starts a sync for a single account. Returns `false` if one is
     /// already running, or another process syncs ([`Self::runs_sync`]).
     pub fn sync_account(&self, account_id: i64) -> Result<bool> {
-        if !self.runs_sync() || !self.mark_account_active(account_id) {
+        if !self.runs_sync() || self.is_paused() || !self.mark_account_active(account_id) {
             return Ok(false);
         }
 
@@ -597,7 +602,8 @@ impl SyncService {
     /// more when it finishes, so a change reported mid-sync always reaches
     /// the store. Requests during one run coalesce into a single rerun.
     pub fn request_sync(&self, account_id: i64) {
-        if !self.runs_sync() {
+        // While paused the request is dropped: resuming syncs everything.
+        if !self.runs_sync() || self.is_paused() {
             return;
         }
         let mut active = self
@@ -1144,7 +1150,7 @@ impl SyncService {
     /// Starts processing due outbox jobs in the background. While another
     /// process syncs ([`Self::runs_sync`]), its outbox poll sends them.
     pub fn process_outbox(&self, account_id: Option<i64>) -> Result<()> {
-        if !self.runs_sync() {
+        if !self.runs_sync() || self.is_paused() {
             return Ok(());
         }
         let service = self.clone();
@@ -1791,6 +1797,9 @@ impl SyncService {
 
     async fn process_due_outbox_jobs(&self, account_id: Option<i64>) -> Result<usize> {
         let mut processed = 0;
+        if self.is_paused() {
+            return Ok(processed);
+        }
 
         loop {
             let Some((job, _sending)) = self.claim_due_outbox_job(account_id)? else {
