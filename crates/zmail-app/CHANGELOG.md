@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.60.2](https://github.com/unicornops/zmail/compare/v0.60.1...v0.60.2) (2026-11-30)
+
+
+### Performance Improvements
+
+* **store:** count the Reminders view from its reminders, not every thread ([#630](https://github.com/unicornops/zmail/issues/630)) ([0afdae0](https://github.com/unicornops/zmail/commit/0afdae0b8c39e7206623fd92a4a0bf1344aee4bf))
+
 ## [0.60.1](https://github.com/unicornops/zmail/compare/v0.60.0...v0.60.1) (2026-11-30)
 
 
