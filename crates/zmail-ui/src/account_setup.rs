@@ -58,6 +58,7 @@ use zmail_security::SecretStore;
 use zmail_setup::check::{CheckFailure, CheckPart, check_label};
 use zmail_setup::discovery::{self, Next, Outcome};
 use zmail_setup::oauth::{BrowserSignIn, CancelSignIn, REDIRECT_TIMEOUT};
+use zmail_setup::servers::ServerEdit;
 use zmail_setup::{AccountFormValues, AccountSetupSecret};
 use zmail_store::LocalStore;
 use zmail_sync::SyncService;
@@ -446,7 +447,7 @@ pub(crate) struct AccountSetupView {
     pub(crate) password_with_servers: bool,
     /// The stored account whose server settings the manual form edits,
     /// when it does (`servers.rs`).
-    pub(crate) editing: Option<zmail_setup::servers::ServerEdit>,
+    pub(crate) editing: Option<ServerEdit>,
     /// Why the edited servers can't be saved yet, shown above the form.
     pub(crate) servers_blocked: Option<String>,
     /// The Proton sign-in in progress.
@@ -770,16 +771,24 @@ impl AccountSetupView {
         cx.notify();
     }
 
-    /// Whether the result step waits for the user to confirm servers that
-    /// a DNS record outside the mail domain points to before Add account
-    /// does anything.
-    pub(crate) fn awaiting_confirmation(&self) -> bool {
-        self.stage == Stage::Result
-            && !self.servers_confirmed
-            && self
-                .found
-                .as_ref()
-                .is_some_and(discovery::needs_confirmation)
+    /// The question about servers a DNS record outside the mail domain
+    /// points to, while the result step or the manual form after Edit
+    /// settings still signs in to any of them (`None` otherwise). Servers
+    /// typed over in the form are the user's own.
+    pub(crate) fn outside_domain_question(&self, cx: &App) -> Option<String> {
+        if !matches!(self.stage, Stage::Result | Stage::Manual) || self.editing.is_some() {
+            return None;
+        }
+        let found = self.found.as_ref()?;
+        let domain = self.discovery.as_ref()?.email().domain().to_owned();
+        discovery::form_confirmation(found, &self.form.values(cx), &domain)
+    }
+
+    /// Whether Add account waits for the user to confirm servers that a
+    /// DNS record outside the mail domain points to
+    /// ([`Self::outside_domain_question`]) before it does anything.
+    pub(crate) fn awaiting_confirmation(&self, cx: &App) -> bool {
+        !self.servers_confirmed && self.outside_domain_question(cx).is_some()
     }
 
     /// "Use these servers", on or off.
@@ -985,7 +994,7 @@ impl AccountSetupView {
     /// account, after signing in in the browser) and stores the account,
     /// then moves to the colour step.
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy() || self.awaiting_confirmation() {
+        if self.busy() || self.awaiting_confirmation(cx) {
             return;
         }
         if self.editing.is_some() {
@@ -1016,7 +1025,7 @@ impl AccountSetupView {
     /// name changed since, signs in in the browser again first.
     pub(crate) fn save_anyway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Editing a stored account's servers saves only what was tested.
-        if self.busy() || self.awaiting_confirmation() || self.editing.is_some() {
+        if self.busy() || self.awaiting_confirmation(cx) || self.editing.is_some() {
             return;
         }
         let Some(values) = self.validated(window, cx) else {
@@ -1258,6 +1267,15 @@ impl AccountSetupView {
                 );
             }
             AccountField::OauthClientId
+        } else if field == AccountField::Password
+            && self.editing.as_ref().is_some_and(ServerEdit::uses_oauth)
+        {
+            // An OAuth account's edit has no password: a refused token is
+            // for the user name it signed in as (or the JMAP session).
+            match self.form.protocol {
+                ProtocolKind::Jmap => AccountField::JmapUrl,
+                ProtocolKind::Imap | ProtocolKind::Proton => AccountField::ImapUsername,
+            }
         } else if field == AccountField::Password {
             // The password is on the sign-in step; the server steps show
             // it as well, so it is fixed without going back.

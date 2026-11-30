@@ -587,10 +587,16 @@ pub(super) fn draw_add(app: &mut App, frame: &mut Frame, theme: Theme, body: Rec
                         "Check them, or change them if your provider says otherwise.",
                     );
                     found_lines(&mut out, add);
+                    // After E: servers from DNS outside the mail domain
+                    // still in the form.
+                    if let Some(question) = add.outside_domain_question() {
+                        out.para(&sanitize_line(&question), theme.flag(), 0);
+                        out.blank();
+                    }
                 }
             }
             focus_line = form_lines(&mut out, add);
-            if add.editing.is_some() {
+            if add.editing.as_ref().is_some_and(|edit| !edit.uses_oauth()) {
                 out.blank();
                 out.para(zmail_setup::servers::PASSWORD_NOTE, theme.faint(), 0);
             }

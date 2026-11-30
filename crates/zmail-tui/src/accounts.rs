@@ -209,6 +209,11 @@ impl Row {
     }
 }
 
+/// What the servers step says when Enter would sign in to servers from
+/// DNS outside the mail domain that haven't been confirmed.
+const USE_SERVERS_FIRST: &str =
+    "Tick Use these servers (Space) to sign in to them, or type your provider's servers instead.";
+
 /// What the connection test answers, in the background.
 pub(crate) type CheckFuture = Pin<Box<dyn Future<Output = Result<(), CheckFailure>> + Send>>;
 
@@ -251,6 +256,14 @@ pub enum SetupEvent {
         generation: u64,
         /// How it went.
         result: Result<(), CheckFailure>,
+    },
+    /// Signing in through an OAuth account's own service, before testing
+    /// its new server settings, failed.
+    OAuthSignInFailed {
+        /// The Add it belongs to.
+        generation: u64,
+        /// Why (untrusted: it may quote the service).
+        error: String,
     },
     /// The browser sign-in finished.
     Authorized {
@@ -315,6 +328,7 @@ impl std::fmt::Debug for SetupEvent {
             Self::Discovered { .. } => "Discovered",
             Self::Checking { .. } => "Checking",
             Self::Checked { .. } => "Checked",
+            Self::OAuthSignInFailed { .. } => "OAuthSignInFailed",
             Self::Authorized { .. } => "Authorized",
             Self::Reauthorized { .. } => "Reauthorized",
             Self::IdentityOnServer { .. } => "IdentityOnServer",
@@ -354,9 +368,14 @@ pub struct AddAccount {
     pub running: Option<zmail_autodiscover::Step>,
     /// What a preset or discovery found.
     pub found: Option<MailSettings>,
-    /// Whether the user pressed Y to use servers that a DNS record
-    /// outside the mail domain points to.
+    /// Whether the user pressed Y (or ticked Use these servers on the
+    /// servers step) to use servers that a DNS record outside the mail
+    /// domain points to.
     pub servers_confirmed: bool,
+    /// What discovery found when `E` set it aside to type the servers
+    /// instead: the servers step still asks about any server from it
+    /// outside the mail domain that the form signs in to.
+    pub held: Option<MailSettings>,
     /// The browser sign-in's URL.
     pub sign_in_url: Option<String>,
     /// Stops the browser sign-in's wait, freeing its port.
@@ -416,6 +435,7 @@ impl AddAccount {
             running: None,
             found: None,
             servers_confirmed: false,
+            held: None,
             sign_in_url: None,
             browser: None,
             tokens: None,
@@ -475,10 +495,14 @@ impl AddAccount {
                         field(AccountField::SmtpUsername),
                     ]),
                 }
+                if self.outside_domain_question().is_some() {
+                    rows.push(Row::UseServers);
+                }
                 if self.form.uses_cleartext() {
                     rows.push(Row::Cleartext);
                 }
-                if self.editing.is_some() {
+                // An OAuth account signs in through its OAuth service.
+                if self.editing.as_ref().is_some_and(|edit| !edit.uses_oauth()) {
                     rows.push(field(AccountField::Password));
                 }
                 rows
@@ -559,6 +583,19 @@ impl AddAccount {
                 .found
                 .as_ref()
                 .is_some_and(discovery::needs_confirmation)
+    }
+
+    /// The question about servers outside the mail domain on the servers
+    /// step, after `E`: while the form still signs in to any server a DNS
+    /// record outside the domain pointed to (one typed over is the
+    /// user's own). `None` otherwise.
+    pub fn outside_domain_question(&self) -> Option<String> {
+        if self.step != Step::Servers || self.editing.is_some() {
+            return None;
+        }
+        let held = self.held.as_ref()?;
+        let domain = self.discovery.as_ref()?.email().domain().to_owned();
+        discovery::form_confirmation(held, &self.form, &domain)
     }
 
     /// The focused row.
@@ -991,7 +1028,7 @@ impl App {
                         add.servers_confirmed = true;
                     }
                     KeyCode::Char('e' | 'E') if add.awaiting_confirmation() => {
-                        add.found = None;
+                        add.held = add.found.take();
                     }
                     _ => {}
                 }
@@ -1229,6 +1266,7 @@ impl App {
         // Back from Proton's sign-in, the account is a server account again.
         add.form.protocol = ProtocolKind::Imap;
         add.found = None;
+        add.held = None;
         add.servers_confirmed = false;
         add.discovery = None;
         match providers::provider_for_address(&email) {
@@ -1324,6 +1362,7 @@ impl App {
         };
         add.running = None;
         add.servers_confirmed = false;
+        add.held = None;
         match discovery::finish(&discovery, &mut add.form) {
             Outcome::Found(settings) => {
                 // A domain whose mail goes to a provider Zmail knows (Google
@@ -1412,6 +1451,13 @@ impl App {
         }
         add.errors.clear();
         add.error = None;
+        if !add.servers_confirmed && add.outside_domain_question().is_some() {
+            add.error = Some(USE_SERVERS_FIRST.to_owned());
+            if let Some(row) = add.rows().iter().position(|row| *row == Row::UseServers) {
+                add.focus = row;
+            }
+            return;
+        }
         if !add.form.use_oauth {
             return self.start_check();
         }
@@ -1474,6 +1520,9 @@ impl App {
         let Some(account) = add.check_account() else {
             return;
         };
+        if edit.uses_oauth() {
+            return self.run_oauth_check(account, edit.account_id);
+        }
         let secret = match secrets
             .as_deref()
             .map(|secrets| servers::sign_in_secret(secrets, edit.account_id, &add.form))
@@ -1527,22 +1576,45 @@ impl App {
         add.go(Step::Testing);
         add.checking = Some(CheckPart::Incoming);
         let generation = add.generation;
+        runtime.spawn(check_parts(check, account, secret, sender, generation));
+    }
+
+    /// The connection test of an OAuth account's new server settings:
+    /// first a sign-in through the account's own OAuth service with its
+    /// saved grant (`servers::oauth_sign_in`, a blocking request, so on a
+    /// thread of its own), then both servers with the access token.
+    fn run_oauth_check(&mut self, account: NewAccount, account_id: i64) {
+        let runtime = self.runtime.clone();
+        let sender = self.notice_sender();
+        let check = self.sign_in_check.clone();
+        let store = self.store.clone();
+        let secrets = self.secrets.clone();
+        let Some(add) = self.add.as_mut() else {
+            return;
+        };
+        let (Some(runtime), Some(secrets)) = (runtime, secrets) else {
+            add.error = Some("This Zmail has no network runtime to test the connection".to_owned());
+            return;
+        };
+        add.go(Step::Testing);
+        add.checking = Some(CheckPart::Incoming);
+        let generation = add.generation;
         runtime.spawn(async move {
-            let mut result = Ok(());
-            for part in [CheckPart::Incoming, CheckPart::Outgoing] {
-                let _ = sender.send(Notice::Setup(Box::new(SetupEvent::Checking {
-                    generation,
-                    part,
-                })));
-                result = (check.0)(account.clone(), secret.clone(), part).await;
-                if result.is_err() {
-                    break;
+            let signed_in = tokio::task::spawn_blocking(move || {
+                servers::oauth_sign_in(&store, secrets.as_ref(), account_id)
+                    .map_err(|error| format!("{error:#}"))
+            })
+            .await
+            .unwrap_or_else(|_| Err("the sign-in stopped before it finished".to_owned()));
+            match signed_in {
+                Ok(token) => check_parts(check, account, token, sender, generation).await,
+                Err(error) => {
+                    let _ = sender.send(Notice::Setup(Box::new(SetupEvent::OAuthSignInFailed {
+                        generation,
+                        error,
+                    })));
                 }
             }
-            let _ = sender.send(Notice::Setup(Box::new(SetupEvent::Checked {
-                generation,
-                result,
-            })));
         });
     }
 
@@ -1675,6 +1747,7 @@ impl App {
             SetupEvent::Discovered { generation, .. }
             | SetupEvent::Checking { generation, .. }
             | SetupEvent::Checked { generation, .. }
+            | SetupEvent::OAuthSignInFailed { generation, .. }
             | SetupEvent::Authorized { generation, .. } => *generation,
             #[cfg(feature = "proton")]
             SetupEvent::Proton { generation, .. } | SetupEvent::ProtonStored { generation, .. } => {
@@ -1696,12 +1769,25 @@ impl App {
                 self.run_discovery();
             }
             SetupEvent::Checking { part, .. } => add.checking = Some(part),
+            SetupEvent::OAuthSignInFailed { error, .. } => {
+                add.checking = None;
+                add.error = Some(format!("{} {}", servers::NOTHING_CHANGED, sentence(&error)));
+                add.return_to(Step::Servers);
+            }
             SetupEvent::Checked { result, .. } if add.editing.is_some() => {
                 add.checking = None;
                 match result {
                     Ok(()) => self.save_edited_servers(),
                     Err(failure) => {
-                        let field = if failure.refused {
+                        let oauth = add.editing.as_ref().is_some_and(ServerEdit::uses_oauth);
+                        let field = if failure.refused && oauth {
+                            // No password here: the token was refused for
+                            // the user name it signed in as.
+                            match add.form.protocol {
+                                ProtocolKind::Jmap => AccountField::JmapUrl,
+                                _ => AccountField::ImapUsername,
+                            }
+                        } else if failure.refused {
                             AccountField::Password
                         } else {
                             match (failure.field(), add.form.protocol) {
@@ -2672,8 +2758,35 @@ fn change_choice(add: &mut AddAccount, row: Row, by: isize) {
             add.form.allow_cleartext = !add.form.allow_cleartext;
             add.errors.remove(&AccountField::AllowCleartext);
         }
-        Row::Field(_) | Row::UseServers => {}
+        Row::UseServers => add.servers_confirmed = !add.servers_confirmed,
+        Row::Field(_) => {}
     }
     // The cleartext row comes and goes with the choices.
     add.focus = add.focus.min(add.rows().len().saturating_sub(1));
+}
+
+/// Tests `account`'s sign-in with `secret`, the incoming server first,
+/// and reports each half and the outcome to Add `generation`.
+async fn check_parts(
+    check: SignInCheck,
+    account: NewAccount,
+    secret: Zeroizing<String>,
+    sender: std::sync::mpsc::Sender<Notice>,
+    generation: u64,
+) {
+    let mut result = Ok(());
+    for part in [CheckPart::Incoming, CheckPart::Outgoing] {
+        let _ = sender.send(Notice::Setup(Box::new(SetupEvent::Checking {
+            generation,
+            part,
+        })));
+        result = (check.0)(account.clone(), secret.clone(), part).await;
+        if result.is_err() {
+            break;
+        }
+    }
+    let _ = sender.send(Notice::Setup(Box::new(SetupEvent::Checked {
+        generation,
+        result,
+    })));
 }

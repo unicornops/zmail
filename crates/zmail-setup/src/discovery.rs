@@ -12,6 +12,7 @@
 //! (`zmail_security::terminal::sanitize`).
 
 use zmail_autodiscover::{Discovery, MailSettings, ServerSettings, Source, Step};
+use zmail_core::ProtocolKind;
 
 use crate::form::AccountFormValues;
 
@@ -156,7 +157,11 @@ pub fn needs_confirmation(settings: &MailSettings) -> bool {
 /// would receive the password. Many domains do point at a hosting
 /// provider's servers, so these are offered, but only once confirmed.
 pub fn confirmation(settings: &MailSettings, domain: &str) -> Option<String> {
-    let hosts = settings.unconfirmed_hosts();
+    sentence(&settings.unconfirmed_hosts(), domain)
+}
+
+/// The question naming `hosts`, outside `domain`; `None` for no hosts.
+fn sentence(hosts: &[String], domain: &str) -> Option<String> {
     if hosts.is_empty() {
         return None;
     }
@@ -171,8 +176,34 @@ pub fn confirmation(settings: &MailSettings, domain: &str) -> Option<String> {
 /// app) or `E` (the terminal UI), a server typed over is the user's own,
 /// one left as found still came from DNS.
 pub fn unconfirmed_in_form(found: &MailSettings, form: &AccountFormValues) -> Vec<String> {
-    let _ = (found, form);
-    Vec::new()
+    let normal = |host: &str| host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let in_form: Vec<String> = match form.protocol {
+        ProtocolKind::Jmap => url::Url::parse(form.jmap_url.trim())
+            .ok()
+            .and_then(|url| url.host_str().map(normal))
+            .into_iter()
+            .collect(),
+        ProtocolKind::Imap | ProtocolKind::Proton => {
+            vec![normal(&form.imap_host), normal(&form.smtp_host)]
+        }
+    };
+    // Only the servers of the kind the form signs in to.
+    let found_kind = match found {
+        MailSettings::Jmap(_) => ProtocolKind::Jmap,
+        MailSettings::ImapSmtp { .. } => ProtocolKind::Imap,
+    };
+    let form_kind = match form.protocol {
+        ProtocolKind::Jmap => ProtocolKind::Jmap,
+        ProtocolKind::Imap | ProtocolKind::Proton => ProtocolKind::Imap,
+    };
+    if found_kind != form_kind {
+        return Vec::new();
+    }
+    found
+        .unconfirmed_hosts()
+        .into_iter()
+        .filter(|host| in_form.contains(&normal(host)))
+        .collect()
 }
 
 /// [`confirmation`] for the form: what to ask before signing in to the
@@ -183,8 +214,7 @@ pub fn form_confirmation(
     form: &AccountFormValues,
     domain: &str,
 ) -> Option<String> {
-    let _ = (found, form, domain);
-    None
+    sentence(&unconfirmed_in_form(found, form), domain)
 }
 
 #[cfg(test)]

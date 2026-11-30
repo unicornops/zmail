@@ -3,11 +3,15 @@
 //! the same for both frontends.
 //!
 //! - [`ServerEdit::open`] reads the account, or says why its servers
-//!   can't be edited ([`edit_blocker`]): only IMAP and JMAP accounts that
-//!   sign in with a password can. Proton accounts use Proton's servers,
-//!   and OAuth accounts sign in through their provider, whose servers
-//!   the presets fix (a custom OAuth service is removed and added again,
-//!   as for signing in again).
+//!   can't be edited ([`edit_blocker`]): IMAP and JMAP accounts that sign
+//!   in with a password or through a custom OAuth service can. Proton
+//!   accounts use Proton's servers, and accounts that sign in with a
+//!   preset's OAuth (Gmail, Microsoft 365) use the servers it fixes.
+//! - An OAuth account ([`ServerEdit::uses_oauth`]) has no password to
+//!   ask for: the connection test signs in through the account's own
+//!   OAuth service with its saved grant ([`oauth_sign_in`]), and sends
+//!   the new access token to the servers being tested. The refresh token
+//!   and the client secret only ever go to the token endpoint.
 //! - [`ServerEdit::form`] fills the manual form. The protocol stays what
 //!   it is. The password field starts empty, which keeps the saved
 //!   password; the cleartext opt-in starts off, so an unencrypted
@@ -18,8 +22,9 @@
 //! - [`ServerEdit::reset_blocker`] holds back a change that resets the
 //!   mail while a send from the account is unconfirmed.
 //! - The frontend then runs the connection test (`crate::check`) with
-//!   [`ServerEdit::check_account`] and [`sign_in_secret`], and only when
-//!   it passes calls [`save`]. A failed test saves nothing: there is no
+//!   [`ServerEdit::check_account`] and [`sign_in_secret`] (or, for OAuth,
+//!   [`oauth_sign_in`], off the UI thread), and only when it passes calls
+//!   [`save`]. A failed test saves nothing: there is no
 //!   Save anyway here, since the account already works or is being fixed.
 //! - [`save`] writes the settings in one store transaction
 //!   (`LocalStore::update_account_servers`, whose documentation has the
@@ -31,7 +36,7 @@ use zmail_autodiscover::Security;
 use zmail_core::{
     AuthKind, CachePolicySummary, NewAccount, OutboxJobState, ProtocolKind, SubmissionSecurity,
 };
-use zmail_security::{SecretStore, Zeroizing};
+use zmail_security::{SecretSlot, SecretStore, Zeroizing};
 pub use zmail_store::UNSETTLED_SEND;
 use zmail_store::{AccountServers, LocalStore, ServerSettings, same_mailbox};
 use zmail_sync::SyncService;
@@ -70,8 +75,8 @@ pub const RESET_TEXT: &str = "A new server or user name may be another mailbox, 
 pub const NOTHING_CHANGED: &str = "Nothing was changed.";
 
 /// Why the account's servers can't be edited, if they can't: a Proton
-/// account, one that signs in with OAuth, one with a message being sent,
-/// or one that is gone.
+/// account, one that signs in with a preset's OAuth, one with a message
+/// being sent, or one that is gone.
 pub fn edit_blocker(store: &LocalStore, account_id: i64) -> Option<String> {
     let Ok(Some(servers)) = store.account_servers(account_id) else {
         return Some("This account is no longer on this computer.".to_owned());
@@ -92,13 +97,13 @@ pub fn edit_blocker(store: &LocalStore, account_id: i64) -> Option<String> {
                 .and_then(|config| {
                     zmail_auth::OAuth2Preset::for_token_endpoint(&config.token_endpoint)
                 });
-            return Some(match preset {
-                Some(preset) => format!(
+            // A custom OAuth service's servers are the user's own.
+            if let Some(preset) = preset {
+                return Some(format!(
                     "This account signs in to {} with OAuth, which sets its servers, so they can't be changed.",
                     preset.name()
-                ),
-                None => "This account signs in through a custom OAuth service, so Zmail can't test new servers for it. Remove the account and add it again to change them.".to_owned(),
-            });
+                ));
+            }
         }
         (ProtocolKind::Imap | ProtocolKind::Jmap, AuthKind::Password) => {}
     }
@@ -215,7 +220,7 @@ impl ServerEdit {
     /// test signs in through that service ([`oauth_sign_in`]) instead of
     /// with a password, and the form asks for none.
     pub fn uses_oauth(&self) -> bool {
-        false
+        self.servers.auth == AuthKind::OAuth2
     }
 
     /// Whether saving the form downloads the account's mail again: the
@@ -232,6 +237,9 @@ impl ServerEdit {
     /// name. Then the password has to be typed again, so a mistyped
     /// server never receives it.
     pub fn needs_password(&self, form: &AccountFormValues) -> bool {
+        if self.uses_oauth() {
+            return false;
+        }
         let Ok(settings) = self.settings(form) else {
             return false;
         };
@@ -341,8 +349,54 @@ pub fn oauth_sign_in(
     secrets: &dyn SecretStore,
     account_id: i64,
 ) -> Result<Zeroizing<String>> {
-    let _ = (store, secrets, account_id);
-    anyhow::bail!("not yet")
+    let config = store
+        .sync_target(account_id)
+        .ok()
+        .flatten()
+        .and_then(|target| target.oauth2)
+        .context("Zmail has no OAuth service saved for this account. Remove the account and add it again.")?;
+    let refresh_token = secrets
+        .get_account_secret_from_slot(account_id, SecretSlot::RefreshToken)
+        .ok()
+        .filter(|token| !token.is_empty())
+        .context("Zmail has no saved sign-in for this account's OAuth service, so it can't sign in again to test new servers. Remove the account and add it again.")?;
+    let client_secret = secrets
+        .get_account_secret_from_slot(account_id, SecretSlot::ClientSecret)
+        .ok()
+        .filter(|secret| !secret.is_empty());
+    let tokens = zmail_auth::refresh_access_token(
+        &config.token_endpoint,
+        &config.client_id,
+        client_secret.as_ref().map(|secret| secret.as_str()),
+        &refresh_token,
+    )
+    .context("The account's OAuth service didn't sign in again")?;
+    // A service that rotates refresh tokens has spent the old one: the
+    // renewed grant is kept now, whatever the test finds. It is the same
+    // service and client, so nothing else changes.
+    let access_token = Zeroizing::new(tokens.access_token);
+    secrets
+        .set_account_secret_in_slot(account_id, SecretSlot::AccessToken, &access_token)
+        .context("Zmail could not keep the new access token in the keychain")?;
+    if let Some(refresh_token) = tokens
+        .refresh_token
+        .map(Zeroizing::new)
+        .filter(|token| !token.is_empty())
+    {
+        secrets
+            .set_account_secret_in_slot(account_id, SecretSlot::RefreshToken, &refresh_token)
+            .context("Zmail could not keep the new refresh token in the keychain")?;
+    }
+    let expires_at = tokens.expires_in.map(|lifetime| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        i64::try_from(now.saturating_add(lifetime)).unwrap_or(i64::MAX)
+    });
+    store
+        .set_account_oauth2_expiry(account_id, expires_at)
+        .context("Zmail could not record when the new access token expires")?;
+    Ok(access_token)
 }
 
 /// Saves the edited settings, after the connection test passed: a new

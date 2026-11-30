@@ -1020,7 +1020,7 @@ fn every_onboarding_fixture_step_renders(cx: &mut TestAppContext) {
             "{step:?}"
         );
         if outside {
-            assert!(window_cx.read_entity(&setup, |setup, _| setup.awaiting_confirmation()));
+            assert!(window_cx.read_entity(&setup, |setup, cx| setup.awaiting_confirmation(cx)));
         }
         if step == OnboardingStep::SignInRefused {
             assert_eq!(errors(&setup, window_cx), [AccountField::Password]);

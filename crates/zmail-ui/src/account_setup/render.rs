@@ -709,7 +709,7 @@ impl AccountSetupView {
                 "Zmail will connect with these settings. Check them, or edit them if your provider says otherwise.",
                 colors,
             ))
-            .children(self.render_outside_domain(found, cx))
+            .children(self.render_outside_domain(cx))
             .when(guessed, |this| {
                 this.child(
                     Banner::new(
@@ -737,13 +737,8 @@ impl AccountSetupView {
     /// The question to answer before signing in to servers that a DNS
     /// record outside the mail domain points to (RFC 6186 section 6), with
     /// "Use these servers"; `None` when nothing needs confirming.
-    fn render_outside_domain(
-        &self,
-        found: &MailSettings,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let domain = self.discovery.as_ref()?.email().domain().to_owned();
-        let question = discovery::confirmation(found, &domain)?;
+    fn render_outside_domain(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let question = self.outside_domain_question(cx)?;
         let confirmed = self.servers_confirmed;
         Some(
             Banner::new("account-setup-outside-domain", question)
@@ -1005,6 +1000,9 @@ impl AccountSetupView {
                     ),
                 )
             })
+            // Edit settings keeps the question for servers from DNS
+            // outside the mail domain, until they are typed over.
+            .children(self.render_outside_domain(cx))
             .when(resets_mail, |this| {
                 this.child(
                     div().debug_selector(|| "account-setup-resets-mail".into()).child(
@@ -1205,7 +1203,7 @@ impl AccountSetupView {
     fn render_footer(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
         // Nothing moves on while the sign-in is tested, or before servers
         // outside the mail domain are confirmed.
-        let disabled = self.busy() || self.awaiting_confirmation();
+        let disabled = self.busy() || self.awaiting_confirmation(cx);
         let primary = |id: &'static str, label: &'static str, cx: &mut Context<Self>| {
             div().debug_selector(move || id.into()).child(
                 Button::new(id, label)

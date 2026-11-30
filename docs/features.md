@@ -25,7 +25,7 @@ What is built so far (Zmail is beta, so expect gaps and rough edges):
 - multiple identities from day one, with JMAP identity discovery and manual identity setup for generic accounts
 - automatic replies ("out of office") for JMAP accounts whose server offers them, and IMAP accounts whose server offers ManageSieve, set in Settings → Accounts or the terminal UI's Change and sent by the server whether Zmail runs or not; the sidebar marks an account whose replies are on (see [below](#automatic-replies))
 - OS keychain-backed credential storage
-- an account's servers, port, security and user name changed in place (Settings → Accounts → Server Settings…, or Change in the terminal UI), tested before they are saved; a new port keeps the account's mail, a new server or user name downloads it again; Proton and OAuth accounts keep their servers
+- an account's servers, port, security and user name changed in place (Settings → Accounts → Server Settings…, or Change in the terminal UI), tested before they are saved; a new port keeps the account's mail, a new server or user name downloads it again; Proton accounts and Gmail and Microsoft 365 OAuth accounts keep their servers, and an account on a custom OAuth service signs in through that service for the test instead of asking for a password
 - per-account cache policy persisted with each configured account
 - unchanged Zed theme file parsing and semantic theme mapping
 - coalesced UI refresh polling so background sync and outbox jobs do not flood the GUI thread
