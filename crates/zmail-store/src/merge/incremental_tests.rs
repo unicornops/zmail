@@ -17,7 +17,9 @@ use zmail_core::{
     AccountSyncSnapshot, MailDelta, MailboxRename, MailboxSnapshot, MessageSnapshot, NewIdentity,
     ProtocolKind, ThreadSnapshot,
 };
-use zmail_test_support::{PROTON_STRETCH_MESSAGES, proton_mirror_relist, proton_mirror_stretch};
+use zmail_test_support::{
+    PROTON_STRETCH_MESSAGES, SyntheticMailboxSpec, proton_mirror_relist, proton_mirror_stretch,
+};
 
 use crate::{
     LocalStore,
@@ -859,4 +861,113 @@ fn writing_a_stretch_costs_the_same_in_a_small_and_a_large_mirror() {
         small[3], large[3]
     );
     assert!(large[3] > 2 * small[3]);
+}
+
+/// A Proton account seeded as the window's benchmarks seed it (#137): an
+/// Inbox of `conversations` synthetic one-message conversations, written
+/// as a full snapshot, then a first stretch of older mail. Returns the
+/// store, the account and the positions held.
+fn seeded_proton_mirror(conversations: usize) -> (LocalStore, i64, usize) {
+    let store = LocalStore::open_ephemeral().expect("store should open");
+    let account_id = store
+        .create_demo_account(ProtocolKind::Proton)
+        .expect("account should be created");
+    let spec = SyntheticMailboxSpec {
+        mailbox_count: 1,
+        threads_per_mailbox: conversations,
+        messages_per_thread: 1,
+        average_body_bytes: 200,
+    };
+    let mut inbox = spec
+        .snapshot(7, 0)
+        .mailboxes
+        .into_iter()
+        .next()
+        .expect("one mailbox");
+    inbox.name = "INBOX".to_owned();
+    inbox.role = Some("inbox".to_owned());
+    store
+        .replace_account_snapshot(account_id, &snapshot(vec![inbox]))
+        .expect("the Inbox is written");
+    store
+        .merge_account_snapshot(
+            account_id,
+            &proton_mirror_stretch(OWN, 0..PROTON_STRETCH_MESSAGES),
+        )
+        .expect("the first stretch is written");
+    (store, account_id, PROTON_STRETCH_MESSAGES)
+}
+
+/// #624: an Archive, a Delete into the Trash and the undo of each move a
+/// conversation between mailboxes the address history counts alike, so
+/// they leave the history as it was, and the sync write after them adds
+/// to it as any other write does. Before, every move marked the history
+/// stale, and the next write rebuilt it from the whole mirror: 0.8 s at
+/// 100,000 conversations and 5.8 s at a million, past the 5 s a user's
+/// change waited for the write lock. A move into or out of Spam still
+/// changes what the history counts, so the write after it still rebuilds.
+#[test]
+fn the_sync_write_after_an_archive_costs_what_any_other_does() {
+    let (store, account_id, mut held) = seeded_proton_mirror(20_000);
+    let mut next_stretch = |store: &LocalStore| {
+        let stretch = proton_mirror_stretch(OWN, held..held + PROTON_STRETCH_MESSAGES);
+        held += PROTON_STRETCH_MESSAGES;
+        let rebuilds = REBUILDS.with(std::cell::Cell::get);
+        let steps = steps(store, || {
+            store
+                .merge_account_snapshot(account_id, &stretch)
+                .expect("the stretch is written");
+        });
+        (steps, REBUILDS.with(std::cell::Cell::get) - rebuilds)
+    };
+    let role = |role: &str| {
+        store
+            .mailbox_id_by_role(account_id, role)
+            .expect("the mailbox lookup works")
+            .expect("the mailbox exists")
+    };
+    let (inbox, spam) = (role("inbox"), role("junk"));
+    let conversation = store.list_threads(inbox, 10..11).expect("the Inbox lists")[0].id;
+
+    let (normal, rebuilt) = next_stretch(&store);
+    assert_eq!(rebuilt, 0, "a stretch adds to the history");
+    let changes: [(&str, &dyn Fn()); 4] = [
+        ("an Archive", &|| {
+            store.archive_thread(conversation).expect("archive works");
+        }),
+        ("its undo", &|| {
+            store.move_thread(conversation, inbox).expect("undo works");
+        }),
+        ("a Delete into the Trash", &|| {
+            store.delete_thread(conversation).expect("delete works");
+        }),
+        ("its undo", &|| {
+            store.move_thread(conversation, inbox).expect("undo works");
+        }),
+    ];
+    for (name, change) in changes {
+        change();
+        let (after, rebuilt) = next_stretch(&store);
+        eprintln!("a stretch: {normal} steps; the stretch after {name}: {after} steps");
+        assert!(
+            after * 2 < normal * 3,
+            "the stretch after {name} took {after} steps, against {normal} for a stretch \
+             after none"
+        );
+        assert_eq!(rebuilt, 0, "the stretch after {name} rebuilt the history");
+    }
+
+    // Junk is not counted, so a move into Spam is followed by a rebuild.
+    store.move_thread(conversation, spam).expect("move works");
+    let (after_spam, rebuilt) = next_stretch(&store);
+    assert_eq!(rebuilt, 1, "the stretch after a move into Spam rebuilds");
+    eprintln!("the stretch after a move into Spam: {after_spam} steps");
+
+    let mirror = Mirror {
+        store,
+        account_id,
+        counting: false,
+        rebuilds: 0,
+    };
+    assert_eq!(mirror.history(), mirror.rebuilt_history());
 }

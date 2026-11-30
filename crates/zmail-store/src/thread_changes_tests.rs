@@ -1,9 +1,12 @@
 //! [`LocalStore::thread_batch`]: many conversation changes in one write
 //! transaction, each doing what the single change does (#187).
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use zmail_core::{
@@ -259,4 +262,49 @@ fn a_failed_change_leaves_nothing_and_the_changes_before_it_stand() {
     };
     assert!(flagged(threads[0]));
     assert!(!flagged(threads[2]), "nothing ran after the failure");
+}
+
+/// #624: a sync write can hold the store's write lock for longer than
+/// the 5 s a connection used to wait for it: a full snapshot of a
+/// 100,000-conversation IMAP account took 6.4 s, and a Proton stretch
+/// that rebuilds the address history 5.8 s at a million. A change made
+/// in the window meanwhile waits for the write to commit and is saved,
+/// rather than failing with "database is locked".
+#[test]
+fn a_change_waits_out_a_sync_write_longer_than_five_seconds() {
+    const SYNC_WRITE: Duration = Duration::from_secs(6);
+    let (store, account_id, threads) = store_with(1, false);
+    let sync = crate::connection::open_keyed(store.path(), store.store_key())
+        .expect("the sync's connection opens");
+    sync.execute_batch("BEGIN IMMEDIATE; UPDATE mailboxes SET sort_order = sort_order;")
+        .expect("the sync write takes the lock");
+
+    std::thread::scope(|scope| {
+        let change = scope.spawn(|| {
+            let started = Instant::now();
+            let result = store.archive_thread(threads[0]);
+            (result, started.elapsed())
+        });
+        std::thread::sleep(SYNC_WRITE);
+        sync.execute_batch("COMMIT")
+            .expect("the sync write commits");
+        let (result, waited) = change.join().expect("the change finishes");
+        result.expect("the archive is saved once the sync write commits");
+        assert!(
+            waited >= SYNC_WRITE - Duration::from_millis(500),
+            "the archive waited {waited:?} for the sync write"
+        );
+    });
+    let archive = store
+        .mailbox_id_by_role(account_id, "archive")
+        .expect("lookup")
+        .expect("archive exists");
+    assert_eq!(
+        store
+            .thread_state(threads[0])
+            .expect("state loads")
+            .expect("thread exists")
+            .mailbox_id,
+        archive
+    );
 }
