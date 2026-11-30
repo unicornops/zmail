@@ -22,8 +22,8 @@ use std::sync::Arc;
 use zmail_actions::reply;
 use zmail_core::{
     AccountSummary, AppBootstrap, DraftState, MailboxRole, MailboxSelection, MailboxSummary,
-    NewDraft, OutboxJobState, SyncPhase, ThemeAppearance, ThreadState, ThreadView, VirtualMailbox,
-    is_interrupted_send,
+    NewDraft, OutboxJobState, OutboxJobSummary, SyncPhase, ThemeAppearance, ThreadMarks,
+    ThreadView, VirtualMailbox, is_interrupted_send,
     preferences::ReadingPanePosition,
     text::count_noun,
     time::{HourCycle, duration_between, format_full_date, next_local_midnight},
@@ -33,6 +33,8 @@ use zmail_security::SecretStore;
 use zmail_security::mailto::MailtoDraft;
 use zmail_store::LocalStore;
 use zmail_sync::SyncService;
+
+mod store_refresh;
 
 use super::{DetailMode, InitialView, ListMode, WorkspaceView};
 use crate::a11y::{AccessibleExt, Politeness};
@@ -241,6 +243,8 @@ impl WorkspaceView {
             status_generation: 0,
             thread_view_cache: None,
             refresh_scheduled: false,
+            refresh_generation: 0,
+            background_refresh: None,
             theme_overridden: false,
             bundled_themes: [bootstrap_themes.0, bootstrap_themes.1],
             imported_theme: None,
@@ -574,7 +578,8 @@ impl WorkspaceView {
         view.sync_panes(cx);
 
         // New mail synced in the background by the mail watcher appears
-        // without user interaction; the refresh reads local state only.
+        // without user interaction; the refresh reads local state only, on
+        // a background thread (#625).
         // A weak handle: strong `Entity::update` no longer reports a released
         // entity, so the weak update's error is what ends the loop.
         let entity = cx.entity().downgrade();
@@ -582,10 +587,7 @@ impl WorkspaceView {
             .spawn(cx, async move |cx| {
                 loop {
                     cx.background_executor().timer(Duration::from_secs(5)).await;
-                    let refreshed = entity.update(cx, |this, cx| {
-                        this.refresh_from_store(cx);
-                        cx.notify();
-                    });
+                    let refreshed = entity.update(cx, |this, cx| this.refresh_in_background(cx));
                     if refreshed.is_err() {
                         break;
                     }
@@ -766,15 +768,90 @@ impl WorkspaceView {
     // Store refresh
     // -----------------------------------------------------------------------
 
-    /// Re-read all relevant state from the local store.
+    /// Re-read all relevant state from the local store, on the UI thread:
+    /// a change the user made shows in the frame it runs in.
     ///
-    /// Clears `refresh_scheduled` so the debounce guard is reset.
+    /// Clears `refresh_scheduled` so the debounce guard is reset, and
+    /// drops the result of a periodic refresh still reading.
     pub(crate) fn refresh_from_store(&mut self, cx: &mut Context<Self>) {
-        self.refresh_scheduled = false;
+        self.refresh_generation += 1;
+        let inputs = self.refresh_inputs();
+        let refreshed = store_refresh::read(&self.store, &inputs, None);
+        self.apply_store_refresh(refreshed, cx);
         // The selected thread may have changed (hydrated bodies, flags,
         // read state); it is reloaded once, on the next pane sync.
         self.thread_view_cache = None;
-        match self.store.list_accounts() {
+        // The list's cached page of rows re-reads, and re-renders only if a
+        // row changed.
+        self.message_list
+            .update(cx, |list, cx| list.reload_rows(cx));
+    }
+
+    /// The periodic refresh (#625): reads what [`Self::refresh_from_store`]
+    /// reads, and the open conversation and the list's rows, on a
+    /// background thread, then applies it here. At a million conversations
+    /// the reads take about 110 ms, which would hold up a frame.
+    ///
+    /// What was read is dropped when the window changed meanwhile: another
+    /// refresh ran, or the user opened another folder or conversation or
+    /// changed the selection, which it was read for. The next periodic
+    /// refresh reads again. One read runs at a time.
+    pub(crate) fn refresh_in_background(&mut self, cx: &mut Context<Self>) {
+        if self.background_refresh.is_some() {
+            return;
+        }
+        self.refresh_generation += 1;
+        let generation = self.refresh_generation;
+        let inputs = self.refresh_inputs();
+        let also = store_refresh::ReadAlso {
+            rows: self.message_list.read(cx).rows_to_read(),
+        };
+        let store = self.store.clone();
+        self.background_refresh = Some(cx.spawn(async move |this, cx| {
+            let (inputs, refreshed) = cx
+                .background_spawn(async move {
+                    let refreshed = store_refresh::read(&store, &inputs, Some(&also));
+                    (inputs, refreshed)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.background_refresh = None;
+                if this.refresh_generation != generation || this.refresh_inputs() != inputs {
+                    return;
+                }
+                this.apply_store_refresh(refreshed, cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Whether a periodic refresh is reading the store.
+    #[cfg(test)]
+    pub(crate) fn refresh_reading(&self) -> bool {
+        self.background_refresh.is_some()
+    }
+
+    /// What a refresh starts from (see [`store_refresh::RefreshInputs`]).
+    fn refresh_inputs(&self) -> store_refresh::RefreshInputs {
+        store_refresh::RefreshInputs {
+            selected_account_id: self.selected_account_id,
+            selected_mailbox_id: self.selected_mailbox_id,
+            selected_thread_id: self.selected_thread_id,
+            virtual_mailbox: self.virtual_mailbox,
+            list_mode: self.list_mode,
+            list_selection: self.list_selection.thread_ids.clone(),
+            last_session_jobs: !self.last_session_jobs.is_empty(),
+        }
+    }
+
+    /// Shows what a refresh read.
+    fn apply_store_refresh(
+        &mut self,
+        refreshed: store_refresh::StoreRefresh,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh_scheduled = false;
+        match refreshed.accounts {
             Ok(accounts) => {
                 let now = zmail_core::time::Stamp::now();
                 let before = sync_indicator(&self.accounts, now);
@@ -786,132 +863,40 @@ impl WorkspaceView {
             }
             Err(error) => {
                 self.accounts.clear();
-                self.store_error = Some(error.to_string());
+                self.store_error = Some(error);
             }
         }
-
-        let now = zmail_core::time::now();
-        self.auto_reply_notices = self
-            .store
-            .auto_replies()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(account_id, _)| {
-                self.accounts.iter().any(|account| {
-                    account.id == *account_id && account.protocol == zmail_core::ProtocolKind::Jmap
-                })
-            })
-            .filter_map(|(account_id, reply)| {
-                zmail_setup::auto_reply::notice(&reply, &now).map(|notice| (account_id, notice))
-            })
-            .collect();
-
-        self.all_mailboxes = match self.store.list_all_mailboxes() {
-            Ok(mailboxes) => mailboxes,
-            Err(error) => {
-                self.store_error = Some(error.to_string());
-                Vec::new()
-            }
-        };
-
-        self.selected_account_id = self
-            .selected_account_id
-            .filter(|selected_id| {
-                self.accounts
-                    .iter()
-                    .any(|account| account.id == *selected_id)
-            })
-            .or_else(|| self.accounts.first().map(|account| account.id));
-
-        // A virtual mailbox acts on the open thread's account and mailbox.
-        if let Some(virtual_mailbox) = self.virtual_mailbox {
-            let selection = MailboxSelection::Virtual(virtual_mailbox);
-            self.virtual_counts = self.store.selection_counts(&selection).unwrap_or_default();
-            let open = self
-                .open_thread_still_listed(&selection)
-                .map(|thread| (thread.id, thread.account_id, thread.mailbox_id))
-                .or_else(|| {
-                    self.store
-                        .first_selection_thread(&selection)
-                        .ok()
-                        .flatten()
-                        .map(|row| (row.id, row.account_id, row.mailbox_id))
-                });
-            self.selected_thread_id = open.map(|(thread_id, _, _)| thread_id);
-            if let Some((_, account_id, mailbox_id)) = open {
-                self.selected_account_id = Some(account_id);
-                self.selected_mailbox_id = Some(mailbox_id);
-            }
+        self.auto_reply_notices = refreshed.auto_reply_notices;
+        self.all_mailboxes = refreshed.all_mailboxes.unwrap_or_else(|error| {
+            self.store_error = Some(error);
+            Vec::new()
+        });
+        self.mailboxes = refreshed.mailboxes;
+        self.selected_account_id = refreshed.selected_account_id;
+        self.selected_mailbox_id = refreshed.selected_mailbox_id;
+        self.selected_thread_id = refreshed.selected_thread_id;
+        if let Some(counts) = refreshed.virtual_counts {
+            self.virtual_counts = counts;
         }
-
-        self.account = self
-            .selected_account_id
-            .and_then(|account_id| self.store.account_overview(account_id).ok().flatten());
-        self.identities = self
-            .selected_account_id
-            .and_then(|account_id| self.store.list_identities(account_id).ok())
-            .unwrap_or_default();
-        self.mailboxes = self
-            .all_mailboxes
-            .iter()
-            .filter(|mailbox| Some(mailbox.account_id) == self.selected_account_id)
-            .cloned()
-            .collect();
-        // Drafts and the outbox are Favourites: every account's. Sent
-        // messages leave both (and are not read at all, so the refresh
-        // does not grow with every message sent).
-        self.unsent_drafts = self.store.list_unsent_drafts(None).unwrap_or_default();
-        self.drafts = self
-            .unsent_drafts
-            .iter()
-            .filter(|draft| listed_in_drafts(draft.state))
-            .cloned()
-            .collect();
-        self.outbox_jobs = self.store.list_unsent_outbox_jobs(None).unwrap_or_default();
-        self.notice_last_session_sends(cx);
-        self.flagged_unread = self
-            .store
-            .selection_counts(&MailboxSelection::Virtual(VirtualMailbox::Flagged))
-            .map(|counts| counts.unread_threads)
-            .unwrap_or_default();
-        self.reminder_counts = self
-            .store
-            .selection_counts(&MailboxSelection::Virtual(VirtualMailbox::Reminders))
-            .unwrap_or_default();
+        self.account = refreshed.account;
+        self.identities = refreshed.identities;
+        self.unsent_drafts = refreshed.unsent_drafts;
+        self.drafts = refreshed.drafts;
+        self.outbox_jobs = refreshed.outbox_jobs;
+        if let Some(jobs) = refreshed.every_outbox_job {
+            self.notice_last_session_sends(&jobs, cx);
+        }
+        self.flagged_unread = refreshed.flagged_unread;
+        self.reminder_counts = refreshed.reminder_counts;
         // Re-run the shown search so read state, flags and moves made since
         // it ran show up in the results.
         self.refresh_search_results(cx);
 
-        self.selected_mailbox_id = self
-            .selected_mailbox_id
-            .filter(|selected_id| {
-                self.mailboxes
-                    .iter()
-                    .any(|mailbox| mailbox.id == *selected_id)
-            })
-            .or_else(|| self.mailboxes.first().map(|mailbox| mailbox.id));
-
-        if self.virtual_mailbox.is_none() {
-            let open = self
-                .mailbox_selection()
-                .and_then(|selection| self.open_thread_still_listed(&selection));
-            self.selected_thread_id = match open {
-                // An open search hit that moved (on another device, say)
-                // stays open in the folder it went to.
-                Some(thread) if Some(thread.account_id) == self.selected_account_id => {
-                    self.selected_mailbox_id = Some(thread.mailbox_id);
-                    Some(thread.id)
-                }
-                _ => None,
-            };
-            if self.selected_thread_id.is_none() {
-                self.selected_thread_id = self
-                    .selected_mailbox_id
-                    .and_then(|mailbox_id| self.store.first_thread_id(mailbox_id).ok().flatten());
-            }
+        match refreshed.list_marks {
+            None => self.list_selection = ListSelection::default(),
+            Some(Ok(marks)) => self.apply_list_marks(&marks),
+            Some(Err(error)) => self.store_error = Some(error),
         }
-
-        self.refresh_list_selection();
 
         self.selected_draft_id = self
             .selected_draft_id
@@ -932,10 +917,18 @@ impl WorkspaceView {
                     .update(cx, |compose, cx| compose.refresh_from_store(cx))
             });
         }
-        // The list's cached page of rows re-reads, and re-renders only if a
-        // row changed.
-        self.message_list
-            .update(cx, |list, cx| list.reload_rows(cx));
+
+        // A background read brings the open conversation and the list's
+        // rows too: the panes take them with the new counts, so nothing
+        // reads them again here.
+        if let Some(thread) = refreshed.thread_view {
+            self.thread_view_cache = thread;
+        }
+        if let Some(rows) = refreshed.rows {
+            self.message_list
+                .update(cx, |list, _| list.stage_read_rows(rows));
+            self.sync_panes(cx);
+        }
     }
 
     /// Schedule a debounced store refresh 900 ms from now.
@@ -1060,25 +1053,6 @@ impl WorkspaceView {
                 None
             }
         }
-    }
-
-    /// The open conversation, while the list it was opened from still
-    /// shows it: `shown` (a mailbox or virtual mailbox) lists it, or, for
-    /// a search result, it still exists. The store is asked about that one
-    /// conversation, so one opened deep in a large folder stays open
-    /// whichever rows are loaded, at a cost that does not grow with the
-    /// folder.
-    fn open_thread_still_listed(&self, shown: &MailboxSelection) -> Option<ThreadState> {
-        let thread_id = self.selected_thread_id?;
-        let listed = self.list_mode == ListMode::Search
-            || self
-                .store
-                .selection_contains(shown, thread_id)
-                .unwrap_or(false);
-        if !listed {
-            return None;
-        }
-        self.store.thread_state(thread_id).ok().flatten()
     }
 
     /// The thread the conversation commands act on: the selected thread,
@@ -2640,16 +2614,18 @@ impl WorkspaceView {
         let shown = (self.list_mode == ListMode::Mail)
             .then(|| self.mailbox_selection())
             .flatten();
-        let listed = match self
+        match self
             .store
             .thread_marks(&self.list_selection.thread_ids, shown.as_ref())
         {
-            Ok(marks) => marks,
-            Err(error) => {
-                self.store_error = Some(error.to_string());
-                return;
-            }
-        };
+            Ok(marks) => self.apply_list_marks(&marks),
+            Err(error) => self.store_error = Some(error.to_string()),
+        }
+    }
+
+    /// Keeps the selected threads `listed` still has, with their flag and
+    /// unread state.
+    fn apply_list_marks(&mut self, listed: &[ThreadMarks]) {
         self.list_selection
             .thread_ids
             .retain(|id| listed.iter().any(|mark| mark.id == *id));
@@ -2811,13 +2787,10 @@ impl WorkspaceView {
     /// Shows "N messages from your last session were sent" once jobs queued
     /// before this window opened have been delivered. Jobs that fail or
     /// retry drop out quietly: the Outbox already shows them.
-    fn notice_last_session_sends(&mut self, cx: &mut Context<Self>) {
+    fn notice_last_session_sends(&mut self, jobs: &[OutboxJobSummary], cx: &mut Context<Self>) {
         if self.last_session_jobs.is_empty() {
             return;
         }
-        // The Outbox's list leaves sent jobs out; only until these few are
-        // settled is every job read.
-        let jobs = self.store.list_outbox_jobs(None).unwrap_or_default();
         let mut sent = 0;
         self.last_session_jobs
             .retain(|job_id| match jobs.iter().find(|job| job.id == *job_id) {

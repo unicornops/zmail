@@ -25,7 +25,7 @@ use zmail_core::{AccountSyncSnapshot, MailboxSelection, MailboxSnapshot};
 use zmail_test_support::SyntheticMailboxSpec;
 
 use super::{Setup, open_workspace_with, thread_snapshot};
-use crate::{InitialView, WorkspaceView};
+use crate::{InitialView, ListMode, WorkspaceView};
 
 /// What [`advance_clock_split`] ran on each side.
 #[derive(Debug, Default, Clone, Copy)]
@@ -167,6 +167,48 @@ fn listed(
             .as_ref()
             .map(|mailbox| (mailbox.selection, mailbox.total_threads))
     })
+}
+
+/// The user opens another folder while the periodic refresh reads the
+/// store: what it read no longer fits, so it is dropped, and the folder
+/// the user opened stays open.
+#[gpui::test]
+fn a_periodic_refresh_does_not_undo_a_change_made_while_it_read(cx: &mut TestAppContext) {
+    let (view, cx, harness) = open_workspace_with(cx, Setup::Mail, |_| InitialView::Inbox, |_| {});
+    let account_id = harness.store.list_accounts().expect("the accounts load")[0].id;
+    let (inbox, archive) = (
+        harness.inbox_id.expect("an Inbox"),
+        harness.archive_id.expect("an Archive"),
+    );
+    view.update(cx, |view, cx| view.select_mailbox(inbox, cx));
+    cx.run_until_parked();
+
+    // The refresh starts, and its read waits in the background.
+    cx.dispatcher
+        .scheduler()
+        .clock()
+        .advance(Duration::from_secs(5));
+    while !cx.read_entity(&view, |view, _| view.refresh_reading()) {
+        assert!(
+            cx.dispatcher.tick(false),
+            "the periodic refresh reads the store in a background task"
+        );
+    }
+    view.update(cx, |view, cx| view.select_mailbox(archive, cx));
+    cx.run_until_parked();
+
+    let archive_listed = Some((
+        MailboxSelection::Mailbox {
+            account_id,
+            mailbox_id: archive,
+        },
+        0,
+    ));
+    assert_eq!(listed(&view, cx), archive_listed, "the Archive stays open");
+    assert_eq!(
+        cx.read_entity(&view, |view, _| (view.selected_mailbox_id, view.list_mode)),
+        (Some(archive), ListMode::Mail)
+    );
 }
 
 /// Mail a sync writes on its own thread shows in the list once the

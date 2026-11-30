@@ -736,6 +736,12 @@ struct WorkspaceView {
     /// refresh instead of on every frame.
     thread_view_cache: Option<zmail_core::ThreadView>,
     refresh_scheduled: bool,
+    /// Bumped by every store refresh, so a periodic refresh that read the
+    /// store in the background applies only if none ran since it started.
+    refresh_generation: u64,
+    /// The periodic refresh reading the store in the background, if one is
+    /// (`WorkspaceView::refresh_in_background`, #625).
+    background_refresh: Option<gpui::Task<()>>,
     /// Set while the user's saved theme mode forces light or dark; while
     /// unset the theme follows the system light/dark appearance.
     theme_overridden: bool,

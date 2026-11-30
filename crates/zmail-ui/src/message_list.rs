@@ -261,6 +261,57 @@ impl RowPage {
     }
 }
 
+/// A cached page of rows as a background store refresh reads it again:
+/// what it lists, and which of its rows.
+#[derive(Debug, Clone, PartialEq)]
+struct PageToRead {
+    selection: MailboxSelection,
+    filter: ThreadFilter,
+    range: Range<usize>,
+}
+
+/// The rows a background store refresh reads again for the list (#625):
+/// its cached pages (the one on screen and row 0, which it measures), and
+/// the filtered count while a filter is on. The list as it stands when the
+/// refresh starts; rows read for a list that has moved on since are not
+/// used.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RowsToRead {
+    pages: [Option<PageToRead>; 2],
+    filtered: Option<(MailboxSelection, ThreadFilter)>,
+}
+
+impl RowsToRead {
+    /// Reads the rows from `store`, on any thread.
+    pub(crate) fn read(&self, store: &LocalStore) -> ReadRows {
+        let pages = self.pages.clone().map(|page| {
+            page.map(|page| {
+                store
+                    .list_filtered_threads(&page.selection, page.filter, page.range)
+                    .map_err(|error| error.to_string())
+            })
+        });
+        let filtered_total = self.filtered.map(|(selection, filter)| {
+            store
+                .filtered_counts(&selection, filter)
+                .map(|counts| counts.total_threads)
+                .map_err(|error| error.to_string())
+        });
+        ReadRows {
+            read_for: self.clone(),
+            pages,
+            filtered_total,
+        }
+    }
+}
+
+/// What [`RowsToRead::read`] read, for [`MessageListView::stage_read_rows`].
+pub(crate) struct ReadRows {
+    read_for: RowsToRead,
+    pages: [Option<Result<Vec<ThreadSummary>, String>>; 2],
+    filtered_total: Option<Result<usize, String>>,
+}
+
 pub(crate) struct MessageListView {
     focus_handle: FocusHandle,
     store: Arc<LocalStore>,
@@ -315,6 +366,9 @@ pub(crate) struct MessageListView {
     saved_keys: Option<(i64, EncryptionKeyMissing)>,
     saved_keys_modal: ModalState,
     saved_keys_cancel: FocusHandle,
+    /// Rows a background store refresh read, for the next `set_state`,
+    /// which takes them with the counts read with them.
+    staged_rows: Option<ReadRows>,
     /// Test instrumentation: renders and store queries for rows.
     #[cfg(test)]
     pub(crate) counters: crate::pane::RenderCounters,
@@ -362,6 +416,7 @@ impl MessageListView {
             saved_keys_modal: ModalState::new(cx),
             saved_keys_cancel: cx.focus_handle(),
             context_menu: None,
+            staged_rows: None,
             #[cfg(test)]
             counters: Default::default(),
         }
@@ -387,9 +442,86 @@ impl MessageListView {
         })
     }
 
+    /// What a background store refresh should read again for the list.
+    pub(crate) fn rows_to_read(&self) -> RowsToRead {
+        let page = |page: &Option<RowPage>| {
+            page.as_ref().map(|page| PageToRead {
+                selection: page.selection,
+                filter: page.filter,
+                range: page.start..page.start + page.rows.len().max(1),
+            })
+        };
+        RowsToRead {
+            pages: [page(&self.page), page(&self.first_row)],
+            filtered: self
+                .state
+                .mailbox
+                .as_ref()
+                .filter(|_| self.filter != ThreadFilter::All)
+                .map(|mailbox| (mailbox.selection, self.filter)),
+        }
+    }
+
+    /// Keeps the rows a background store refresh read for the next
+    /// [`Self::set_state`], which the shell calls next with the counts read
+    /// with them. They replace the cached rows then, so the list does not
+    /// read them again on the UI thread, unless the list has moved on.
+    pub(crate) fn stage_read_rows(&mut self, rows: ReadRows) {
+        self.staged_rows = Some(rows);
+    }
+
+    /// Replaces the cached rows and the filtered count with `read`. Returns
+    /// whether anything shown changed.
+    fn take_read_rows(&mut self, read: ReadRows, cx: &mut Context<Self>) -> bool {
+        let mut changed = false;
+        let [page, first_row] = read.pages;
+        for (slot, spec, rows) in [
+            (&mut self.page, &read.read_for.pages[0], page),
+            (&mut self.first_row, &read.read_for.pages[1], first_row),
+        ] {
+            let (Some(spec), Some(rows)) = (spec, rows) else {
+                continue;
+            };
+            match rows {
+                Ok(rows) => {
+                    changed |= slot.as_ref().is_none_or(|page| page.rows != rows);
+                    *slot = Some(RowPage {
+                        selection: spec.selection,
+                        filter: spec.filter,
+                        start: spec.range.start,
+                        rows,
+                    });
+                }
+                Err(error) => {
+                    *slot = None;
+                    cx.emit(MessageListEvent::Error(error));
+                }
+            }
+        }
+        if let Some(total) = read.filtered_total {
+            let total = total
+                .map_err(|error| cx.emit(MessageListEvent::Error(error)))
+                .ok();
+            changed |= total != self.filtered_total;
+            self.filtered_total = total;
+        }
+        changed
+    }
+
     /// Replaces what the list shows; re-renders only when it changed.
     pub(crate) fn set_state(&mut self, state: MessageListState, cx: &mut Context<Self>) {
+        // Rows a background refresh read, if they are still the rows the
+        // list caches.
+        let read_rows = self
+            .staged_rows
+            .take()
+            .filter(|read| read.read_for == self.rows_to_read());
         if self.state == state {
+            if let Some(read) = read_rows
+                && self.take_read_rows(read, cx)
+            {
+                cx.notify();
+            }
             return;
         }
         let mailbox_changed = self.state.mailbox.as_ref().map(|mailbox| mailbox.selection)
@@ -422,10 +554,17 @@ impl MessageListView {
             self.filter = ThreadFilter::All;
             self.filter_menu = None;
         }
-        if mailbox_changed || counts_changed {
-            self.page = None;
-            self.first_row = None;
-            self.count_filtered(cx);
+        match read_rows {
+            // Read with these counts: the cached rows are current.
+            Some(read) if !mailbox_changed => {
+                self.take_read_rows(read, cx);
+            }
+            _ if mailbox_changed || counts_changed => {
+                self.page = None;
+                self.first_row = None;
+                self.count_filtered(cx);
+            }
+            _ => {}
         }
         if rows_changed {
             self.selected_index_hint = None;
