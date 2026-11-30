@@ -150,6 +150,28 @@ zmail-app search 1 invoice --json | jq '.hits[].thread_id'
 ZMAIL_FIXTURE_SECRET=phase2-password zmail-app launch-imap-fixture imap://127.0.0.1:3143 phase2 phase2@localhost
 ```
 
+## Performance
+
+Zmail has numeric budgets for the interactions that should feel immediate, measured in the real window over synthetic mailboxes of 10,000, 100,000 and 1,000,000 conversations. The latest numbers, from a Ryzen 5 3600 on Linux (CPU time on the main thread, release build), with 100,000 conversations and with 1,000,000:
+
+| Interaction | Budget | 100,000 | 1,000,000 |
+| --- | --- | --- | --- |
+| Cold start to the first painted list | 500 ms (proposed) | 77 ms | 257 ms |
+| Scrolling the thread list, per frame | 8.3 ms | 4.7 ms | 4.7 ms |
+| Mark read, flag or archive | 100 ms | 16–17 ms | 111–113 ms |
+| Opening a folder | 100 ms | 15 ms | 15 ms |
+| First page of search results, after the debounce | 100 ms | 25 ms | 183 ms |
+| Memory at idle (Linux) | none yet | 46 MiB | 49 MiB |
+
+To reproduce them from a checkout (`ZMAIL_PERF_THREADS` sets the size; 100,000 without it):
+
+```bash
+cargo test --release -p zmail-ui --lib performance_budgets -- --ignored --nocapture
+ZMAIL_PERF_THREADS=1000000 cargo test --release -p zmail-ui --lib performance_budgets -- --ignored --nocapture
+```
+
+[Performance](./docs/performance.md) has every budget and number, how each is measured and what it leaves out. CI runs the 100,000 mailbox on pull requests that touch the UI or the store and uploads the results.
+
 ## Documentation
 
 The documentation is published at [docs.zmail.unicornops.ie](https://docs.zmail.unicornops.ie/) (the latest release, with `main` under `/dev/`), built from the pages below.

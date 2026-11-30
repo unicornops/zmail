@@ -269,41 +269,10 @@ fn open_workspace_with(
     initial_view: impl FnOnce(&Harness) -> InitialView,
     prepare: impl FnOnce(&LocalStore),
 ) -> (Entity<WorkspaceView>, &mut VisualTestContext, Harness) {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .expect("the test runtime starts");
     let store = Arc::new(LocalStore::open_ephemeral().expect("the store opens"));
-    let mut harness = Harness {
-        store: store.clone(),
-        threads: Vec::new(),
-        inbox_id: None,
-        archive_id: None,
-        trash_id: None,
-        home_account_id: None,
-        home_inbox_id: None,
-        home_threads: Vec::new(),
-        _runtime: runtime,
-    };
+    let mut harness = harness_on(store.clone());
     if setup != Setup::NoAccount {
-        let account_id = store
-            .insert_account(&NewAccount {
-                display_name: "Work".to_owned(),
-                protocol: ProtocolKind::Imap,
-                auth: AuthKind::Password,
-                endpoint: "imaps://mail.example.test:993".to_owned(),
-                username: "me@example.test".to_owned(),
-                cache_policy: CachePolicySummary::performance_first(),
-                outgoing: Some(OutgoingConfig::smtp_default("mail.example.test")),
-                identities: vec![NewIdentity {
-                    display_name: "Me".to_owned(),
-                    email_address: "me@example.test".to_owned(),
-                    signature: String::new(),
-                    is_primary: true,
-                }],
-            })
-            .expect("the account is stored");
+        let account_id = insert_work_account(&store);
         if matches!(setup, Setup::Mail | Setup::Accounts) {
             let mailbox = |name: &str, role: &str, threads| MailboxSnapshot {
                 name: name.to_owned(),
@@ -345,17 +314,56 @@ fn open_workspace_with(
     if setup == Setup::Accounts {
         add_home_account(&store, &mut harness);
     }
-    let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::default());
     prepare(&store);
-    // As the app builds it: syncing only while it holds the store's sync
-    // lock, which it does unless `prepare` took it (ADR 0007).
-    let sync_service = SyncService::with_sync_lock(
-        harness._runtime.handle().clone(),
-        store.clone(),
-        secrets.clone(),
-    )
-    .expect("the sync service starts");
-    let bootstrap = AppBootstrap {
+    open_harness_window(cx, harness, initial_view)
+}
+
+/// A harness on `store`, with nothing seeded and a sync runtime of one
+/// worker thread.
+fn harness_on(store: Arc<LocalStore>) -> Harness {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("the test runtime starts");
+    Harness {
+        store,
+        threads: Vec::new(),
+        inbox_id: None,
+        archive_id: None,
+        trash_id: None,
+        home_account_id: None,
+        home_inbox_id: None,
+        home_threads: Vec::new(),
+        _runtime: runtime,
+    }
+}
+
+/// Adds the "Work" IMAP account every setup but [`Setup::NoAccount`] has,
+/// and returns its id.
+fn insert_work_account(store: &LocalStore) -> i64 {
+    store
+        .insert_account(&NewAccount {
+            display_name: "Work".to_owned(),
+            protocol: ProtocolKind::Imap,
+            auth: AuthKind::Password,
+            endpoint: "imaps://mail.example.test:993".to_owned(),
+            username: "me@example.test".to_owned(),
+            cache_policy: CachePolicySummary::performance_first(),
+            outgoing: Some(OutgoingConfig::smtp_default("mail.example.test")),
+            identities: vec![NewIdentity {
+                display_name: "Me".to_owned(),
+                email_address: "me@example.test".to_owned(),
+                signature: String::new(),
+                is_primary: true,
+            }],
+        })
+        .expect("the account is stored")
+}
+
+/// The bootstrap the app hands the workspace, with test values.
+fn test_bootstrap() -> AppBootstrap {
+    AppBootstrap {
         app_version: "0.0.0-test".to_owned(),
         runtime: RuntimeSummary {
             worker_threads: 1,
@@ -367,7 +375,28 @@ fn open_workspace_with(
             zed_commit: String::new(),
             gpui_version: String::new(),
         },
-    };
+    }
+}
+
+/// Opens the workspace window on `harness`'s store, as the app opens it
+/// once the store is unlocked: the sync service, the keymaps, the menus
+/// and the notifier, then the view on `initial_view`.
+fn open_harness_window(
+    cx: &mut TestAppContext,
+    harness: Harness,
+    initial_view: impl FnOnce(&Harness) -> InitialView,
+) -> (Entity<WorkspaceView>, &mut VisualTestContext, Harness) {
+    let store = harness.store.clone();
+    let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::default());
+    // As the app builds it: syncing only while it holds the store's sync
+    // lock, which it does unless `prepare` took it (ADR 0007).
+    let sync_service = SyncService::with_sync_lock(
+        harness._runtime.handle().clone(),
+        store.clone(),
+        secrets.clone(),
+    )
+    .expect("the sync service starts");
+    let bootstrap = test_bootstrap();
     // The keymap the saved preferences pick, and the user's keymap file
     // beside the store, as `run_unlocking()` binds them.
     let saved_keymap = store.ui_preferences().expect("the preferences load").keymap;

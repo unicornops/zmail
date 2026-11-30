@@ -2,8 +2,9 @@
 
 UI plan Phase 8 item 5 (#122) and #137 set numeric budgets for the
 interactions that should feel immediate, measured against a mailbox of
-100,000 conversations. This page lists the budgets, how each is measured,
-and the latest numbers.
+100,000 conversations, and #137 measures them at 10,000 and 1,000,000
+too. This page lists the budgets, how each is measured, and the latest
+numbers.
 
 ## Budgets
 
@@ -16,9 +17,15 @@ and the latest numbers.
 | A keystroke in the search field | 100 ms |
 | Opening the reader on a heavy conversation | 100 ms |
 | Scrolling the reader down a long body | 8.3 ms per frame (120 Hz) |
+| Cold start to the first painted list | 500 ms (proposed in #137, not agreed) |
+| Scrolling the thread list while a sync writes | 8.3 ms per frame (120 Hz) |
+| Memory at idle with 1,000,000 messages | none yet |
+
+"Opening a folder" is the mailbox switch: choosing another folder in the
+sidebar until its list is drawn. #137 proposed 50 ms for it.
 
 Which budgets become hard CI gates, and with what tolerance, is still open
-(see #137).
+(see #137). The last three rows are measured and reported, not gated.
 
 ## How it is measured
 
@@ -29,8 +36,11 @@ cargo test --release -p zmail-ui --lib performance_budgets -- --ignored --nocapt
 ```
 
 `crates/zmail-ui/src/view_tests/perf.rs` opens the real `WorkspaceView` in a
-GPUI test window, the same harness as the view tests, over an on-disk
-ephemeral store seeded with:
+GPUI test window, the same harness as the view tests, over a store on
+disk in a temporary directory. The store is unlocked as the app unlocks
+it (`LocalStore::unlock`), with its key in a keychain of files in that
+directory (`FileKeychain`), seeded once, closed, and opened again for the
+runs. It holds:
 
 - an Inbox of 100,000 one-message conversations from
   `SyntheticMailboxSpec` (every body stored), plus the three
@@ -39,8 +49,21 @@ ephemeral store seeded with:
   message with 60 attachments;
 - an Archive of 20,000 conversations and an empty Trash.
 
-`ZMAIL_PERF_THREADS` changes the Inbox's size. The window is 1440 × 920,
-the app's default, in the three-pane layout.
+`ZMAIL_PERF_THREADS` changes the Inbox's size. #137's synthetic mailboxes
+are 10,000, 100,000 (the default) and 1,000,000 conversations:
+
+```sh
+ZMAIL_PERF_THREADS=10000 cargo test --release -p zmail-ui --lib performance_budgets -- --ignored --nocapture
+ZMAIL_PERF_THREADS=1000000 cargo test --release -p zmail-ui --lib performance_budgets -- --ignored --nocapture
+```
+
+On the machine below, seeding takes about 4 s for 10,000, 14 s for
+100,000 and 3 minutes for 1,000,000, whose store is 5.4 GB on disk (the
+database and its write-ahead log) and whose seeding snapshot takes about
+2 GB of memory; a whole 1,000,000 run takes about 4 minutes. The
+Archive stays at 20,000 conversations whatever the Inbox's size.
+
+The window is 1440 × 920, the app's default, in the three-pane layout.
 
 The test window uses the platform's real text system (cosmic-text on
 Linux, Core Text on macOS, DirectWrite on Windows) instead of the test
@@ -63,7 +86,8 @@ time" below means this CPU time, not a measured frame rate.
 - **Actions:** Select Next (opens the next conversation), Toggle Read,
   Toggle Flag and Archive, dispatched as the key bindings do, 30 times
   each; opening the Archive and the Inbox from the sidebar's handler, 30
-  times each; and typing three queries a character at a time. A keystroke
+  times each (the mailbox switch); and typing three queries a character
+  at a time. A keystroke
   shows in the search field in its own frame; the results follow after
   the deliberate 150 ms `SEARCH_DEBOUNCE` pause, so the "results" row
   times the work after the pause, not the pause.
@@ -72,6 +96,38 @@ time" below means this CPU time, not a measured frame rate.
 - **Reader scroll:** 240 scroll-wheel events of 64 px down the 1 MB HTML
   body, which the reader lays out a chunk of the body per conversation
   list item.
+- **Cold start:** five times, a fresh process of the test binary
+  (`cold_start_child`) unlocks the closed store as the app does, starts
+  the sync service, binds the keymaps and opens the workspace window, and
+  times the unlock and then the window until its first frame shows the
+  Inbox's rows. Not timed: what the app does before it unlocks (starting
+  the process, the GPUI platform, fonts, menus and the background
+  runtime) and after the window opens (starting sync, which the harness
+  never does). The keychain is files, not the OS keychain (Secret Service,
+  Keychain or Credential Manager, each a round trip to another process),
+  and the database was written moments before, so the OS has it in its
+  file cache: a start after a reboot reads it from disk. The app also
+  checks on the unlock every 100 ms (`store_unlock::POLL_INTERVAL`) and
+  opens the window at the first check after it finishes, which this
+  leaves out; see [what that adds](#cold-start-memory-and-scrolling-during-sync-2026-11-30-137).
+- **Memory at idle (Linux only):** the same five processes' resident set
+  (`VmRSS` in `/proc/self/status`) before the store opens, and once the
+  first frame is drawn and the test clock has moved six seconds, so the
+  deferred work and the workspace's first periodic store refresh (every
+  5 s) have run. The test platform has no GPU, so the app's GPU buffers
+  and glyph atlas textures are not in it, and nothing syncs. Elsewhere
+  the table says it was not measured.
+- **Scroll during sync:** 1,200 scroll-wheel events of 64 px from the
+  middle of the Inbox, the test clock moving one 120 Hz frame before each
+  so the workspace's periodic store refresh runs twice, inside the frame
+  it falls in, as in the app; first with nothing else running, then while
+  another thread writes stretches of 1,024 messages
+  (`proton_mirror_stretch`: Inbox, Archive, Sent, Trash, Spam, All Mail and
+  labels) into the account with `merge_account_snapshot`, one after
+  another with no pause, as a sync catching up does. The writer's time
+  per stretch is reported too. A write commits on another connection, so
+  each one drops the list's page anchors (#242), and the next refresh
+  shows the new mail.
 
 ### In CI
 
@@ -85,9 +141,12 @@ uploads them, with `performance.json`, as the `performance` artefact
 The job reports; it is not the budget. Shared runners vary from run to
 run, so a median only fails the job when it is more than five times its
 budget (`ZMAIL_PERF_GATE=5`): it catches regressions of the
-order-of-magnitude kind the baseline below found. Every measurement is
-gated. Which budgets should become hard gates, and at what tolerance, is
-still open.
+order-of-magnitude kind the baseline below found. Every measurement #122
+set a budget for is gated; the cold start, memory and scroll during sync
+rows from #137 are reported only, and `performance.json` marks each
+result `"gated": true` or `false`. Which budgets should become hard gates,
+and at what tolerance, is still open. CI runs the 100,000 Inbox only:
+the 10,000 and 1,000,000 runs are by hand.
 
 ### Store: `cargo bench -p zmail-store`
 
@@ -649,3 +708,110 @@ change, and each half of it alone:
 The rest is linear, about 0.2 ms a conversation. A change to thousands
 of conversations still runs on the UI thread, as every `MailActions`
 change does, so the window waits about a second for 5,000.
+
+## Cold start, memory and scrolling during sync (2026-11-30, #137)
+
+#137 asked for the synthetic mailboxes at 10,000, 100,000 and 1,000,000
+conversations, and for four measurements `performance_budgets` did not
+have: cold start to the first painted list, the mailbox switch, scroll
+frames during a background sync, and memory at idle with a million
+messages. The mailbox switch is "Opening a folder", which was already
+measured. The other three are new; [How it is measured](#ui-performance_budgets)
+says how and what each leaves out. They are reported, not gated.
+
+AMD Ryzen 5 3600 (6 cores, 12 threads), 128 GB, Linux dev container,
+release profile, Rust 1.98.1, `main` at cdb05f9 (0.58.0) with this
+change. The three sizes ran one after another; the container's load
+average was 2–4 (other agents were working), so treat differences under
+about 30% as noise. The 1 MB HTML reader's p95 (105–326 ms) is one slow
+open in ten, which earlier runs on this machine did not show at 100,000;
+its median is unchanged.
+
+### The new measurements
+
+| Measurement | Budget | 10,000 | 100,000 | 1,000,000 |
+|---|---|---|---|---|
+| Cold start to the first painted list: median (max of 5) | 500 ms, proposed | 61 (62) ms | 77 (85) ms | 257 (292) ms |
+| of which unlocking the store | none | 6.7 ms | 13.9 ms | 96.1 ms |
+| of which the workspace to its first frame | none | 54.0 ms | 63.2 ms | 160.9 ms |
+| Scroll frame, no sync: median / p95 / max | 8.33 ms | 4.77 / 5.30 / 19.1 ms | 4.74 / 5.25 / 30.7 ms | 4.78 / 5.33 / 216.7 ms |
+| Scroll frame, a sync writing: median / p95 / max | 8.33 ms | 4.60 / 5.27 / 29.6 ms | 4.87 / 5.45 / 50.3 ms | 4.90 / 5.67 / 337.4 ms |
+| Scroll frames over budget, of 1,200: no sync / syncing | | 4 / 11 | 4 / 20 | 4 / 20 |
+| Sync write of a 1,024-message stretch (its thread): median | none | 226 ms (27 written) | 185 ms (34) | 227 ms (35) |
+| The first such write after the actions | none | 308 ms | 796 ms | 5,847 ms |
+| Resident set at idle, the list painted (median of 5) | none | 45.3 MiB | 45.8 MiB | 49.0 MiB |
+| of which before the store opens | none | 16.9 MiB | 16.9 MiB | 16.9 MiB |
+| Opening a folder, the Inbox (the mailbox switch) | 100 ms (#137 proposed 50) | 14.9 ms | 14.9 ms | 15.1 ms |
+
+### Everything else at each size
+
+Medians (p95 in brackets where it says more):
+
+| Measurement | Budget | 10,000 | 100,000 | 1,000,000 |
+|---|---|---|---|---|
+| Scroll frame, flick (top / middle / end) | 8.33 ms | 4.6 / 4.6 / 4.7 ms | 4.7 / 4.7 / 4.7 ms | 4.7 / 4.7 / 4.7 ms |
+| Scroll frame, scrollbar jump | 8.33 ms | 7.07 (8.57) ms | 9.77 (11.71) ms | 12.53 (13.94) ms |
+| Open thread (Select Next) | 100 ms | 4.86 ms | 4.85 ms | 4.83 ms |
+| Mark read / unread | 100 ms | 6.67 ms | 16.36 ms | 111.75 ms |
+| Flag / unflag | 100 ms | 6.21 ms | 16.11 ms | 111.20 ms |
+| Archive | 100 ms | 7.96 ms | 17.35 ms | 113.18 ms |
+| Open folder (20k Archive) | 100 ms | 7.61 ms | 7.67 ms | 7.77 ms |
+| Search keystroke, shows in the field | 100 ms | 1.29 ms | 1.31 ms | 1.33 ms |
+| Search keystroke, results after the debounce | 100 ms | 8.90 (21.69) ms | 25.24 (73.64) ms | 183.06 (725.44) ms |
+| Open reader, 100 unread messages | 100 ms | 5.11 ms | 5.21 ms | 5.10 ms |
+| Open reader, 1 MB HTML body | 100 ms | 41.92 (105.13) ms | 42.17 (125.79) ms | 42.29 (325.59) ms |
+| Open reader, 60 attachments | 100 ms | 9.88 ms | 9.78 ms | 9.99 ms |
+| Reader scroll frame, 1 MB HTML body | 8.33 ms | 3.08 ms | 3.13 ms | 3.02 ms |
+
+With `ZMAIL_PERF_GATE=5`, as in CI, all three sizes pass.
+
+### What this shows
+
+- **Cold start** is well inside the proposed 500 ms at every size: 77 ms
+  at 100,000 and 257 ms at a million, of which the unlock (opening the
+  database, its migrations check and identity) is 96 ms and the
+  workspace's first frame 161 ms. In the app, add up to 100 ms on top:
+  the window opens at the first 100 ms check after the unlock finishes
+  (`store_unlock::POLL_INTERVAL`), so a start whose unlock takes 14 ms
+  still waits about 100 ms for it. Add the OS keychain's answer and, after
+  a reboot, reading the database from disk.
+- **Memory at idle** barely grows with the mailbox: 49 MiB with a million
+  conversations against 45 MiB with 10,000, about 32 MiB of it the store
+  and the workspace (the process before the store opens, with the fonts
+  loaded, is 17 MiB). The list reads a page at a time, and each store
+  connection's page cache is capped at 16 MiB. The app's GPU buffers and
+  glyph atlas, and anything sync holds, come on top.
+- **Scrolling while a sync writes** costs nothing measurable per frame at
+  any size: the medians and p95s match the scroll with no sync. The sync
+  writes on its own connection and thread, and the list reads committed
+  pages without waiting for it. What does show is the maximum: most
+  likely the frames the workspace's periodic refresh (every 5 s, twice
+  in each run) lands in, which read the counts and the page again:
+  19–31 ms at 10,000 and 100,000 with no sync, about 200 ms at a million
+  with or without it, and up to 337 ms at a million while the sync adds
+  mail. That would be the same work as the refresh after a mark read,
+  flag or archive (below).
+
+### What misses
+
+- **Mark read, flag and archive at a million conversations:** 111–113 ms
+  against 100 ms, from 16–17 ms at 100,000. The refresh after the change
+  grows with the mailbox. Not investigated here.
+- **A frame of about 200 ms every 5 s at a million conversations**, sync
+  or not, most likely the periodic refresh, so a scroll at that size
+  would stutter once every 5 s.
+- **Search results at a million conversations:** 183 ms median and
+  725 ms p95 after the debounce, against 100 ms. Probably the short
+  prefixes #250 describes at 100,000; not looked into here.
+- **The scrollbar drag** is still over budget (#242), and grows a little
+  with the mailbox: 7.1 ms at 10,000, 9.8 ms at 100,000, 12.5 ms at a
+  million.
+- **The first partial sync write after a local Archive** takes 0.8 s at
+  100,000 and 5.8 s at a million, against 0.2 s for the next one. It is
+  the Archive that does it (a single mark read or flag before it does
+  not), and the cost grows with the mirror, as a pass over the whole
+  account would. It runs on the sync's thread, so the window does not
+  wait for it, but it holds the store's write lock for that long, and a
+  connection waits at most 5 s for the lock (`busy_timeout`): at a
+  million, a change made in the window during it would wait and could
+  then fail. Not tried, and not investigated here.
