@@ -1005,10 +1005,10 @@ write lock.
 - **Copy, outside the store.** The new index is built in a scratch
   database beside the store, `<store>.search-rebuild`, encrypted with the
   store's key and attached only to the rebuild's own connection. Each
-  step reads the next 64 documents (about 128 KiB) from the index in use,
+  step reads the next 32 documents (about 64 KiB) from the index in use,
   a read that neither waits for nor blocks a writer, and writes them, and
-  up to 128 pages of FTS5 merging, into the scratch database, under its
-  lock alone. FTS5 stops a merge only between terms, and a one-letter
+  up to 64 pages of FTS5 merging (16 segments at a time), into the
+  scratch database, under its lock alone. FTS5 stops a merge only between terms, and a one-letter
   prefix's doclist covers most documents, so these merges take longer as
   the index grows (seconds at a million): here they hold up nobody.
 - **Move.** Once everything is copied, the scratch index is frozen and its
@@ -1037,11 +1037,17 @@ write lock.
   size (`steps_that_write_the_store_are_bounded_whatever_its_size`
   counts SQLite VM steps, FTS5's own included, for stores of 400 and
   3,200 conversations: equal for each kind, and none over 40,000).
-- **Polite.** Every four steps that wrote the store, the rebuild
-  checkpoints the store's write-ahead log itself (passively: it waits for
-  no one), so a user's action or a sync does not pay for copying the
-  rebuild's pages. After each step it sleeps nine times as long as the
-  step took, at least 50 ms, so it works at most a tenth of the time. It
+- **Polite with the disk.** The rebuild checkpoints the write-ahead logs
+  itself, passively (it waits for no one) and in small pieces: the
+  store's just before and after every step that writes it, so no user
+  commit ever copies the rebuild's pages and the second checkpoint
+  counts only the step's, and the scratch database's every four copy
+  steps. Each checkpoint copies under 2 MiB
+  (`each_checkpoint_writes_a_bounded_amount_whatever_the_store_size`).
+  After each step it sleeps for the longer of nine times the step's time
+  (at least 50 ms, so it works at most a tenth of the time) and the time
+  what it wrote takes at 2 MB a second, each page counted twice, into the
+  log and into the database. It
   waits while any account syncs or body indexing runs (rechecked every
   second), until the user
   has been idle for 2 s (both frontends report key presses, clicks and
@@ -1049,7 +1055,15 @@ write lock.
   indexing may run on battery (rechecked every 30 s; Zmail can tell only
   on Linux so far). It runs on a thread of its own, `zmail-search-index`,
   only in the process that syncs the store; Settings → Mail says
-  "Optimising search…" until the new index is in use.
+  "Optimising search… 40%" until the new index is in use.
+- **Room on the disk.** Before the copy and before the move it checks the
+  free space on the store's disk (Unix; elsewhere it cannot tell and does
+  not wait): it needs 1.2 times what it is about to write (the index,
+  estimated from the number of documents and a sample of their text,
+  then the scratch database itself) plus 500 MB. When that is not there,
+  it waits, checking again every minute, and the Settings line says
+  "Optimising search… needs 2.4 GB free"; `zmail-app index --search`
+  stops with that message instead.
 - **Resumable and disposable.** Each step commits its progress, so a crash
   or quit loses at most the step in flight. The scratch database is only a
   cache of work: when it is missing, cannot be read (the store's key was
@@ -1065,7 +1079,12 @@ SQLite keeps deleted pages as free pages inside the file and reuses them
 as the store grows; it gives them back only with `VACUUM`, which rewrites
 the whole file, takes minutes on a large store and makes other writers
 wait. Zmail never does that by itself: Settings → Mail → Compact Store
-and `zmail-app compact` run it when the user asks. That `VACUUM` also
+and `zmail-app compact` run it when the user asks. Sync pauses for it:
+the app starts no sync, outbox send, body indexing or rebuild step, and
+waits for those running to end first (`SyncService::pause_sync`), then
+syncs every account once it is over; the command line holds the sync
+lock, so no other Zmail starts syncing, and stops with an error while
+one does. That `VACUUM` also
 turns on incremental auto-vacuum, after which the rebuild gives the old
 index's pages back as it removes it. The temporary database `VACUUM`
 builds goes to a file rather than memory (it would need as much memory
@@ -1082,164 +1101,164 @@ of that many one-message conversations with 600-byte bodies, every body
 stored, the reader stress conversations, and a 20,000-conversation
 Archive), indexed as an older Zmail indexed it, and opened with this one,
 which leaves the rebuild pending. Store reads are the search field's: the
-Inbox's folder scope, the first page of 100, the warm median of 11. The
-latencies are a user action (marking a conversation read), a sync write
-(storing a body, which re-indexes its conversation) and a scroll (a page
-of 100 at a random offset), one of each every 40 ms: 200 with nothing
-else running, then for as long as the rebuild runs. The rebuild runs
-step by step as the app runs it, but with its gate always open: it never
-waits for an idle user or a finished sync, the worst case for the app,
-and every sync write it races logs a change to catch up.
+Inbox's folder scope, the first page of 100, the warm median of 11.
+
+The rebuild runs through the app's own loop (`run_search_index_rebuild`,
+paced as the app paces it), with its gate always open: it never waits
+for an idle user or a finished sync, the worst case for the app. Meanwhile
+the bench takes one sample of each latency every 40 ms: a user action
+(marking a conversation read), a sync write (storing a body, which
+re-indexes its conversation, so every sample also logs a change the
+rebuild has to catch up with) and a scroll (a page of 100 at a random
+offset). 3,000 samples of each with nothing else running come first, the
+idle baseline. The bench notes what the rebuild was doing when each
+sample over 50 ms began, what each kind of step wrote, and times a sync
+write of 1, 64 and 1,024 new messages before the rebuild (old index) and
+after it (new index).
 
 AMD Ryzen 5 3600 (6 cores, 12 threads), 128 GB, Linux dev container,
-release profile, Rust 1.98.1, this branch on `main` at 0afdae0. Other
-agents were working in the container; the load average is given with
-each run.
+release profile, Rust 1.98.1. Other agents were building and testing in
+the container; the load average is given with each run.
 
 ### 100,000 conversations (120,003 with the Archive), paced as the app runs it
 
-Load average: median 1.3, at most 3.7.
-
-Store reads, Inbox folder scope, first page of 100 (warm median of 11):
-
-| Query | Before (old index) | After (rebuilt) |
-|---|---|---|
-| `budget` | 20.4 ms | 20.6 ms |
-| `budget r` | 89.7 ms | 25.4 ms |
-| `budget re` | 71.3 ms | 24.9 ms |
-| `budget rev` | 26.8 ms | 27.7 ms |
-| `r` | 84.3 ms | 19.4 ms |
-| `re` | 65.4 ms | 19.2 ms |
-| `b` | 23.0 ms | 17.6 ms |
-| `k` | 25.0 ms | 17.6 ms |
-| `f` | 22.9 ms | 17.2 ms |
-| `from:a` | 11.7 ms | 7.0 ms |
-| `subject:re` | 19.2 ms | 11.9 ms |
-
-| Size | Before | After |
-|---|---|---|
-| Search index with its documents (`dbstat`) | 164.5 MB | 231.9 MB |
-| Store file | 344.4 MB | 580.6 MB |
-| Free pages in the file | 1.4 MB | 170.4 MB |
-
-The index grows by 67 MB; the file by more, as the old index's pages are
-free afterwards (reused as the store grows, or given back by Compact
-Store). While the rebuild runs, the scratch database (233 MB here) is
-beside the store too.
-
-The rebuild took 1,462 s (24 minutes) from start to end, 126.4 s of it
-working, a duty cycle of 8.6%. Opening the store after the upgrade
-(migration 0047) took 49 ms; a later open 4 ms.
-
-| Step | Holds the store's write lock | Count | Median | p99 | Longest |
-|---|---|---|---|---|---|
-| Copy (into the scratch database) | no | 1,877 | 22.1 ms | 117.3 ms | 281.6 ms |
-| Freeze | yes | 1 | 28.9 ms | | |
-| Move | yes | 3,623 | 1.0 ms | 1.5 ms | 22.8 ms |
-| Catch up | yes | 583 | 4.2 ms | 23.6 ms | 99.4 ms |
-| Switch | yes | 1 | 21.1 ms | | |
-| Retire | yes | 2,311 | 1.1 ms | 3.7 ms | 28.9 ms |
-| Contended (did nothing) | no | 218 | 0.1 ms | 0.1 ms | 0.2 ms |
-| Checkpoint | no | 2,100 | 15.7 ms | 131.7 ms | 413.7 ms |
-
-Latency, one sample of each every 40 ms (n = 31,974 during the rebuild):
-
-| | Idle: median / p95 / max | During the rebuild: median / p95 / max |
-|---|---|---|
-| Action (mark read) | 0.4 / 0.6 / 64.4 ms | 0.6 / 1.3 / 306.0 ms |
-| Sync write (store a body) | 0.7 / 1.1 / 348.4 ms | 0.7 / 1.3 / 388.0 ms |
-| Scroll (page of 100) | 2.4 / 3.2 / 4.2 ms | 2.7 / 4.4 / 11.6 ms |
-
-The steps that hold the store's write lock took about a millisecond at
-the median and at most 24 ms at the 99th percentile; one catch-up step
-took 99 ms, every other under 30 ms. Of the 329 samples over 50 ms
-during the rebuild, 290 began while the rebuild was asleep between steps
-(the store's own occasional slow writes, which the idle samples show
-too), 20 during a checkpoint, 11 during a step that writes the store and
-8 during a copy step. Every sample that waited for this rebuild's lock
-was within that 99 ms. A first version of this change copied inside the
-store's transactions: its longest step held the store's write lock for
-2.2 s at 100,000 and 2.3 s at a million (21.8 s on a loaded machine).
-
-### 1,000,000 conversations (1,020,003 with the Archive), without pauses
-
-Run with `ZMAIL_SEARCH_BENCH_NO_PAUSE=1`: the rebuild never slept, so it
-worked 95% of the time instead of a tenth, which shows its steps and its
-worst effect on the app in 17 minutes instead of about three hours. Load
-average: median 3.6, up to 13 (some of it this change's own test run,
-niced, during the first minutes).
+Load average: median 7.5, from 0.6 to 16.9; 9 to 13 while the idle
+baseline was taken.
 
 | Query | Before (old index) | After (rebuilt) |
 |---|---|---|
-| `budget` | 228.9 ms | 177.1 ms |
-| `budget r` | 1,076.1 ms | 335.9 ms |
-| `budget re` | 925.0 ms | 325.3 ms |
-| `budget rev` | 386.4 ms | 298.6 ms |
-| `r` | 840.4 ms | 249.1 ms |
-| `re` | 694.7 ms | 238.6 ms |
-| `b` | 242.4 ms | 154.6 ms |
-| `k` | 221.1 ms | 155.5 ms |
-| `f` | 198.0 ms | 151.5 ms |
-| `from:a` | 184.1 ms | 114.8 ms |
-| `subject:re` | 322.4 ms | 171.3 ms |
-
-Every query at this size is still over the 100 ms budget, long words
-included: the folder scope's first page costs 150 to 300 ms here for
-reasons other than short prefixes.
+| `budget` | 20.7 ms | 21.8 ms |
+| `budget r` | 94.2 ms | 27.2 ms |
+| `budget re` | 71.3 ms | 26.8 ms |
+| `budget rev` | 33.1 ms | 28.4 ms |
+| `r` | 95.4 ms | 20.7 ms |
+| `re` | 74.6 ms | 20.8 ms |
+| `b` / `k` / `f` | 26.7 to 29.9 ms | 18.7 to 18.9 ms |
+| `from:a` | 14.8 ms | 7.3 ms |
+| `subject:re` | 20.7 ms | 12.9 ms |
 
 | Size | Before | After |
 |---|---|---|
-| Search index with its documents (`dbstat`) | 1,385.5 MB | 1,961.5 MB |
-| Store file | 2,900.1 MB | 4,852.0 MB |
-| Free pages in the file | 11.5 MB | 1,387.6 MB |
+| Search index with its documents (`dbstat`) | 164.5 MB | 242.8 MB |
+| Store file | 344.4 MB | 619.7 MB |
+| Free pages in the file | 1.4 MB | 189.8 MB |
 
-The scratch database reached 1.96 GB. The rebuild worked 969 s in 83,284
-steps (1,019 s from start to end); paced, that is about 9,700 s of
-working time at a tenth of the time, some two and three quarter hours,
-plus any time it waits for syncs or the user. Opening the store after the
-upgrade took 17 ms, a later open 10 ms
-(`the_migration_does_the_same_work_whatever_the_store_size` holds the
-migration's work flat).
+The rebuild took 6,054 s (1 hour 41 minutes), 438.5 s of it working (a
+duty cycle of 7.2%), and its checkpoints wrote about 6.6 GB, 1.1 MB a
+second over the run. The catch-up wrote 2.9 GB of that: the bench's
+sync write every 40 ms for 100 minutes logged some 124,000 changes, far
+more than an app whose rebuild waits for idle time and finished syncs
+would see.
 
-| Step | Holds the store's write lock | Count | Median | p99 | Longest |
-|---|---|---|---|---|---|
-| Copy (into the scratch database) | no | 15,939 | 22.1 ms | 164.3 ms | 2.47 s |
-| Freeze | yes | 1 | 26.9 ms | | |
-| Move | yes | 30,515 | 0.9 ms | 4.0 ms | 125.2 ms |
-| Catch up | yes | 264 | 4.1 ms | 17.7 ms | 48.0 ms |
-| Switch | yes | 1 | 16.7 ms | | |
-| Retire | yes | 19,161 | 0.9 ms | 3.6 ms | 115.5 ms |
-| Contended (did nothing) | no | 931 | 0.1 ms | 0.2 ms | 0.6 ms |
-| Checkpoint | no | 16,471 | 10.8 ms | 144.6 ms | 1.02 s |
+| Step | Holds the store's write lock | Count | Median | p99 | Longest | Written |
+|---|---|---|---|---|---|---|
+| Copy (scratch database only) | no | 3,934 | 16.1 ms | 436.5 ms | 7.42 s | 1,996 MB |
+| Freeze | yes | 1 | 11.2 ms | | | 4 MB |
+| Move | yes | 3,847 | 2.9 ms | 32.8 ms | 66.4 ms | 867 MB |
+| Catch up | yes | 3,691 | 6.4 ms | 37.3 ms | 235.7 ms | 2,929 MB |
+| Switch | yes | 1 | 20.4 ms | | | 1 MB |
+| Retire | yes | 2,595 | 2.6 ms | 32.0 ms | 87.4 ms | 841 MB |
+| Contended (did nothing) | no | 578 | 0.1 ms | 0.3 ms | 4.4 ms | |
+| Checkpoint | no | 11,119 | 9.1 ms | 124.3 ms | 3.09 s | |
 
-| | Idle: median / p95 / max | During the rebuild, unpaced: median / p95 / max (n = 20,065) |
+| Latency: median / p95 / p99 / p99.9 / max | Idle (n = 3,000) | During the rebuild (n = 124,112) |
 |---|---|---|
-| Action (mark read) | 0.5 / 0.8 / 116.3 ms | 0.7 / 19.4 / 2,135 ms |
-| Sync write (store a body) | 0.8 / 1.7 / 392.5 ms | 0.8 / 1.5 / 2,085 ms |
-| Scroll (page of 100) | 3.5 / 5.5 / 8.5 ms | 3.4 / 6.2 / 17.1 ms |
+| Action (mark read) | 0.7 / 2.1 / 25.3 / 545.8 / 2,724 ms | 0.7 / 3.1 / 27.4 / 229.5 / 3,808 ms |
+| Sync write (store a body) | 0.9 / 4.3 / 266.9 / 1,570 / 2,394 ms | 0.8 / 2.2 / 28.5 / 321.4 / 6,534 ms |
+| Scroll (page of 100) | 2.8 / 9.5 / 15.3 / 36.6 / 189.8 ms | 3.0 / 8.0 / 14.2 / 67.0 / 327.1 ms |
 
-Of the samples over 50 ms during the rebuild, 255 began while the
-rebuild checkpointed, 150 during a copy step, 73 during a step that
-holds the store's write lock and 1 while it slept. The copy steps' merges
-now take seconds outside the store's lock instead of inside it (2.47 s
-here, 2.25 s inside the lock in the first version), and no step held the
-store's write lock for more than 125 ms, at the 99th percentile 18 ms.
-The multi-second samples line up with checkpoints and copy steps, which
-take no lock of the store's: they are the disk catching up with the
-rebuild's writes (up to about 2 MB a step, into the scratch database and
-then the store) while a write of the app's waits for it.
+Of the 1,833 samples over 50 ms during the rebuild, 1,681 began while
+the rebuild was asleep between steps, 76 during a copy step, 46 during a
+step that holds the store's write lock and 30 during a checkpoint.
+
+A sync write of new mail, median, on the old index before the rebuild
+and on the new one after:
+
+| New messages | Before | After | Ratio |
+|---|---|---|---|
+| 1 | 0.9 ms | 3.0 ms | 3.27 |
+| 64 | 35.6 ms | 65.5 ms | 1.84 |
+| 1,024 | 553.6 ms | 1,286.4 ms | 2.32 |
+
+### 1,000,000 conversations (1,020,003 with the Archive), paced, the first 45 minutes
+
+`ZMAIL_SEARCH_BENCH_STOP_AFTER_SECS=2700`: the rebuild got to 14% of the
+copy in 45 minutes, 164.5 s of it working (6.1%), and its checkpoints
+wrote 3.0 GB (1.1 MB a second). At that rate the whole rebuild would
+take about five and a half hours of open gate. Load average: median 1.4,
+from 0.5 to 40.9 (other agents' builds, for minutes at a time).
+Opening the store after the upgrade took 1.5 s this time; the migration's
+own work does not grow with the store
+(`the_migration_does_the_same_work_whatever_the_store_size`), and other
+runs measured 17 and 41 ms.
+
+| Step | Holds the store's write lock | Count | Median | p99 | Longest | Written |
+|---|---|---|---|---|---|---|
+| Copy (scratch database only) | no | 7,129 | 10.0 ms | 102.2 ms | 5.69 s | 2,995 MB |
+| Checkpoint | no | 1,782 | 6.8 ms | 87.7 ms | 758 ms | |
+
+| Latency: median / p95 / p99 / p99.9 / max | Idle (n = 3,000) | During the copy (n = 56,959) |
+|---|---|---|
+| Action (mark read) | 0.7 / 2.0 / 26.1 / 341.8 / 838.3 ms | 0.6 / 0.9 / 18.7 / 126.1 / 5,742 ms |
+| Sync write (store a body) | 0.9 / 4.1 / 303.7 / 2,298 / 3,217 ms | 0.7 / 1.3 / 47.4 / 595.5 / 5,246 ms |
+| Scroll (page of 100) | 3.4 / 9.2 / 22.0 / 193.9 / 295.9 ms | 3.1 / 3.9 / 5.4 / 12.0 / 93.6 ms |
+
+Of the 857 samples over 50 ms, 816 began while the rebuild was asleep,
+28 during a copy step and 13 during a checkpoint. The longest copy step,
+5.7 s, matches the longest action: FTS5 merges a term's whole doclist at
+once, and at a million conversations a one-letter prefix's runs to tens
+of megabytes. Outside the store's lock, it still has to reach the disk,
+and an app write that lands then waits for the disk behind it.
+
+### Where this stands against the bar
+
+The bar set for this change: during the rebuild, the p99 of an action
+and of a sync write within a few milliseconds of the idle baseline, and
+their maximum within 50 ms of the idle maximum.
+
+- **The p99 is met at 100,000**: actions 27.4 ms during against 25.3 ms
+  idle, sync writes 28.5 ms against 266.9 ms, scrolls 14.2 ms against
+  15.3 ms.
+- **At a million (the first 45 minutes, the copy), the p99 is met too**:
+  actions 18.7 ms against 26.1 ms idle, sync writes 47.4 ms against
+  303.7 ms.
+- **The maximum is not met.** It was 3.8 s for an action
+  and 6.5 s for a sync write during the rebuild, against 2.7 s and 2.4 s
+  idle. Both sides are dominated by the machine: the idle baseline was
+  taken at a load average of 9 to 13, and its own maxima are seconds.
+  92% of the slow samples began while the rebuild was asleep, and the
+  longest any step held the store's write lock was 236 ms (p99 37 ms).
+  Each maximum is a single sample out of 124,112 during the rebuild
+  against 3,000 idle, so it says little either way. At a million, on a
+  quieter machine (load median 1.4), the maximum was 5.7 s against 0.8 s
+  idle, and it lines up with a 5.7 s copy step: FTS5's merge of one
+  long doclist, written in one burst to the scratch database. That burst
+  is outside the store's lock but not outside the disk, and neither the
+  disk budget (which paces between steps) nor the small checkpoints can
+  split a single merge. Meeting the maximum at that size would need the
+  scratch index built without merging its largest levels while copying
+  (more segments, and one bounded merge pass at the end), or a disk
+  scheduler Zmail does not control.
+- **Writing new mail is slower after the rebuild**: a sync write of 1, 64
+  and 1,024 new messages took 3.3, 1.8 and 2.3 times as long as before.
+  This is over the 1.5 times allowed, and not fixed here. Part of it is
+  what prefix indexes cost on every write: each word is indexed with its
+  one- and two-letter prefixes too, which the first version measured at
+  1.7 times for re-indexing 1,024 conversations. Part is the state the
+  rebuild leaves the index in: the catch-up adds a small segment per step
+  with merging off (3,691 of them in this run), and the first writes after
+  the switch pay for merging them. The second part can be fixed with a
+  bounded merge-down phase before the rebuild ends; the first is the price
+  of the feature.
 
 ### What this leaves
 
-- **The disk, not the lock.** At full speed the rebuild's writes made the
-  app's writes wait for the disk now and then, up to about 2 s at a
-  million. Paced at a tenth of the time and only while the user is idle
-  and no sync runs, that is much rarer, but the pacing counts the time a
-  step takes, not the bytes it leaves for the disk to write. A budget of
-  bytes a second would bound that too; not done here.
+- **The bar above.** It needs a measurement on a quiet machine, and a
+  decision on the write cost of prefix indexes.
+- **Time.** At 100,000 conversations the rebuild took 1 hour 41 minutes
+  of open gate, much of it catching up with the bench's own writes. At a
+  million it would take many hours of idle time.
 - **Space while it runs.** The scratch database is about the size of the
-  new index (2 GB at a million) until the switch, and the store file then
-  keeps the old index's space as free pages (1.4 GB at a million) until
-  Compact Store, or later rebuilds on a compacted store, give it back.
-- **Readers are not affected**: a scroll's page read stays within a few
-  milliseconds throughout, since readers never wait for the write lock.
+  new index until the switch. The store file then keeps the old index's
+  space as free pages until Compact Store, or later rebuilds on a
+  compacted store, give it back.
