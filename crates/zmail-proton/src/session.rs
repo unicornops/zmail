@@ -21,6 +21,10 @@
 //! keychain and is signed out before the new one is stored, so a refresh
 //! of the old session during the swap cannot leave its token beside the
 //! new UID.
+//!
+//! Each account's session has a lock of its own, held while it is
+//! resumed, replaced or dropped, so one account's slow sign-in or
+//! sign-out never holds up another account's sync (#649).
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -289,8 +293,17 @@ impl fmt::Debug for ProtonSession {
 pub struct ProtonSessions {
     manager: Manager,
     secrets: Arc<dyn SecretStore>,
-    sessions: Mutex<HashMap<i64, Arc<ProtonSession>>>,
+    /// Each account's open session, behind a lock of its own. The map's
+    /// lock is only held to find or add an account's entry, never across
+    /// a request. Entries stay once added (an account id is never handed
+    /// out twice by one store, and an entry is a few bytes), so two
+    /// callers always share one account's lock.
+    sessions: StdMutex<HashMap<i64, Arc<AccountSession>>>,
 }
+
+/// One account's open session, if any, and the lock that keeps two
+/// resumes of it from spending the same single-use refresh token.
+type AccountSession = Mutex<Option<Arc<ProtonSession>>>;
 
 impl fmt::Debug for ProtonSessions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -306,8 +319,18 @@ impl ProtonSessions {
         Ok(Self {
             manager: Manager::new(config).context("failed to set up the Proton API client")?,
             secrets,
-            sessions: Mutex::new(HashMap::new()),
+            sessions: StdMutex::new(HashMap::new()),
         })
+    }
+
+    /// The account's entry, added the first time it is asked for.
+    fn account(&self, account_id: i64) -> Arc<AccountSession> {
+        self.sessions
+            .lock()
+            .expect("the Proton sessions map should not be poisoned")
+            .entry(account_id)
+            .or_default()
+            .clone()
     }
 
     /// The shared API manager.
@@ -319,25 +342,28 @@ impl ProtonSessions {
     /// first time (or after it was signed out elsewhere and signed in
     /// again).
     ///
-    /// The lock is held while resuming, so two syncs of one account never
-    /// spend the same single-use refresh token.
+    /// The account's lock is held while resuming, so two syncs of one
+    /// account never spend the same single-use refresh token. Other
+    /// accounts' sessions do not wait for it.
     pub async fn session(&self, account_id: i64) -> Result<Arc<ProtonSession>> {
-        let mut sessions = self.sessions.lock().await;
-        if let Some(session) = sessions.get(&account_id) {
+        let account = self.account(account_id);
+        let mut open = account.lock().await;
+        if let Some(session) = open.as_ref() {
             if !session.is_signed_out() {
                 return Ok(session.clone());
             }
-            sessions.remove(&account_id);
+            *open = None;
         }
         let session = Arc::new(self.resume(account_id).await?);
-        sessions.insert(account_id, session.clone());
+        *open = Some(session.clone());
         Ok(session)
     }
 
     /// Drops the account's session, for example when the account is
     /// removed. The keychain entries are the caller's to delete.
     pub async fn forget(&self, account_id: i64) {
-        if let Some(session) = self.sessions.lock().await.remove(&account_id) {
+        let open = self.account(account_id).lock().await.take();
+        if let Some(session) = open {
             // Nothing of a forgotten session is written to the keychain:
             // the account's entries are gone, and its id may be used again.
             session.tokens.close();
@@ -354,7 +380,7 @@ impl ProtonSessions {
     /// deleted, is resumed just to sign it out. Nothing is written to the
     /// keychain. Returns whether Proton confirmed the sign-out.
     pub async fn sign_out(&self, account_id: i64, stored: Option<StoredSession>) -> bool {
-        let live = self.sessions.lock().await.remove(&account_id);
+        let live = self.account(account_id).lock().await.take();
         self.end(live, move || stored).await
     }
 
@@ -362,7 +388,7 @@ impl ProtonSessions {
     /// while the old one may still be in use: `store` keeps the new
     /// session in the account's keychain slots.
     ///
-    /// All of it happens under the sessions lock, so no session of the
+    /// All of it happens under the account's lock, so no session of the
     /// account is resumed until `store` has finished. First the open
     /// session is dropped and stops writing refreshed tokens to the
     /// keychain: a refresh answered from now on is written nowhere. Then it
@@ -371,23 +397,24 @@ impl ProtonSessions {
     /// stored one. A refreshed token that was already being written when
     /// the writes stopped is waited for. Only then does `store` run, so the
     /// keychain ends up with the new UID and refresh token and nothing of
-    /// the old session. Holding the lock that long keeps every account's
-    /// session waiting for as long as the sign-out takes; signing in again
-    /// is rare and the user is waiting for it anyway.
+    /// the old session. Only this account's sessions wait for as long as
+    /// the sign-out takes; other accounts' sessions resume and sync as
+    /// usual.
     pub async fn replace<T>(
         &self,
         account_id: i64,
         store: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        let mut sessions = self.sessions.lock().await;
-        let live = sessions.remove(&account_id);
+        let account = self.account(account_id);
+        let mut open = account.lock().await;
+        let live = open.take();
         let secrets = self.secrets.clone();
         // Read only once the open session can write no more, so it is the
         // newest token the old session had.
         self.end(live, move || stored_session(secrets.as_ref(), account_id))
             .await;
         let stored = store.await;
-        drop(sessions);
+        drop(open);
         stored
     }
 

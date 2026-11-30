@@ -515,7 +515,7 @@ impl SyncService {
     /// the new session in the account's keychain slots
     /// (`zmail_setup::proton::store_signed_in_again`).
     ///
-    /// Under the Proton sessions lock, the account's open session is
+    /// Under the account's Proton session lock, its open session is
     /// dropped and stops writing refreshed tokens to the keychain, then it
     /// is signed out on Proton's side as [`Self::sign_out_proton_session`]
     /// does (best effort: the open session, else the stored one), and only

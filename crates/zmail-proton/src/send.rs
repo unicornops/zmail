@@ -178,6 +178,12 @@ async fn send(
     draft_id: Option<&str>,
 ) -> Result<()> {
     message.check_recipients()?;
+    // The store checked the envelope when the draft was queued, but an
+    // identity edited since, or a job an older Zmail queued, can still
+    // carry an address no server should be handed. Checked here, before
+    // anything reaches Proton, it fails the job at once, naming the
+    // address, as the SMTP and JMAP sends do (#460, #649).
+    message.check_addresses()?;
     let client = session.client();
     let mut addresses = client.get_addresses().await?;
     addresses.sort_by_key(|address| address.order);
