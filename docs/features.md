@@ -50,6 +50,8 @@ The desktop app's Settings window has a Mail section. Each choice is saved and a
 - **Background indexing:** downloads the messages you have not opened, newest first and within each account's cache budget, so [search](./search.md) can find words in them (IMAP accounts, and the JMAP messages whose bodies the cache budget evicted or the server left out; JMAP and Proton accounts otherwise download whole messages as they sync). Turning it off stops after the current batch; turning it on resumes after the next sync.
   - **On battery power:** Pause (the default) or Keep Indexing. Zmail can tell it runs on battery only on Linux so far; elsewhere indexing never pauses for this.
   - **On metered connections:** Pause (the default) or Keep Indexing. Zmail cannot tell yet when a connection is metered, so for now this changes nothing.
+  - **Optimising search…** shows while Zmail rebuilds its search index after an upgrade that changed it (the one- and two-letter prefixes of #250). It works a little at a time while you are not using Zmail, never while it syncs, and follows the two settings above; search works as before meanwhile. `zmail-app index --search` finishes it in the foreground.
+- **Compact Store:** gives back the space deleted mail and replaced search indexes leave inside the store file. On a large mailbox it takes a few minutes, and syncing and changes wait until it finishes; Zmail never does it by itself. `zmail-app compact` does the same.
 
 ## Automatic replies
 

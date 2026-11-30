@@ -46,6 +46,11 @@ server left out (a JMAP sync otherwise brings bodies with the mail). Messages
 over 4 MiB are never downloaded in the background. Indexing pauses on battery power (which Zmail can tell
 only on Linux so far) unless Settings → Mail says to keep going; Settings → Mail also turns background indexing off (see
 [Features](./features.md#settings--mail)).
+After an upgrade that changes the index itself, as the one adding
+one- and two-letter prefixes for faster short words did, the app rebuilds
+it the same way, a little at a time while you are not using Zmail, and
+search keeps using the old index until the new one is ready
+(`zmail-app index --search` finishes it in the foreground).
 Until every body is indexed, a search with free text also asks the server
 (IMAP `UID SEARCH`, JMAP `Email/query`); its extra hits are listed after the
 local ones and marked "found on server". Text with letters outside ASCII
