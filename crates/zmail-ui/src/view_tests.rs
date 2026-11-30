@@ -55,6 +55,7 @@ mod reader_attachments;
 mod reader_long;
 mod reader_safety;
 mod reading_pane;
+mod refresh;
 mod reminders;
 mod search;
 mod send_checks;

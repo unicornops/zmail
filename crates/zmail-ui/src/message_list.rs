@@ -379,6 +379,14 @@ impl MessageListView {
         &self.state
     }
 
+    /// The ids of the cached page's rows, from its first.
+    #[cfg(test)]
+    pub(crate) fn cached_page(&self) -> (usize, Vec<i64>) {
+        self.page.as_ref().map_or((0, Vec::new()), |page| {
+            (page.start, page.rows.iter().map(|row| row.id).collect())
+        })
+    }
+
     /// Replaces what the list shows; re-renders only when it changed.
     pub(crate) fn set_state(&mut self, state: MessageListState, cx: &mut Context<Self>) {
         if self.state == state {

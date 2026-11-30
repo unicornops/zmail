@@ -1,0 +1,241 @@
+//! The workspace's periodic store refresh (every 5 s), which is how mail a
+//! sync writes shows up. It reads the sidebar's counts, the open
+//! conversation and the list's rows again; at a million conversations
+//! that took about 110 ms, mostly counting Flagged, and held up a frame
+//! every 5 s (#625). The reads now run on a background thread, and the
+//! window applies what they found.
+//!
+//! The test dispatcher runs background tasks on the test's thread too, so
+//! [`advance_clock_split`] runs the window's tasks one at a time and
+//! counts, for each side, the SQLite virtual machine steps they ran: a
+//! measure of the work on the UI thread that does not depend on the
+//! machine.
+
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use gpui::{AppContext as _, TestAppContext, TestDispatcher, VisualTestContext};
+use zmail_core::{AccountSyncSnapshot, MailboxSelection, MailboxSnapshot};
+use zmail_test_support::SyntheticMailboxSpec;
+
+use super::{Setup, open_workspace_with, thread_snapshot};
+use crate::{InitialView, WorkspaceView};
+
+/// What [`advance_clock_split`] ran on each side.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct Split {
+    /// Foreground tasks: the UI thread, in the app.
+    pub(super) foreground: Side,
+    /// Background tasks: the background executor's threads, in the app.
+    pub(super) background: Side,
+}
+
+/// The work one side of [`Split`] ran.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct Side {
+    pub(super) time: Duration,
+    /// SQLite VM steps, when the caller counts them.
+    pub(super) steps: u64,
+}
+
+impl Side {
+    fn add(&mut self, started: Instant, steps_before: u64, steps: Option<&AtomicU64>) {
+        self.time += started.elapsed();
+        self.steps += steps.map_or(0, |steps| steps.load(Ordering::Relaxed)) - steps_before;
+    }
+}
+
+/// Moves the test clock on by `by` and runs the window's tasks until none
+/// is ready, as `advance_clock` and `run_until_parked` do, but one at a
+/// time, every ready background task before the next foreground one, and
+/// says what each side ran: its time, and the store's VM steps if `steps`
+/// counts them (`count_vm_steps_on_this_thread`).
+pub(super) fn advance_clock_split(
+    by: Duration,
+    cx: &VisualTestContext,
+    steps: Option<&AtomicU64>,
+) -> Split {
+    // Only the clock: `advance_clock` would run the timers' tasks itself.
+    cx.dispatcher.scheduler().clock().advance(by);
+    let count = || steps.map_or(0, |steps| steps.load(Ordering::Relaxed));
+    let mut split = Split::default();
+    loop {
+        let (started, before) = (Instant::now(), count());
+        if cx.dispatcher.tick(true) {
+            split.background.add(started, before, steps);
+            continue;
+        }
+        let (started, before) = (Instant::now(), count());
+        if !cx.dispatcher.tick(false) {
+            break;
+        }
+        split.foreground.add(started, before, steps);
+    }
+    split
+}
+
+/// Opens the window on an Inbox of `conversations` one-message
+/// conversations (one in twenty flagged), lets the periodic refresh run
+/// once, and returns what it ran on each side.
+fn periodic_refresh_in(conversations: usize) -> Split {
+    let mut cx = TestAppContext::build(TestDispatcher::new(0), None);
+    let spec = SyntheticMailboxSpec {
+        mailbox_count: 1,
+        threads_per_mailbox: conversations,
+        messages_per_thread: 1,
+        average_body_bytes: 200,
+    };
+    let mut snapshot = spec.snapshot(7, 0);
+    snapshot.mailboxes[0].name = "INBOX".to_owned();
+    snapshot.mailboxes[0].role = Some("inbox".to_owned());
+    let (view, cx, harness) = open_workspace_with(
+        &mut cx,
+        Setup::Account,
+        |_| InitialView::Inbox,
+        |store| {
+            let account_id = store.list_accounts().expect("the accounts load")[0].id;
+            store
+                .replace_account_snapshot(account_id, &snapshot)
+                .expect("the mail is stored");
+        },
+    );
+    let account_id = harness.store.list_accounts().expect("the accounts load")[0].id;
+    let inbox = harness
+        .store
+        .mailbox_id_by_role(account_id, "inbox")
+        .expect("the mailbox lookup works")
+        .expect("the Inbox exists");
+    view.update(cx, |view, cx| view.select_mailbox(inbox, cx));
+    cx.run_until_parked();
+
+    let steps = Arc::new(AtomicU64::new(0));
+    zmail_store::count_vm_steps_on_this_thread(Some(steps.clone()));
+    let split = advance_clock_split(Duration::from_secs(5), cx, Some(&steps));
+    zmail_store::count_vm_steps_on_this_thread(None);
+    split
+}
+
+/// The periodic refresh reads the store on a background thread: what it
+/// runs on the UI thread is the same in an Inbox of 1,000 conversations
+/// and one of 20,000, while its reads, which grow with the mailbox (the
+/// Flagged count walks every flagged conversation), run in the
+/// background.
+#[test]
+fn the_periodic_refresh_reads_the_store_off_the_ui_thread() {
+    let small = periodic_refresh_in(1_000);
+    let large = periodic_refresh_in(20_000);
+    println!("1,000 conversations: {small:?}\n20,000 conversations: {large:?}");
+
+    assert!(
+        large.foreground.steps <= small.foreground.steps * 3 / 2,
+        "the UI thread's part does not grow with the mailbox: {} VM steps at 1,000 \
+         conversations, {} at 20,000",
+        small.foreground.steps,
+        large.foreground.steps
+    );
+    assert!(
+        large.foreground.steps < 2_000,
+        "the UI thread reads next to nothing: {} VM steps",
+        large.foreground.steps
+    );
+    // The measure sees the reads: they moved, they did not go.
+    assert!(
+        large.background.steps > small.background.steps * 5,
+        "the background reads grow with the mailbox: {} VM steps at 1,000 \
+         conversations, {} at 20,000",
+        small.background.steps,
+        large.background.steps
+    );
+}
+
+/// What the list shows: its selection and the total it says.
+fn listed(
+    view: &gpui::Entity<WorkspaceView>,
+    cx: &mut VisualTestContext,
+) -> Option<(MailboxSelection, usize)> {
+    cx.read_entity(view, |view, cx| {
+        view.message_list
+            .read(cx)
+            .state()
+            .mailbox
+            .as_ref()
+            .map(|mailbox| (mailbox.selection, mailbox.total_threads))
+    })
+}
+
+/// Mail a sync writes on its own thread shows in the list once the
+/// periodic refresh has run, with the counts and the rows read together.
+#[gpui::test]
+fn mail_a_sync_writes_shows_after_the_periodic_refresh(cx: &mut TestAppContext) {
+    let (view, cx, harness) = open_workspace_with(cx, Setup::Mail, |_| InitialView::Inbox, |_| {});
+    let inbox = harness.inbox_id.expect("an Inbox");
+    let account_id = harness.store.list_accounts().expect("the accounts load")[0].id;
+    view.update(cx, |view, cx| view.select_mailbox(inbox, cx));
+    cx.run_until_parked();
+    let selection = MailboxSelection::Mailbox {
+        account_id,
+        mailbox_id: inbox,
+    };
+    assert_eq!(listed(&view, cx), Some((selection, 3)));
+
+    // Four conversations in the Inbox, the newest new, written by another
+    // thread as the sync runtime does.
+    let store = harness.store.clone();
+    thread::spawn(move || {
+        let mailbox = |name: &str, role: &str, threads| MailboxSnapshot {
+            name: name.to_owned(),
+            role: Some(role.to_owned()),
+            threads,
+            ..Default::default()
+        };
+        let mut threads: Vec<_> = (0..3).map(thread_snapshot).collect();
+        let mut newest = thread_snapshot(3);
+        newest.remote_thread_id = "thread-new".to_owned();
+        newest.subject = "Fresh off the sync".to_owned();
+        newest.latest_message_at = "2030-01-01T00:00:00Z".to_owned();
+        for message in &mut newest.messages {
+            message.remote_id = "message-new".to_owned();
+            message.subject = newest.subject.clone();
+            message.received_at = newest.latest_message_at.clone();
+        }
+        threads.push(newest);
+        store
+            .replace_account_snapshot(
+                account_id,
+                &AccountSyncSnapshot {
+                    checkpoint: "test".to_owned(),
+                    detail: "test".to_owned(),
+                    identities: None,
+                    mailboxes: vec![
+                        mailbox("Inbox", "inbox", threads),
+                        mailbox("Archive", "archive", Vec::new()),
+                        mailbox("Trash", "trash", Vec::new()),
+                    ],
+                },
+            )
+            .expect("the sync writes");
+    })
+    .join()
+    .expect("the sync thread finishes");
+
+    cx.executor().advance_clock(Duration::from_secs(5));
+    cx.run_until_parked();
+    assert_eq!(listed(&view, cx), Some((selection, 4)), "the count moved");
+    let newest = harness
+        .store
+        .list_threads(inbox, 0..1)
+        .expect("the Inbox lists")[0]
+        .id;
+    let (start, rows) = cx.read_entity(&view, |view, cx| view.message_list.read(cx).cached_page());
+    assert_eq!(
+        (start, rows.first().copied(), rows.len()),
+        (0, Some(newest), 4),
+        "the list's rows are the new ones, the new conversation first"
+    );
+}

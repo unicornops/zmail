@@ -55,6 +55,8 @@ proton = ["dep:zmail-proton", "zmail-setup/proton", "zmail-sync/proton"]
 # `#[gpui::test]`, `TestAppContext` and `VisualTestContext` for view tests.
 gpui = { workspace = true, features = ["test-support"] }
 tokio.workspace = true
+# Counts the store's work in the view tests (`view_tests/refresh.rs`, #625).
+zmail-store = { path = "../zmail-store", features = ["test-support"] }
 # Synthetic mailboxes for the performance runs (`view_tests/perf.rs`).
 zmail-test-support = { path = "../zmail-test-support" }
 

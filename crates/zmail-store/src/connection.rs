@@ -49,6 +49,49 @@ thread_local! {
     static KEPT: RefCell<Vec<Kept>> = const { RefCell::new(Vec::new()) };
 }
 
+#[cfg(feature = "test-support")]
+thread_local! {
+    /// Where this thread's connections count their VM steps, while a test
+    /// counts them ([`count_vm_steps_on_this_thread`]).
+    static VM_STEPS: RefCell<Option<Arc<std::sync::atomic::AtomicU64>>> =
+        const { RefCell::new(None) };
+}
+
+/// Test support: from now on, every connection this thread takes to any
+/// store adds each SQLite virtual machine step it runs to `counter`;
+/// `None` stops counting. The count is a measure of a read's work that
+/// does not depend on the machine or on what else it is doing.
+#[cfg(feature = "test-support")]
+pub fn count_vm_steps_on_this_thread(counter: Option<Arc<std::sync::atomic::AtomicU64>>) {
+    let stopped = counter.is_none();
+    VM_STEPS.with(|steps| *steps.borrow_mut() = counter);
+    if stopped {
+        let _ = KEPT.try_with(|kept| {
+            if let Ok(mut kept) = kept.try_borrow_mut() {
+                for kept in kept.iter_mut() {
+                    let _ = kept.conn.progress_handler(0, None::<fn() -> bool>);
+                }
+            }
+        });
+    }
+}
+
+/// Points `conn`'s step count at this thread's counter, if a test counts.
+#[cfg(feature = "test-support")]
+fn count_vm_steps(conn: &mut Connection) {
+    VM_STEPS.with(|steps| {
+        if let Some(counter) = steps.borrow().clone() {
+            let _ = conn.progress_handler(
+                1,
+                Some(move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            );
+        }
+    });
+}
+
 /// A connection a thread keeps for a store, with the list anchors it found.
 struct Kept {
     store: Weak<()>,
@@ -84,6 +127,12 @@ impl StoreConnection {
         let (conn, anchors) = match kept {
             Some(kept) => (kept.conn, kept.anchors),
             None => (open_keyed(path, key)?, ListAnchors::default()),
+        };
+        #[cfg(feature = "test-support")]
+        let conn = {
+            let mut conn = conn;
+            count_vm_steps(&mut conn);
+            conn
         };
         Ok(Self {
             conn: Some(conn),

@@ -6,6 +6,12 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+# `count_vm_steps_on_this_thread`: counts the SQLite virtual machine steps
+# a thread's store connections run, for the tests that check how much work
+# a read does (zmail-ui's view tests, #625). Dev-dependencies only.
+test-support = ["rusqlite/hooks"]
+
 [dependencies]
 anyhow.workspace = true
 rusqlite.workspace = true
