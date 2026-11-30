@@ -742,6 +742,9 @@ struct WorkspaceView {
     /// The periodic refresh reading the store in the background, if one is
     /// (`WorkspaceView::refresh_in_background`, #625).
     background_refresh: Option<gpui::Task<()>>,
+    /// Test instrumentation: periodic refreshes started.
+    #[cfg(test)]
+    periodic_refreshes: u64,
     /// Set while the user's saved theme mode forces light or dark; while
     /// unset the theme follows the system light/dark appearance.
     theme_overridden: bool,

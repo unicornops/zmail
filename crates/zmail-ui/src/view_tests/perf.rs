@@ -14,9 +14,9 @@
 //! conversations, spread through it (default none; #628 measured 100).
 //! `ZMAIL_PERF_REPORT=<dir>` also writes the tables to
 //! `<dir>/performance.md` and the numbers to `<dir>/performance.json`.
-//! `ZMAIL_PERF_GATE=<factor>` fails the run when a gated median is over
-//! its budget times `factor` (CI uses 5: a gross-regression gate, not the
-//! budget). `docs/performance.md` has the budgets and the recorded
+//! `ZMAIL_PERF_GATE=<factor>` fails the run when a gated median, or for
+//! the periodic refresh the worst frame, is over its budget times `factor`
+//! (CI uses 5: a gross-regression gate, not the budget). `docs/performance.md` has the budgets and the recorded
 //! baseline.
 //!
 //! # What is measured
@@ -63,7 +63,15 @@
 //!   a frame each so the workspace's periodic store refresh runs as in the
 //!   app, first with nothing else running, then while another thread
 //!   writes Proton-shaped stretches of 1,024 messages into the account
-//!   back to back, as a sync catching up does.
+//!   back to back, as a sync catching up does. These frames time the UI
+//!   thread only: the test dispatcher runs background tasks on the test's
+//!   thread too, so they are run and timed apart
+//!   ([`advance_clock_split`]).
+//! - **Periodic refresh** (budget 8.3 ms): the frames of those scrolls
+//!   that the workspace's periodic store refresh landed in, on the UI
+//!   thread, and the refresh's reads on the background thread (#625). The
+//!   worst frame with nothing else running is gated; the ones while a
+//!   sync writes are reported, as the frame then also draws the new mail.
 
 use std::{
     fs,
@@ -91,6 +99,7 @@ use zmail_test_support::{
     SyntheticMailboxSpec, proton_mirror_stretch, reader_stress_threads,
 };
 
+use super::refresh::advance_clock_split;
 use super::{
     Setup, harness_on, insert_work_account, open_harness_window, open_workspace_with,
     test_bootstrap,
@@ -189,7 +198,12 @@ impl Samples {
         let ms = |duration: Duration| duration.as_secs_f64() * 1_000.;
         serde_json::json!({
             "group": group.title,
-            "gated": group.gated,
+            "gated": group.gate != Gate::No,
+            "gated_on": match group.gate {
+                Gate::No => None,
+                Gate::Median => Some("median"),
+                Gate::Worst => Some("max"),
+            },
             "name": self.name,
             "n": self.times.len(),
             "median_ms": ms(self.percentile(50)),
@@ -204,10 +218,30 @@ impl Samples {
 /// A table of the report.
 struct Group {
     title: &'static str,
-    /// Whether `ZMAIL_PERF_GATE` applies: the measurements #122 set
-    /// budgets for. The ones #137 added only report.
-    gated: bool,
+    /// Whether `ZMAIL_PERF_GATE` applies, and to what: the measurements
+    /// #122 set budgets for, by their median, and the periodic refresh
+    /// (#625), by its worst frame. The ones #137 added only report.
+    gate: Gate,
     samples: Vec<Samples>,
+}
+
+/// What `ZMAIL_PERF_GATE` holds a group's measurements with a budget to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    No,
+    Median,
+    Worst,
+}
+
+impl Gate {
+    /// The time the gate compares with the budget.
+    fn value(self, samples: &Samples) -> Option<(Duration, &'static str)> {
+        match self {
+            Gate::No => None,
+            Gate::Median => Some((samples.percentile(50), "median")),
+            Gate::Worst => Some((samples.max(), "worst")),
+        }
+    }
 }
 
 fn ms(duration: Duration) -> String {
@@ -217,10 +251,10 @@ fn ms(duration: Duration) -> String {
 /// Prints a group's table and returns it as Markdown.
 fn print_table(group: &Group) -> String {
     let title = group.title;
-    let gated = if group.gated {
-        ""
-    } else {
-        " (reported, not gated)"
+    let gated = match group.gate {
+        Gate::No => " (reported, not gated)",
+        Gate::Median => "",
+        Gate::Worst => " (the worst frame gated)",
     };
     let mut table = format!(
         "\n### {title}{gated}\n\n| measurement | n | median | p95 | max | budget | over budget |\n|---|---|---|---|---|---|---|\n"
@@ -605,13 +639,16 @@ fn measure_reader_open(
 /// writes stretches of mail into the account back to back. Returns the
 /// two scrolls, the time of the first stretch (written before the second
 /// scroll starts) and the writer's time per stretch after it.
+///
+/// Also returns, for each scroll, the frames the periodic refresh landed
+/// in and the refresh's background reads.
 fn measure_scroll_during_sync(
     view: &Entity<WorkspaceView>,
     seeded: &Seeded,
     total: usize,
     cx: &mut VisualTestContext,
-) -> Vec<Samples> {
-    let idle = scroll_for_ten_seconds(view, seeded, total, "scroll frame, no sync", cx);
+) -> (Vec<Samples>, [Vec<Samples>; 2]) {
+    let idle = scroll_for_ten_seconds(view, seeded, total, "no sync", cx);
     let listed = |cx: &mut VisualTestContext| {
         cx.read_entity(view, |view, cx| {
             view.message_list
@@ -639,13 +676,7 @@ fn measure_scroll_during_sync(
     });
     let stop = Arc::new(AtomicBool::new(false));
     let writer = start_sync_writer(store, seeded.account, stop.clone());
-    let syncing = scroll_for_ten_seconds(
-        view,
-        seeded,
-        total,
-        "scroll frame, a sync writing stretches",
-        cx,
-    );
+    let syncing = scroll_for_ten_seconds(view, seeded, total, "a sync writing stretches", cx);
     stop.store(true, Ordering::SeqCst);
     // Waits for the stretch being written, so at least one is done.
     let writes = writer.join().expect("the sync writer finishes");
@@ -657,19 +688,31 @@ fn measure_scroll_during_sync(
          the Inbox listed {before} threads, then {after}",
         writes.times.len()
     );
-    vec![idle, syncing, first, writes]
+    let [idle_frames, idle_refreshes, idle_reads] = idle;
+    let [syncing_frames, syncing_refreshes, syncing_reads] = syncing;
+    (
+        vec![idle_frames, syncing_frames, first, writes],
+        [
+            vec![idle_refreshes, idle_reads],
+            vec![syncing_refreshes, syncing_reads],
+        ],
+    )
 }
 
 /// 1,200 scroll-wheel frames of 64 px from the middle of the Inbox, the
 /// test clock moving one 120 Hz frame before each, so the workspace's
 /// periodic store refresh (every 5 s) runs twice, in the frame it falls in.
+///
+/// Each frame is the UI thread's time: the foreground tasks the clock set
+/// off, and the scroll. Returns the frames, the frames the refresh landed
+/// in, and the refresh's background reads.
 fn scroll_for_ten_seconds(
     view: &Entity<WorkspaceView>,
     seeded: &Seeded,
     total: usize,
     name: &str,
     cx: &mut VisualTestContext,
-) -> Samples {
+) -> [Samples; 3] {
     const FRAMES: usize = 1_200;
     view.update(cx, |view, cx| view.select_mailbox(seeded.inbox, cx));
     cx.run_until_parked();
@@ -685,20 +728,41 @@ fn scroll_for_ten_seconds(
         scroll_wheel(-64., cx);
     }
     let before = list_top(view, cx);
-    let mut samples = Samples::new(name, FRAME_BUDGET);
+    let mut frames = Samples::new(format!("scroll frame, {name}"), FRAME_BUDGET);
+    let mut refreshes = Samples::new(
+        format!("frame a periodic refresh lands in, {name} (UI thread)"),
+        FRAME_BUDGET,
+    );
+    let mut reads = Samples::without_budget(format!(
+        "periodic refresh's reads, {name} (background thread)"
+    ));
+    // The periodic refresh only: a conversation marked read after the
+    // mark-read delay refreshes on the UI thread, as every change does.
+    let periodic =
+        |cx: &mut VisualTestContext| cx.read_entity(view, |view, _| view.periodic_refreshes);
     for _ in 0..FRAMES {
-        samples.time(|| {
-            cx.executor().advance_clock(FRAME_BUDGET);
-            scroll_wheel(-64., cx);
-        });
+        let refreshed = periodic(cx);
+        let split = advance_clock_split(FRAME_BUDGET, cx, None);
+        let started = Instant::now();
+        scroll_wheel(-64., cx);
+        let frame = split.foreground.time + started.elapsed();
+        frames.times.push(frame);
+        if periodic(cx) != refreshed {
+            refreshes.times.push(frame);
+            reads.times.push(split.background.time);
+        }
     }
     let after = list_top(view, cx);
     assert!(
         after > before,
         "the list scrolled ({name}: row {before} to {after})"
     );
+    assert!(
+        !refreshes.times.is_empty(),
+        "the periodic refresh ran ({name})"
+    );
     println!("{name}: rows {before:.0} to {after:.0}");
-    samples
+    [frames, refreshes, reads]
 }
 
 /// Writes Proton-shaped stretches of 1,024 messages
@@ -1180,32 +1244,45 @@ fn performance_budgets() {
 
     let scroll = measure_list_scroll(&view, total, cx);
     let actions = measure_actions(&view, &seeded, total, cx);
+    let reader = measure_reader_open(&view, &seeded, cx);
+    // Last: the sync adds mail to the Inbox.
+    let (during_sync, [idle_refreshes, syncing_refreshes]) =
+        measure_scroll_during_sync(&view, &seeded, total, cx);
     let groups = [
         Group {
             title: "Cold start, a fresh process each: CPU and I/O time",
-            gated: false,
+            gate: Gate::No,
             samples: cold_start_samples(&cold_starts),
         },
         Group {
             title: "List scroll (CPU time per frame)",
-            gated: true,
+            gate: Gate::Median,
             samples: scroll,
         },
         Group {
             title: "Action to visible change (CPU time)",
-            gated: true,
+            gate: Gate::Median,
             samples: actions,
         },
         Group {
             title: "Reader open (CPU time)",
-            gated: true,
-            samples: measure_reader_open(&view, &seeded, cx),
+            gate: Gate::Median,
+            samples: reader,
         },
-        // Last: the sync adds mail to the Inbox.
         Group {
-            title: "Scroll during sync: CPU time per frame",
-            gated: false,
-            samples: measure_scroll_during_sync(&view, &seeded, total, cx),
+            title: "Scroll during sync: CPU time per frame on the UI thread",
+            gate: Gate::No,
+            samples: during_sync,
+        },
+        Group {
+            title: "Periodic refresh while nothing else runs: CPU time",
+            gate: Gate::Worst,
+            samples: idle_refreshes,
+        },
+        Group {
+            title: "Periodic refresh while a sync writes: CPU time",
+            gate: Gate::No,
+            samples: syncing_refreshes,
         },
     ];
     drop(harness);
@@ -1242,23 +1319,29 @@ fn performance_budgets() {
         .expect("the report is written");
     }
 
-    // A gross-regression gate (CI): only a median several times over its
-    // budget fails, so runner noise does not. Only the gated groups.
+    // A gross-regression gate (CI): only a median (or for the periodic
+    // refresh the worst frame) several times over its budget fails, so
+    // runner noise does not. Only the gated groups.
     if let Some(factor) = std::env::var("ZMAIL_PERF_GATE")
         .ok()
         .and_then(|value| value.parse::<u32>().ok())
     {
         let over = groups
             .iter()
-            .filter(|group| group.gated)
-            .flat_map(|group| &group.samples)
-            .filter_map(|samples| {
+            .flat_map(|group| {
+                group
+                    .samples
+                    .iter()
+                    .map(move |samples| (group.gate, samples))
+            })
+            .filter_map(|(gate, samples)| {
                 let budget = samples.budget?;
-                (samples.percentile(50) > budget * factor).then(|| {
+                let (value, what) = gate.value(samples)?;
+                (value > budget * factor).then(|| {
                     format!(
-                        "{}: median {} over {factor} × {}",
+                        "{}: {what} {} over {factor} × {}",
                         samples.name,
-                        ms(samples.percentile(50)),
+                        ms(value),
                         ms(budget)
                     )
                 })
@@ -1266,7 +1349,7 @@ fn performance_budgets() {
             .collect::<Vec<_>>();
         assert!(
             over.is_empty(),
-            "medians over {factor} times their budget:\n{}",
+            "over {factor} times their budget:\n{}",
             over.join("\n")
         );
     }

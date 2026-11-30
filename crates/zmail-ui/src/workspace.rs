@@ -245,6 +245,8 @@ impl WorkspaceView {
             refresh_scheduled: false,
             refresh_generation: 0,
             background_refresh: None,
+            #[cfg(test)]
+            periodic_refreshes: 0,
             theme_overridden: false,
             bundled_themes: [bootstrap_themes.0, bootstrap_themes.1],
             imported_theme: None,
@@ -802,6 +804,10 @@ impl WorkspaceView {
         }
         self.refresh_generation += 1;
         let generation = self.refresh_generation;
+        #[cfg(test)]
+        {
+            self.periodic_refreshes += 1;
+        }
         let inputs = self.refresh_inputs();
         let also = store_refresh::ReadAlso {
             rows: self.message_list.read(cx).rows_to_read(),

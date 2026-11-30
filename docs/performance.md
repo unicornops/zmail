@@ -135,7 +135,18 @@ time" below means this CPU time, not a measured frame rate.
   another with no pause, as a sync catching up does. The writer's time
   per stretch is reported too. A write commits on another connection, so
   each one drops the list's page anchors (#242), and the next refresh
-  shows the new mail.
+  shows the new mail. Since #625 these frames are the UI thread's time
+  only: the test dispatcher runs background tasks on the test's thread
+  too, so the harness moves the clock on and runs the tasks one at a
+  time, the background ones apart (`advance_clock_split` in
+  `view_tests/refresh.rs`), and leaves the background ones out.
+- **Periodic refresh** (#625): of the frames above, the ones the
+  workspace's periodic store refresh landed in (two a run), on the UI
+  thread, and the refresh's reads on its background thread. The harness
+  applies the refresh's result in the frame its read started in; the app
+  applies it in a later frame, so the frame is an upper bound. A
+  conversation marked read after the mark-read delay refreshes too, on
+  the UI thread as every change does; those frames are not counted here.
 
 ### In CI
 
@@ -152,8 +163,11 @@ budget (`ZMAIL_PERF_GATE=5`): it catches regressions of the
 order-of-magnitude kind the baseline below found. Every measurement #122
 set a budget for is gated; the cold start, memory and scroll during sync
 rows from #137 are reported only, and `performance.json` marks each
-result `"gated": true` or `false`. Which budgets should become hard gates,
-and at what tolerance, is still open. CI runs the 100,000 Inbox only:
+result `"gated": true` or `false`. The frames the periodic refresh lands
+in with nothing else running (#625) are gated by the worst of them, not
+the median: the same five times the frame budget, 41.7 ms
+(`"gated_on": "max"`); while a sync writes they are reported only. Which
+budgets should become hard gates, and at what tolerance, is still open. CI runs the 100,000 Inbox only:
 the 10,000 and 1,000,000 runs are by hand.
 
 ### Store: `cargo bench -p zmail-store`
@@ -807,7 +821,9 @@ With `ZMAIL_PERF_GATE=5`, as in CI, all three sizes pass.
   grows with the mailbox. Not investigated here.
 - **A frame of about 200 ms every 5 s at a million conversations**, sync
   or not, most likely the periodic refresh, so a scroll at that size
-  would stutter once every 5 s.
+  would stutter once every 5 s. The periodic refresh took 110 ms of it;
+  the slowest frame with no sync is the refresh after the open
+  conversation is marked read. See [the periodic refresh](#the-periodic-refresh-off-the-ui-thread-2026-11-30-625).
 - **Search results at a million conversations:** 183 ms median and
   725 ms p95 after the debounce, against 100 ms. Probably the short
   prefixes #250 describes at 100,000; not looked into here.
@@ -867,3 +883,89 @@ reminders). Every other measurement is within the noise noted above.
 Mark read, flag and archive at a million conversations are back where
 they were before #618, so still just over the 100 ms budget, as
 [What misses](#what-misses) above says.
+
+## The periodic refresh off the UI thread (2026-11-30, #625)
+
+Every 5 s the workspace reads the store again (`refresh_from_store`), so
+that mail a sync wrote shows up. It read on the UI thread. Timed call by
+call at a million conversations, on #630's branch, the refresh took 107
+to 110 ms, and 106 to 108 ms of it was one count: Flagged's unread
+conversations for the sidebar. That count numbers each flagged
+conversation's copies to list it once (`ROW_NUMBER()` over the account
+and the remote thread id), so it reads every flagged conversation from
+the threads table: 51,000 of them in this mailbox, where one in twenty
+is flagged, spread over all of its pages. Everything else the refresh
+read took about 1 ms. While a sync wrote, the frame it landed in also
+read the list's page again from the top of the mailbox, as each commit
+drops the page anchors (#242): 330 to 340 ms in all.
+
+The periodic refresh now reads on a background thread and applies what
+it read on the UI thread (`crates/zmail-ui/src/workspace/store_refresh.rs`):
+
+- What the refresh reads and decides (accounts, folders, counts, drafts
+  and outbox, which account, folder and conversation stay open, the
+  list's selection) is one function of the store and the window's
+  selection, shared with the refresh after a change, which still reads
+  on the UI thread so the change shows in its frame.
+- The background read also reads the open conversation, the list's
+  cached rows (the page on screen and row 0) and its filtered count, so
+  the panes take them with the new counts instead of reading them again.
+  The list takes the rows only if its pages are still the ones they were
+  read for.
+- What was read is dropped if the window moved on meanwhile: another
+  refresh ran, or another account, folder, conversation, list mode or
+  selection was chosen. The next periodic refresh reads again. One read
+  runs at a time.
+
+`view_tests/refresh.rs` counts the SQLite VM steps of the periodic
+refresh's foreground tasks (the UI thread) and background tasks apart,
+in an Inbox of 1,000 and of 20,000 conversations: 7,518 and 97,651 on
+the UI thread before, 24 and 24 after, with the reads (7,506 and 97,639
+steps) in the background. It also opens another folder while the read
+runs and checks that it stays open, and that mail written on another
+thread shows after the refresh.
+
+AMD Ryzen 5 3600, release, Rust 1.98.1, #630's branch at 6ecc63a against
+this change, two runs each, one after another; the container's load
+average was 4 to 7 in the second run and up to 16 in the first. The
+second run, in ms:
+
+| Measurement | 100,000 before | 100,000 after | 1,000,000 before | 1,000,000 after |
+|---|---|---|---|---|
+| Frame the periodic refresh lands in, no sync (UI thread) | not picked out | 4.9 / 7.1 | 114 / 121 | 4.8 / 6.9 |
+| Frame the periodic refresh lands in, a sync writing (UI thread) | not picked out | 20.5 / 21.7 | 334 / 342 | 20.1 / 23.1 |
+| The periodic refresh's reads, no sync (background thread) | (on the UI thread) | 13.8 / 14.4 | (on the UI thread) | 114 / 117 |
+| The periodic refresh's reads, a sync writing (background thread) | (on the UI thread) | 32.5 / 32.8 | (on the UI thread) | 225 / 248 |
+| Slowest scroll frame, no sync | 32.7 | 34.4 | 220 | 216 |
+| Slowest scroll frame, a sync writing | 53.9 | 25.6 | 350 | 112 |
+| Mark read / flag / archive, median | 16.7 / 16.5 / 18.0 | 17.0 / 16.9 / 18.3 | 110 / 110 / 112 | 112 / 111 / 113 |
+| Search results after the debounce, median | 26.9 | 26.3 | 190 | 186 |
+
+The before refresh frames at a million are from the call-by-call timing
+above (the harness did not pick them out before this change); at
+100,000 the slowest frames show the same picture. The first run gave
+the same refresh frames (7.0 and 8.2 ms with no sync, 15 to 23 ms while
+syncing, at both sizes) and slowest frames while syncing (22.5 and 133
+ms after, 61.7 and 340 ms before); its other times at a million were
+up to 1.5 times slower on the busier container.
+
+### What this does not fix
+
+- **The slowest frame with no sync** (216 ms at a million, 34 ms at
+  100,000) is the refresh after the open conversation is marked read,
+  which runs on the UI thread as every change's does, and the reader
+  laying the conversation out again. Its 110 ms are the same Flagged
+  count; it is the same cost as mark read, flag and archive at a million
+  (110 to 113 ms, still over the 100 ms budget). Reading the sidebar's
+  counts after a change in the background as well, or making the count
+  cheaper (an index that covers it), would take most of it away; neither
+  is done here.
+- **The slowest frame while a sync writes** (112 ms at a million) is no
+  longer the refresh: it is the list reading a new page deep in the
+  mailbox after a commit dropped the page anchors (#242), which walks
+  the index from the top. It comes each time the scroll reaches a new
+  page, about every 66 frames here.
+- **The frame that shows new mail** takes 20 to 23 ms at both sizes
+  while a sync writes: drawing the panes whose counts and rows changed,
+  not reading. With nothing new it takes 5 to 7 ms.
+
