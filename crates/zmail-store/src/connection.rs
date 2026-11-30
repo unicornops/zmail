@@ -317,8 +317,21 @@ pub(crate) fn apply_key(conn: &Connection, key: &StoreKey) -> Result<()> {
         .context("failed to key the store connection")
 }
 
+/// How long a connection waits for another's write lock before it gives
+/// up with "database is locked".
+///
+/// The window's changes (archive, flag, a draft) and the sync runtime
+/// write from separate connections, and some sync writes hold the lock
+/// for seconds: a full snapshot of a 100,000-conversation IMAP account
+/// took 6.4 s, and a Proton write that rebuilds the address history about
+/// 6 s at a million conversations (#624). The window waited for them
+/// already; at 5 s it then failed instead of saving the change. This
+/// leaves room for the longest of those; a lock held past it is taken to
+/// be stuck.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn configure_connection(conn: &Connection) -> Result<()> {
-    conn.busy_timeout(std::time::Duration::from_secs(5))
+    conn.busy_timeout(BUSY_TIMEOUT)
         .context("failed to configure SQLite busy timeout")?;
     conn.execute_batch(
         r#"

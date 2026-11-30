@@ -25,9 +25,12 @@
 //!   and the display name are each the greatest of what was seen, so
 //!   adding rows gives exactly what the rebuild would. Whatever else can
 //!   change the result marks the account's history stale, and the next
-//!   sync that changes mail rebuilds it: deleting or moving a conversation
-//!   here, and a change to the account's own addresses (triggers, see
-//!   [`ADDRESS_HISTORY_INCREMENTAL_SCHEMA`]).
+//!   sync that changes mail rebuilds it: deleting a conversation here,
+//!   moving one into or out of junk, and a change to the account's own
+//!   addresses (triggers, see [`ADDRESS_HISTORY_INCREMENTAL_SCHEMA`] and
+//!   [`ADDRESS_HISTORY_JUNK_MOVES_SCHEMA`]). A move between two mailboxes
+//!   that both count, such as an Archive, changes nothing the history
+//!   counts, so it leaves the history as it is (#624).
 //! - **Outbox counts** go up by one for every recipient of each message
 //!   delivered from this device ([`record_outbox_recipients`]), so a
 //!   recipient is suggested at once, before the sent copy syncs back.
@@ -85,8 +88,10 @@ const REBUILD_PENDING_KEY: &str = "address_history_rebuild";
 /// An `address_history_stale:<account id>` row in `app_settings` marks a
 /// history that no longer matches the mirror, for the next sync that
 /// changes mail to rebuild: the triggers set it when a conversation is
-/// deleted or moved to another mailbox (junk does not count) and when the
-/// account's own addresses change (they decide what counts as sent).
+/// deleted or moved to another mailbox (since
+/// [`ADDRESS_HISTORY_JUNK_MOVES_SCHEMA`], only into or out of junk) and
+/// when the account's own addresses change (they decide what counts as
+/// sent).
 /// Every existing account starts stale, so its first such sync fills in
 /// `mirror_named_at`. The mark goes with the account.
 pub(crate) const ADDRESS_HISTORY_INCREMENTAL_SCHEMA: &str = r#"
@@ -125,6 +130,29 @@ END;
 CREATE TRIGGER IF NOT EXISTS address_history_stale_account_delete AFTER DELETE ON accounts
 BEGIN
     DELETE FROM app_settings WHERE key = 'address_history_stale:' || old.id;
+END;
+"#;
+
+/// Marks the history stale on a conversation's move only when the move
+/// changes what it counts: into or out of junk, which the history skips
+/// as [`rebuild_account_address_history`] does (#624).
+///
+/// The trigger [`ADDRESS_HISTORY_INCREMENTAL_SCHEMA`] made marked it on
+/// every move, so an Archive, a Delete into the Trash or the undo of
+/// either made the next sync write rebuild the history from the whole
+/// mirror: 0.8 s at 100,000 conversations and 5.8 s at a million, all of
+/// it holding the store's write lock. Between two mailboxes that both
+/// count, the move leaves every message row the history counts as it
+/// was, so the rebuild would give the same history.
+pub(crate) const ADDRESS_HISTORY_JUNK_MOVES_SCHEMA: &str = r#"
+DROP TRIGGER IF EXISTS address_history_stale_thread_move;
+CREATE TRIGGER address_history_stale_thread_move
+AFTER UPDATE OF mailbox_id ON threads
+WHEN (SELECT lower(COALESCE(role, '')) IN ('junk', 'spam') FROM mailboxes WHERE id = old.mailbox_id)
+    IS NOT (SELECT lower(COALESCE(role, '')) IN ('junk', 'spam') FROM mailboxes WHERE id = new.mailbox_id)
+BEGIN
+    INSERT OR REPLACE INTO app_settings(key, value)
+    SELECT 'address_history_stale:' || account_id, '1' FROM mailboxes WHERE id = new.mailbox_id;
 END;
 "#;
 

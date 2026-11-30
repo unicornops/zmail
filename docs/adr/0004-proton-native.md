@@ -219,10 +219,13 @@ a million messages that was about nine seconds for each stretch of
   maxima, so adding rows gives exactly what the rebuild from the whole
   mirror gives. A write that removes or changes mail still rebuilds, as
   every full snapshot does, and so does the first write after something
-  else changed what the rebuild would find: a conversation deleted or
-  moved in Zmail, or a change to the account's own addresses. Triggers
-  mark the account's history stale for those
-  (`crates/zmail-store/src/address_history.rs`).
+  else changed what the rebuild would find: a conversation deleted in
+  Zmail or moved into or out of junk, or a change to the account's own
+  addresses. Triggers mark the account's history stale for those
+  (`crates/zmail-store/src/address_history.rs`). A move between two
+  mailboxes the history counts, such as an Archive, changes nothing it
+  counts; until #624 it marked the history stale too, so the sync write
+  after an Archive rebuilt it.
 
 `docs/performance.md` has the measurements. The store's tests compare
 random sequences of stretches, event batches, resyncs and local changes

@@ -299,6 +299,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0045_auto_reply_limits",
         auto_replies::AUTO_REPLY_LIMITS_SCHEMA,
     ),
+    (
+        "0046_address_history_junk_moves",
+        address_history::ADDRESS_HISTORY_JUNK_MOVES_SCHEMA,
+    ),
 ];
 
 /// Failed background body fetches after which a message is skipped by the
