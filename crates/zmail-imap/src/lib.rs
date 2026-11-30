@@ -1184,7 +1184,19 @@ async fn connect_session_with(
             let tls = tls_handshake(endpoint, tcp).await?;
             greeted_client(Box::new(tls), stall_timeout).await?
         }
-        ImapSecurity::StartTls => starttls_client(endpoint, tcp, stall_timeout).await?,
+        ImapSecurity::StartTls => {
+            let (client, capabilities) = starttls_client(endpoint, tcp, stall_timeout).await?;
+            if auth == AuthKind::Password && login_disabled(&capabilities) {
+                bail!(
+                    "the IMAP server {}:{} doesn't accept a password, even over TLS \
+                     (it lists LOGINDISABLED), so Zmail didn't send it. The provider \
+                     may need password sign-in for IMAP turned on for this account",
+                    endpoint.host,
+                    endpoint.port
+                );
+            }
+            client
+        }
     };
 
     // The secret is borrowed from the caller's wiping buffer (#474).
@@ -1244,6 +1256,15 @@ async fn tls_handshake(
         .with_context(|| format!("failed to negotiate TLS with {}", endpoint.host))
 }
 
+/// Whether `capabilities` include `LOGINDISABLED` (RFC 3501 section
+/// 6.2.3): the server takes no `LOGIN` command. `AUTHENTICATE`, which
+/// OAuth2 signs in with, is not affected.
+fn login_disabled(capabilities: &[String]) -> bool {
+    capabilities
+        .iter()
+        .any(|capability| capability.eq_ignore_ascii_case("LOGINDISABLED"))
+}
+
 /// Why a STARTTLS connection stopped before TLS, said the same way each
 /// time: nothing more goes over it in clear text.
 fn refuse_clear_text(why: impl std::fmt::Display) -> anyhow::Error {
@@ -1266,12 +1287,13 @@ fn refuse_clear_text(why: impl std::fmt::Display) -> anyhow::Error {
 ///   over TLS (the client side of CVE-2011-0411). Bytes not yet read fail
 ///   the handshake instead;
 /// - over TLS the capabilities are asked for again, and what the server
-///   listed in clear text is forgotten.
+///   listed in clear text is forgotten. Those are returned with the
+///   client, so the caller can see a `LOGINDISABLED` that is still there.
 async fn starttls_client(
     endpoint: &ImapEndpoint,
     tcp: TcpStream,
     stall_timeout: Duration,
-) -> Result<Client<DynImapStream>> {
+) -> Result<(Client<DynImapStream>, Vec<String>)> {
     let server = format!("{}:{}", endpoint.host, endpoint.port);
     let mut clear = Client::new(stall::StallTimeout::new(tcp, Some(stall_timeout)));
     let greeting = timeout(GREETING_TIMEOUT, clear.read_response())
@@ -1323,13 +1345,13 @@ async fn starttls_client(
     ));
     // No greeting follows STARTTLS. The capabilities may differ over TLS
     // (AUTH= mechanisms, LOGINDISABLED), so they are read again.
-    let (ok, _, _) = run_before_sign_in(&mut client, "S3", "CAPABILITY")
+    let (ok, _, capabilities) = run_before_sign_in(&mut client, "S3", "CAPABILITY")
         .await
         .context("failed to read the IMAP server's capabilities after STARTTLS")?;
     if !ok {
         bail!("the IMAP server {server} didn't list its capabilities after STARTTLS");
     }
-    Ok(client)
+    Ok((client, capabilities))
 }
 
 /// Sends `command` tagged `tag` before signing in and reads to its tagged
