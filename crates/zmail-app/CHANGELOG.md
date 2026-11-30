@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.60.3](https://github.com/unicornops/zmail/compare/v0.60.2...v0.60.3) (2026-11-30)
+
+
+### Performance Improvements
+
+* **ui:** read the periodic store refresh off the UI thread ([#635](https://github.com/unicornops/zmail/issues/635)) ([d153de0](https://github.com/unicornops/zmail/commit/d153de0596dbd97f772b7fcf3accea5775bddcb0))
+
 ## [0.60.2](https://github.com/unicornops/zmail/compare/v0.60.1...v0.60.2) (2026-11-30)
 
 
