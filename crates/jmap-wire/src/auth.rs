@@ -183,6 +183,52 @@ mod tests {
         }
     }
 
+    fn wiped_on_drop<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+
+    /// A token from a source, kept in a buffer that wipes it.
+    struct Source;
+
+    impl TokenSource for Source {
+        fn token(
+            &self,
+            _: TokenRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<crate::Zeroizing<String>, TokenError>> + Send + '_>>
+        {
+            Box::pin(async { Ok(crate::Zeroizing::new("from-the-source".to_owned())) })
+        }
+    }
+
+    /// The password and tokens credentials hold, and the `Authorization`
+    /// values made from them, are wiped when dropped.
+    #[test]
+    fn secrets_are_held_in_buffers_that_wipe_them() {
+        let Credentials::Basic { password, .. } = Credentials::basic("rob", "hunter2") else {
+            panic!("basic credentials");
+        };
+        wiped_on_drop(&password);
+        assert_eq!(password.as_str(), "hunter2");
+        let Credentials::Bearer(token) = Credentials::bearer("s3cret-token") else {
+            panic!("a bearer token");
+        };
+        wiped_on_drop(&token);
+        assert_eq!(token.as_str(), "s3cret-token");
+
+        for credentials in [
+            Credentials::basic("rob", "hunter2"),
+            Credentials::bearer("s3cret-token"),
+            Credentials::bearer_source(Source),
+        ] {
+            let header = now(credentials.authorization(TokenRequest::Current))
+                .expect("a header")
+                .expect("credentials");
+            wiped_on_drop(&header);
+        }
+        let header = now(Credentials::bearer_source(Source).authorization(TokenRequest::Refresh))
+            .expect("a header")
+            .expect("credentials");
+        assert_eq!(header.as_str(), "Bearer from-the-source");
+    }
+
     #[test]
     fn debug_output_has_no_secrets() {
         let basic = format!("{:?}", Credentials::basic("rob", "hunter2"));

@@ -4064,6 +4064,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -10070,6 +10071,7 @@ dependencies = [
  "reqwest",
  "serde_json",
  "sha2 0.11.2",
+ "zeroize",
  "zmail-security",
 ]
 

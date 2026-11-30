@@ -43,6 +43,9 @@ thiserror.workspace = true
 tokio = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, optional = true }
 url.workspace = true
+# Credentials and the `Authorization` values made from them are held in
+# buffers that wipe them when dropped.
+zeroize.workspace = true
 
 [dev-dependencies]
 flate2.workspace = true

@@ -735,9 +735,10 @@ mod tests {
         time::Duration,
     };
 
-    use super::{OAuth2Client, OAuth2Preset, Pkce};
+    use super::{OAuth2Client, OAuth2Preset, Pkce, TokenSet};
     use anyhow::{Context, Result, bail};
     use sha2::Digest;
+    use zeroize::Zeroizing;
 
     #[test]
     fn presets_are_found_by_their_token_endpoint() {
@@ -821,10 +822,12 @@ mod tests {
             Ok(String::from_utf8_lossy(&request[..read]).into_owned())
         });
         let mut client = client(port);
-        client.client_secret = Some("very-secret-value".to_owned());
+        client.client_secret = Some(Zeroizing::new("very-secret-value".to_owned()));
 
-        retry_until_bound(|| client.exchange_code("auth-code-1", &Pkce::generate()))
+        let tokens = retry_until_bound(|| client.exchange_code("auth-code-1", &Pkce::generate()))
             .expect("the exchange should succeed");
+        wiped_on_drop(&tokens.access_token);
+        assert_eq!(tokens.access_token.as_str(), "access-1");
         let request = server
             .join()
             .expect("the mock finishes")
@@ -833,6 +836,27 @@ mod tests {
             request.contains("client_secret=very-secret-value"),
             "the token request sends the secret: {request}"
         );
+    }
+
+    fn wiped_on_drop<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+
+    /// The tokens a provider grants and the client secret are held in
+    /// buffers that wipe them when dropped (#649).
+    #[test]
+    fn tokens_and_the_client_secret_are_held_in_buffers_that_wipe_them() {
+        let client = OAuth2Preset::Gmail.client(
+            "id".to_owned(),
+            Some(Zeroizing::new("GOCSPX-secret".to_owned())),
+            1,
+        );
+        wiped_on_drop(client.client_secret.as_ref().expect("a secret"));
+        let tokens = TokenSet {
+            access_token: Zeroizing::new("access".to_owned()),
+            refresh_token: Some(Zeroizing::new("refresh".to_owned())),
+            expires_in: None,
+        };
+        wiped_on_drop(&tokens.access_token);
+        wiped_on_drop(tokens.refresh_token.as_ref().expect("a refresh token"));
     }
 
     #[test]
