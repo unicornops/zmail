@@ -251,7 +251,7 @@ mod tests {
         .await
     }
 
-    async fn downloaded(server: &MockServer, ids: &[&str]) -> Result<Vec<(Message, Vec<Vec<u8>>)>> {
+    async fn downloaded(server: &MockServer, ids: &[&str]) -> Result<Batch> {
         let manager =
             Manager::new(zmail_proton_api::mock::config(&server.url, None)).expect("manager");
         let client = manager.new_client("uid", "access", "refresh");
@@ -271,7 +271,8 @@ mod tests {
     }
 
     // Issue #462: a batch stops at its byte budget; the messages after it
-    // are left for the next hydration.
+    // are left for the next hydration. Issue #641: the batch says so, so
+    // the reader can say there is more to download.
     #[tokio::test]
     async fn a_batch_stops_at_its_byte_budget() {
         static MESSAGES: [(&str, &[i64]); 2] = [
@@ -281,12 +282,28 @@ mod tests {
         let server = server(&MESSAGES).await;
         let batch = downloaded(&server, &["m1", "m2"]).await.expect("m1 fits");
         let ids: Vec<&str> = batch
+            .downloaded
             .iter()
             .map(|(message, _)| message.metadata.id.as_str())
             .collect();
         assert_eq!(ids, ["m1"], "m2 would take the batch over its budget");
-        assert_eq!(batch[0].1.len(), 2);
+        assert_eq!(batch.downloaded[0].1.len(), 2);
         assert_eq!(attachment_requests(&server, "m2"), 0);
+        assert!(batch.more_to_download, "m2 is still to download");
+    }
+
+    // Issue #641: a batch that holds every message has nothing more to
+    // download, and neither does one whose missing message is gone from
+    // the server.
+    #[tokio::test]
+    async fn a_batch_that_holds_every_message_has_nothing_more_to_download() {
+        static MESSAGES: [(&str, &[i64]); 2] = [("m1", &[MIB]), ("m2", &[MIB])];
+        let server = server(&MESSAGES).await;
+        let batch = downloaded(&server, &["m1", "gone", "m2"])
+            .await
+            .expect("both fit");
+        assert_eq!(batch.downloaded.len(), 2);
+        assert!(!batch.more_to_download);
     }
 
     #[tokio::test]
@@ -305,10 +322,12 @@ mod tests {
             .await
             .expect("m1 and m2");
         let listed: Vec<&str> = batch
+            .downloaded
             .iter()
             .map(|(message, _)| message.metadata.id.as_str())
             .collect();
         assert_eq!(listed, ["m1", "m2"]);
+        assert!(batch.more_to_download, "m3 is still to download");
 
         let error = download_within(&client, &ids, 30)
             .await

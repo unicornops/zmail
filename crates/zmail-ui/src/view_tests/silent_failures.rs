@@ -1,11 +1,13 @@
-//! Background work that fails says so: a message body that could not be
-//! downloaded, and a server search that could not run.
+//! Background work that fails or stops short says so: a message body that
+//! could not be downloaded, a conversation with more still to download,
+//! and a server search that could not run.
 
 use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 
 use super::{Setup, click, focus, open_workspace, search_input, selected_thread};
 use crate::WorkspaceView;
 use crate::search::SearchScopeState;
+use crate::workspace::BodyDownloadOutcome;
 
 fn download_failed_shown(view: &Entity<WorkspaceView>, cx: &mut VisualTestContext) -> bool {
     cx.read_entity(view, |view, cx| {
@@ -18,7 +20,7 @@ fn a_failed_body_download_says_so_with_retry(cx: &mut TestAppContext) {
     let (view, cx, harness) = open_workspace(cx, Setup::Mail);
     let thread_id = selected_thread(&view, cx).expect("a conversation is open");
     view.update(cx, |view, cx| {
-        view.body_download_finished(thread_id, false, cx)
+        view.body_download_finished(thread_id, BodyDownloadOutcome::Failed, cx)
     });
     cx.run_until_parked();
     assert!(download_failed_shown(&view, cx));
@@ -41,11 +43,65 @@ fn a_failed_body_download_says_so_with_retry(cx: &mut TestAppContext) {
 
     // A download that works clears it too.
     view.update(cx, |view, cx| {
-        view.body_download_finished(thread_id, false, cx);
-        view.body_download_finished(thread_id, true, cx);
+        view.body_download_finished(thread_id, BodyDownloadOutcome::Failed, cx);
+        view.body_download_finished(thread_id, BodyDownloadOutcome::Downloaded, cx);
     });
     cx.run_until_parked();
     assert!(!download_failed_shown(&view, cx));
+}
+
+fn more_to_download_shown(view: &Entity<WorkspaceView>, cx: &mut VisualTestContext) -> bool {
+    cx.read_entity(view, |view, cx| {
+        view.reader.read(cx).state().more_to_download
+    })
+}
+
+/// Issue #641: a download that stopped at its batch budget (Proton
+/// hydrates up to 256 MiB of encrypted mail at a time) leaves messages
+/// showing their previews. The reader says there is more to download,
+/// rather than looking finished, and Download More fetches the rest.
+#[gpui::test]
+fn a_conversation_with_more_to_download_says_so(cx: &mut TestAppContext) {
+    let (view, cx, harness) = open_workspace(cx, Setup::Mail);
+    let thread_id = selected_thread(&view, cx).expect("a conversation is open");
+    view.update(cx, |view, cx| {
+        view.body_download_finished(thread_id, BodyDownloadOutcome::MoreToDownload, cx)
+    });
+    cx.run_until_parked();
+    assert!(more_to_download_shown(&view, cx));
+    assert!(!download_failed_shown(&view, cx), "nothing failed");
+    assert!(cx.debug_bounds("reader-download-more").is_some());
+
+    // Another conversation has no such banner.
+    let other = harness.threads[1];
+    let mailbox_id = harness.inbox_id.expect("an inbox");
+    view.update(cx, |view, cx| view.show_thread(other, mailbox_id, cx));
+    cx.run_until_parked();
+    assert!(!more_to_download_shown(&view, cx));
+
+    // Back on it, Download More fetches the rest (here the bodies are
+    // stored, so it has nothing to fetch) and the banner goes.
+    view.update(cx, |view, cx| view.show_thread(thread_id, mailbox_id, cx));
+    cx.run_until_parked();
+    assert!(more_to_download_shown(&view, cx));
+    click("reader-download-more", cx);
+    assert!(!more_to_download_shown(&view, cx));
+
+    // A download that fetched the rest clears it, and one that failed
+    // says that instead.
+    view.update(cx, |view, cx| {
+        view.body_download_finished(thread_id, BodyDownloadOutcome::MoreToDownload, cx);
+        view.body_download_finished(thread_id, BodyDownloadOutcome::Downloaded, cx);
+    });
+    cx.run_until_parked();
+    assert!(!more_to_download_shown(&view, cx));
+    view.update(cx, |view, cx| {
+        view.body_download_finished(thread_id, BodyDownloadOutcome::MoreToDownload, cx);
+        view.body_download_finished(thread_id, BodyDownloadOutcome::Failed, cx);
+    });
+    cx.run_until_parked();
+    assert!(!more_to_download_shown(&view, cx));
+    assert!(download_failed_shown(&view, cx));
 }
 
 fn search_scope(view: &Entity<WorkspaceView>, cx: &mut VisualTestContext) -> SearchScopeState {
