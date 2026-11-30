@@ -1130,6 +1130,42 @@ mod tests {
         );
     }
 
+    /// Issue #649: once the deadline has passed, the listener answers a
+    /// few more connections already waiting (a redirect that arrived in
+    /// time among them) and then stops, so a stream of connections cannot
+    /// keep it open.
+    #[test]
+    fn connections_after_the_deadline_are_capped() {
+        const QUEUED: usize = 24;
+        let port = free_port();
+        let client = client(port);
+        let queued = std::cell::RefCell::new(Vec::new());
+        // The cancel check runs on the listener's thread once it is bound:
+        // the first one queues every connection, all past the deadline.
+        let result = client.listen_for_redirect_until("expected", Duration::ZERO, || {
+            if queued.borrow().is_empty() {
+                for _ in 0..QUEUED {
+                    queued
+                        .borrow_mut()
+                        .push(queue_request(port, "GET /favicon.ico HTTP/1.1\r\n\r\n"));
+                }
+            }
+            false
+        });
+        let error = result.expect_err("no real redirect came");
+        assert!(format!("{error:#}").contains("timed out"), "{error:#}");
+        let answered = queued
+            .into_inner()
+            .into_iter()
+            .map(read_answer)
+            .filter(|answer| answer.starts_with("HTTP/1.1 400"))
+            .count();
+        assert!(
+            (1..=8).contains(&answered),
+            "at most 8 connections are taken after the deadline, not {answered}"
+        );
+    }
+
     #[test]
     fn a_provider_refusal_is_reported_as_what_it_is() {
         let port = free_port();

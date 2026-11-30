@@ -121,7 +121,8 @@ async fn the_request_is_a_bare_one_click_post() {
         Some("application/x-www-form-urlencoded")
     );
     assert_eq!(header("content-length"), Some("26"));
-    assert_eq!(header("user-agent"), Some("Mozilla/5.0"));
+    // Issue #649: Zmail's own name, the same for every user and version.
+    assert_eq!(header("user-agent"), Some("Zmail"));
     assert!(header("host").is_some_and(|host| host.starts_with("localhost")));
     // Nothing about the user, and nothing to ask for a compressed answer.
     for name in [
