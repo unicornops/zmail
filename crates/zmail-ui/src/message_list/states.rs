@@ -59,6 +59,18 @@ impl MessageListView {
         let is_inbox = mailbox.role == Some(MailboxRole::Inbox)
             || mailbox.selection
                 == MailboxSelection::Virtual(VirtualMailbox::Unified(MailboxRole::Inbox));
+        if self.state.shows_reminders() {
+            return tagged(
+                "list-empty-reminders",
+                empty_state(
+                    "No reminders",
+                    "Use Remind Me If No Reply… on a conversation to hear about it again if nobody answers.",
+                    "bell",
+                    None,
+                    colors,
+                ),
+            );
+        }
         if self.state.shows_snoozed() {
             return tagged(
                 "list-empty-snoozed",

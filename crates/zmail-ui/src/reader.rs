@@ -151,6 +151,9 @@ pub(crate) struct ReaderState {
     /// The conversation's message bodies could not be downloaded: a
     /// banner over it says so, with Retry.
     pub(crate) download_failed: bool,
+    /// The conversation's follow-up reminder (#138), if it has one: a
+    /// banner over it says when it comes due, or that no reply came.
+    pub(crate) follow_up: Option<zmail_core::follow_up::FollowUpState>,
 }
 
 /// What the reader asks of the shell that its actions don't carry.
@@ -804,6 +807,20 @@ impl Render for ReaderView {
                             .px_4()
                             .pt_3()
                             .child(banners::download_failed_banner(thread_id)),
+                    )
+                },
+            )
+            .when_some(
+                thread
+                    .filter(|_| shows_list && self.state.selected_count <= 1)
+                    .and(self.state.follow_up.as_ref()),
+                |this, follow_up| {
+                    this.child(
+                        div()
+                            .flex_none()
+                            .px_4()
+                            .pt_3()
+                            .child(banners::follow_up_banner(follow_up, self.hour_cycle)),
                     )
                 },
             )

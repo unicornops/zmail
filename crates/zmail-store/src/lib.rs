@@ -6557,9 +6557,39 @@ fn selection_filter(selection: &MailboxSelection) -> (String, Vec<rusqlite::type
             .to_owned(),
             Vec::new(),
         ),
-        MailboxSelection::Virtual(VirtualMailbox::Reminders) => {
-            ("0".to_owned(), Vec::new())
-        }
+        // One copy of each conversation with a follow-up reminder
+        // (`follow_ups.rs`), outside Trash and Junk, preferring its Inbox
+        // copy, then the Archive, then any folder but Sent, then Sent.
+        // There are few reminders, so the walk starts from them.
+        MailboxSelection::Virtual(VirtualMailbox::Reminders) => (
+            r#"threads.id IN (
+                SELECT thread_id FROM (
+                    SELECT
+                        reminded.id AS thread_id,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY reminders.account_id, reminders.remote_thread_id
+                            ORDER BY
+                                CASE COALESCE(lower(reminded_mailbox.role), '')
+                                    WHEN 'inbox' THEN 0
+                                    WHEN 'archive' THEN 1
+                                    WHEN 'sent' THEN 3
+                                    ELSE 2
+                                END,
+                                reminded.id
+                        ) AS copy
+                    FROM follow_up_reminders AS reminders
+                    JOIN mailboxes AS reminded_mailbox
+                      ON reminded_mailbox.account_id = reminders.account_id
+                    JOIN threads AS reminded
+                      ON reminded.mailbox_id = reminded_mailbox.id
+                     AND reminded.remote_thread_id = reminders.remote_thread_id
+                    WHERE COALESCE(lower(reminded_mailbox.role), '') NOT IN ('trash', 'junk')
+                )
+                WHERE copy = 1
+            )"#
+            .to_owned(),
+            Vec::new(),
+        ),
     }
 }
 

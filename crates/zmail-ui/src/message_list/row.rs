@@ -132,14 +132,30 @@ pub(super) fn snoozed_row(
     }
 }
 
-/// A conversation's follow-up reminder on its row (#138). Stub.
+/// A conversation's follow-up reminder on its row (#138): one that came
+/// due with no reply says [`NO_REPLY_YET`] beside the subject, wherever
+/// the row is; in the Reminders view a waiting one's date says when it
+/// comes due. Elsewhere a waiting reminder shows nothing.
 pub(super) fn follow_up_row(
-    _row: &mut MessageRow,
-    _state: Option<&FollowUpState>,
-    _in_reminders_view: bool,
-    _now: &zmail_core::time::ZonedDateTime,
-    _hour_cycle: HourCycle,
+    row: &mut MessageRow,
+    state: Option<&FollowUpState>,
+    in_reminders_view: bool,
+    now: &zmail_core::time::ZonedDateTime,
+    hour_cycle: HourCycle,
 ) {
+    match state {
+        Some(FollowUpState::NoReplyYet) => row.note = Some(NO_REPLY_YET),
+        Some(FollowUpState::Waiting { remind_at }) if in_reminders_view => {
+            if let Some(at) = parse_timestamp(remind_at) {
+                row.date = zmail_core::time::format_wake_time(at, now, hour_cycle);
+                row.date_tooltip = format!(
+                    "Reminds you {} if no reply",
+                    format_full_date(&at.format_utc(), now.time_zone(), hour_cycle)
+                );
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The colour of a row's snippet line.
@@ -430,6 +446,9 @@ impl MessageRow {
         if let Some(account) = &self.account {
             parts.push(account.name.clone());
         }
+        if let Some(note) = self.note {
+            parts.push(note.to_lowercase());
+        }
         parts.join(", ")
     }
 
@@ -450,6 +469,9 @@ impl MessageRow {
         parts.push(self.date.clone());
         if self.has_attachments {
             parts.push("has attachments".to_owned());
+        }
+        if let Some(note) = self.note {
+            parts.push(note.to_lowercase());
         }
         parts.join(", ")
     }
@@ -1120,6 +1142,23 @@ fn status_icons(row: &MessageRow, colors: &UiColors) -> Vec<gpui::Div> {
                 .text_color(rgb(colors.muted))
                 .ellipsis()
                 .child(label),
+        );
+    }
+    if let Some(note) = row.note {
+        icons.push(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_1()
+                .debug_selector({
+                    let part = row.part("note");
+                    move || part
+                })
+                .type_style(TYPE_CAPTION)
+                .text_color(rgb(colors.muted))
+                .child(icon("bell", ICON_SIZE_SM, colors.muted))
+                .child(note),
         );
     }
     let glyph = |part: &str, name: &'static str, color: u32| {

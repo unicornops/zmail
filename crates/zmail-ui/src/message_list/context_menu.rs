@@ -6,7 +6,9 @@
 //! action as the keyboard shortcut and the bulk bar, so the change goes
 //! through `MailActions` and can be undone. Move to… opens the folder
 //! picker where the menu was; Snooze… opens the snooze dialog, and in the
-//! Snoozed view Unsnooze brings the conversations back now.
+//! Snoozed view Unsnooze brings the conversations back now. Remind Me If
+//! No Reply… opens the reminder dialog, and Cancel Reminder shows when a
+//! conversation the menu acts on has a reminder.
 //!
 //! A draft row's menu opens that draft, as a click does, and offers
 //! Discard Draft…, which asks before deleting it, as Delete does there.
@@ -18,7 +20,9 @@ use gpui::{
 
 use super::{MessageListEvent, MessageListView};
 use crate::ListMode;
-use crate::actions::{Archive, Delete, Snooze, ToggleFlag, ToggleRead, Unsnooze};
+use crate::actions::{
+    Archive, CancelReminder, Delete, RemindIfNoReply, Snooze, ToggleFlag, ToggleRead, Unsnooze,
+};
 use crate::components::{Menu, MenuEntry, overlay_at};
 
 impl MessageListView {
@@ -56,6 +60,16 @@ impl MessageListView {
         };
         let can_move = !self.move_destinations().is_empty();
         let snoozed = self.state.shows_snoozed();
+        // Cancel Reminder shows when a conversation it acts on has one.
+        let reminded_ids = if in_selection {
+            self.state.selection.thread_ids.clone()
+        } else {
+            vec![thread_id]
+        };
+        let reminded = self
+            .store
+            .follow_up_states(&reminded_ids)
+            .is_ok_and(|states| !states.is_empty());
         let focus_handle = self.focus_handle.clone();
         let list = cx.entity().downgrade();
         let dispatch = |action: Box<dyn gpui::Action>| {
@@ -107,6 +121,20 @@ impl MessageListView {
                     MenuEntry::new("Unsnooze")
                         .icon("inbox")
                         .on_select(dispatch(Box::new(Unsnooze))),
+                )
+            } else {
+                menu
+            }
+            .entry(
+                MenuEntry::new("Remind Me If No Reply…")
+                    .icon("bell")
+                    .on_select(dispatch(Box::new(RemindIfNoReply))),
+            );
+            let menu = if reminded {
+                menu.entry(
+                    MenuEntry::new("Cancel Reminder")
+                        .icon("x")
+                        .on_select(dispatch(Box::new(CancelReminder))),
                 )
             } else {
                 menu

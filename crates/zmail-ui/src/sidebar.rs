@@ -25,7 +25,8 @@ use gpui::{
     Window, div, prelude::*, px, rgb,
 };
 use zmail_core::{
-    AccountSummary, MailboxRole, MailboxSummary, SyncPhase, VirtualMailbox, mailbox_leaf_name,
+    AccountSummary, MailboxRole, MailboxSummary, SyncPhase, ThreadCounts, VirtualMailbox,
+    mailbox_leaf_name,
     preferences::{Density, FolderRef, SidebarTree},
     text::count_noun,
 };
@@ -60,6 +61,9 @@ pub(crate) struct SidebarState {
     pub(crate) highlight: SidebarHighlight,
     /// Unread conversations in Flagged.
     pub(crate) flagged_unread: usize,
+    /// Conversations in the Reminders view (#138), and how many of them
+    /// are unread: the row shows while there are any.
+    pub(crate) reminders: ThreadCounts,
     /// Number of drafts, shown beside the Drafts row.
     pub(crate) draft_count: usize,
     /// What the outbox holds.
@@ -298,6 +302,10 @@ impl SidebarView {
                 SidebarItem::Virtual(VirtualMailbox::Unified(MailboxRole::Snoozed)),
                 0,
             ));
+        }
+        // Conversations with a follow-up reminder, while there are any.
+        if state.reminders.total_threads > 0 {
+            rows.push(item(SidebarItem::Virtual(VirtualMailbox::Reminders), 0));
         }
         rows.extend([
             item(SidebarItem::Drafts, 0),
@@ -828,6 +836,12 @@ impl SidebarView {
                 "flag",
                 VirtualMailbox::Flagged.label().into(),
                 state.flagged_unread,
+            ),
+            SidebarItem::Virtual(VirtualMailbox::Reminders) => (
+                "sidebar-reminders".into(),
+                "bell",
+                VirtualMailbox::Reminders.label().into(),
+                state.reminders.unread_threads,
             ),
             SidebarItem::Inbox(mailbox_id) => {
                 let mailbox = state

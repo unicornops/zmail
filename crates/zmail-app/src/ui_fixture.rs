@@ -127,6 +127,14 @@ pub(crate) enum FixtureView {
     /// The Snoozed view: two conversations with the times they come back,
     /// and one snoozed on another device.
     Snoozed,
+    /// The newest conversation open with Remind Me If No Reply… asking
+    /// when (#138).
+    ReminderPicker,
+    /// A conversation whose follow-up reminder came due with no reply,
+    /// open in the reader: "No reply yet" on its row and over it.
+    NoReplyYet,
+    /// The Reminders view: one come due, one waiting.
+    Reminders,
     /// The `accounts` view with a search across the Unified Inbox, so the
     /// scope control and account chips show.
     Search,
@@ -314,6 +322,9 @@ impl FixtureView {
             "delete-for-good" => Self::DeleteForGood,
             "snooze-picker" => Self::SnoozePicker,
             "snoozed" => Self::Snoozed,
+            "reminder-picker" => Self::ReminderPicker,
+            "no-reply-yet" => Self::NoReplyYet,
+            "reminders" => Self::Reminders,
             "search" => Self::Search,
             "search-filters" => Self::SearchFilters,
             "reader-safety-info" => Self::ReaderSafetyInfo,
@@ -631,6 +642,17 @@ pub(crate) fn seed(store: &LocalStore, view: FixtureView, now: u64) -> Result<In
         FixtureView::Snoozed => {
             seed_snoozed(store, account_id, now, true)?;
             InitialView::Snoozed
+        }
+        FixtureView::ReminderPicker => {
+            InitialView::ReminderPicker(thread_id(store, account_id, "inbox", "Q4 roadmap review")?)
+        }
+        FixtureView::NoReplyYet => {
+            let due = seed_reminders(store, account_id, now)?;
+            InitialView::Thread(due)
+        }
+        FixtureView::Reminders => {
+            seed_reminders(store, account_id, now)?;
+            InitialView::Reminders
         }
         FixtureView::Reader => {
             InitialView::Thread(thread_id(store, account_id, "inbox", "Q4 roadmap review")?)
@@ -968,6 +990,35 @@ fn seed_snoozed(store: &LocalStore, account_id: i64, now: u64, conversations: bo
     )?;
     store.move_thread(elsewhere, snoozed)?;
     Ok(())
+}
+
+/// Sets two follow-up reminders: one that came due with no reply, whose
+/// conversation it returns, and one due at 08:00 in two days.
+fn seed_reminders(store: &LocalStore, account_id: i64, now: u64) -> Result<i64> {
+    let at = zmail_core::time::utc_timestamp;
+    let due = thread_id(
+        store,
+        account_id,
+        "inbox",
+        "Security review: attachment sandboxing",
+    )?;
+    store.thread_batch(|batch| {
+        batch.set_follow_up_reminder(due, &at(now - 2 * 86_400), &at(now))
+    })??;
+    // It fires only once the account has synced since it came due.
+    store.record_sync_success(account_id, "fixture", "fixture")?;
+    store.settle_follow_up_reminders(&at(now), Some(account_id))?;
+    let waiting = thread_id(
+        store,
+        account_id,
+        "inbox",
+        "Offsite agenda and travel details",
+    )?;
+    // `now` is 10:00 today.
+    store.thread_batch(|batch| {
+        batch.set_follow_up_reminder(waiting, &at(now + 2 * 86_400 - 2 * 3_600), &at(now))
+    })??;
+    Ok(due)
 }
 
 fn thread_id(store: &LocalStore, account_id: i64, role: &str, subject: &str) -> Result<i64> {
@@ -2182,6 +2233,9 @@ mod tests {
             "delete-for-good",
             "snooze-picker",
             "snoozed",
+            "reminder-picker",
+            "no-reply-yet",
+            "reminders",
             "search",
             "search-filters",
             "reader-safety-info",
@@ -2921,6 +2975,37 @@ mod tests {
         let (store, initial_view) = seeded(FixtureView::SnoozePicker)?;
         assert!(matches!(initial_view, InitialView::SnoozePicker(_)));
         assert!(store.snoozed_mailbox_id(account_id)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn reminders_has_one_come_due_and_one_waiting() -> Result<()> {
+        let (store, initial_view) = seeded(FixtureView::Reminders)?;
+        assert_eq!(initial_view, InitialView::Reminders);
+        let listed = store.list_selection_threads(
+            &zmail_core::MailboxSelection::Virtual(zmail_core::VirtualMailbox::Reminders),
+            0..10,
+        )?;
+        let ids = listed.iter().map(|thread| thread.id).collect::<Vec<_>>();
+        let states = store.follow_up_states(&ids)?;
+        assert_eq!(states.len(), 2);
+        assert_eq!(
+            states
+                .values()
+                .filter(|state| **state == zmail_core::follow_up::FollowUpState::NoReplyYet)
+                .count(),
+            1
+        );
+        let (store, initial_view) = seeded(FixtureView::NoReplyYet)?;
+        let InitialView::Thread(thread) = initial_view else {
+            panic!("no-reply-yet opens a conversation");
+        };
+        assert_eq!(
+            store.follow_up_states(&[thread])?.remove(&thread),
+            Some(zmail_core::follow_up::FollowUpState::NoReplyYet)
+        );
+        let (_, initial_view) = seeded(FixtureView::ReminderPicker)?;
+        assert!(matches!(initial_view, InitialView::ReminderPicker(_)));
         Ok(())
     }
 

@@ -132,6 +132,27 @@ impl MailActions {
         self.inner.unsnooze_threads(thread_ids, &mut emit(cx))
     }
 
+    /// Sets a follow-up reminder on the threads, due at `remind_at` (a
+    /// UTC timestamp) unless a reply arrives first.
+    pub(crate) fn remind_if_no_reply(
+        &mut self,
+        thread_ids: &[i64],
+        remind_at: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.inner
+            .remind_if_no_reply(thread_ids, remind_at, &mut emit(cx))
+    }
+
+    /// Cancels the threads' follow-up reminders.
+    pub(crate) fn cancel_reminders(
+        &mut self,
+        thread_ids: &[i64],
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.inner.cancel_reminders(thread_ids, &mut emit(cx))
+    }
+
     /// Why the threads cannot be snoozed now, if they cannot. Changes
     /// nothing.
     pub(crate) fn snooze_unavailable(

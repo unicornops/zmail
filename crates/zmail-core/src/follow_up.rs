@@ -54,8 +54,12 @@ impl FollowUpPreset {
     /// time zone: 08:00 that many days from today. `None` only when the
     /// calendar has no such time (clocks skip it).
     pub fn remind_at(self, now: &ZonedDateTime) -> Option<Stamp> {
-        let _ = (now, self.days(), REMINDER_HOUR);
-        None
+        let zone = now.time_zone();
+        Stamp::from(now)
+            .local_minute(zone)
+            .date
+            .checked_add_days(self.days())?
+            .at(REMINDER_HOUR, 0, zone)
     }
 }
 

@@ -1614,6 +1614,9 @@ impl SyncService {
         self.inner
             .store
             .record_sync_success(account_id, &detail, &checkpoint)?;
+        // With the account's mail just synced, a reply cancels a follow-up
+        // reminder and a due one with no reply fires (`snooze.rs`).
+        let _ = self.settle_follow_up_reminders(Some(account_id), &mut Vec::new());
         // A configured disk budget evicts the oldest hydrated bodies and
         // attachment blobs after each sync, so the local mirror never grows
         // past the budget; the run stays on the background runtime, off the

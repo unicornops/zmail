@@ -7,8 +7,8 @@ use zmail_core::{MailboxSummary, ThreadView, participants::sender_identity};
 
 use super::ReaderState;
 use crate::actions::{
-    Archive, Delete, Forward, Reply, ReplyAll, SaveAttachments, SaveMessageAttachments, Snooze,
-    ToggleFlag, ToggleRead,
+    Archive, Delete, Forward, RemindIfNoReply, Reply, ReplyAll, SaveAttachments,
+    SaveMessageAttachments, Snooze, ToggleFlag, ToggleRead,
 };
 use crate::components::IconButton;
 use crate::styles::UiColors;
@@ -90,6 +90,14 @@ fn reader_actions(thread: &ThreadView) -> [ActionGroup; 3] {
             ReaderAction::new("Delete", "trash-2", "secondary-backspace", Delete)
                 .keep_when_compact(),
             ReaderAction::new("Snooze", "clock", "secondary-shift-h", Snooze),
+            // No key by default (`ACTIONS_WITHOUT_KEYS`).
+            ReaderAction {
+                label: "Remind Me If No Reply".into(),
+                icon: "bell",
+                shortcut: None,
+                action: Box::new(RemindIfNoReply),
+                compact: false,
+            },
         ],
         mark,
     ]

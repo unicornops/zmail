@@ -53,7 +53,7 @@ use crate::styles::{
 };
 use crate::widgets::{empty_state, toolbar_button};
 
-use self::row::{MessageRow, RowAccount, row_content, row_shell, snoozed_row};
+use self::row::{MessageRow, RowAccount, follow_up_row, row_content, row_shell, snoozed_row};
 
 /// The key context the list sets.
 pub(crate) const KEY_CONTEXT: &str = "MessageList";
@@ -139,6 +139,16 @@ impl MessageListState {
                 mailbox.role == Some(MailboxRole::Snoozed)
                     || mailbox.selection
                         == MailboxSelection::Virtual(VirtualMailbox::Unified(MailboxRole::Snoozed))
+            })
+    }
+
+    /// Whether the list is the Reminders view (#138): its rows say when
+    /// each waiting reminder comes due, and its menus offer Cancel
+    /// Reminder.
+    pub(crate) fn shows_reminders(&self) -> bool {
+        self.mode == ListMode::Mail
+            && self.mailbox.as_ref().is_some_and(|mailbox| {
+                mailbox.selection == MailboxSelection::Virtual(VirtualMailbox::Reminders)
             })
     }
 
@@ -814,6 +824,13 @@ impl MessageListView {
             let ids = threads.iter().map(|thread| thread.id).collect::<Vec<_>>();
             self.store.snooze_wake_times(&ids).unwrap_or_default()
         });
+        // A conversation whose follow-up reminder came due says so; in the
+        // Reminders view a waiting one says when it comes due.
+        let follow_ups = {
+            let ids = threads.iter().map(|thread| thread.id).collect::<Vec<_>>();
+            self.store.follow_up_states(&ids).unwrap_or_default()
+        };
+        let in_reminders = self.state.shows_reminders();
         let density = self.density_tokens(cx);
         let own_addresses = self
             .state
@@ -849,6 +866,13 @@ impl MessageListView {
                 if let Some(wake) = wake_times.as_ref() {
                     snoozed_row(&mut row, wake.get(&thread_id), &now, self.hour_cycle);
                 }
+                follow_up_row(
+                    &mut row,
+                    follow_ups.get(&thread_id),
+                    in_reminders,
+                    &now,
+                    self.hour_cycle,
+                );
                 let row = self.hide_unless_selected(row, thread_id);
 
                 // The hovered row shows quick actions for that row; the

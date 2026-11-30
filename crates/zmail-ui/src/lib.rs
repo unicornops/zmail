@@ -706,6 +706,8 @@ struct WorkspaceView {
     /// or will be, for the sidebar (#138).
     auto_reply_notices: std::collections::HashMap<i64, String>,
     flagged_unread: usize,
+    /// The Reminders view's counts, for the sidebar.
+    reminder_counts: ThreadCounts,
     /// Collapsed accounts and folders in the sidebar (persisted).
     sidebar_tree: zmail_core::preferences::SidebarTree,
     selected_thread_id: Option<i64>,

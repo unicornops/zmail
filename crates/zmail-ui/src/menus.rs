@@ -29,13 +29,13 @@ use gpui::{
 use zmail_core::APP_NAME;
 
 use crate::actions::{
-    AddAccount, AddAttachment, Archive, Delete, DiscardDraft, FocusSearch, Forward, GoBack, Hide,
-    HideOthers, InsertTemplate, Minimize, NewMessage, OpenSettings, Quit, Reply, ReplyAll,
-    RetryOutbox, SaveAsTemplate, SaveAttachments, SaveDraft, SearchAllAccounts, SearchInAccount,
-    SearchInFolder, Send, SendLater, ShowAll, ShowBcc, ShowCc, ShowDrafts, ShowKeyboardShortcuts,
-    ShowMail, ShowOutbox, Snooze, SyncAccount, SyncAll, ToggleCommandPalette, ToggleDensity,
-    ToggleFlag, TogglePrivacyMode, ToggleRead, ToggleSidebar, ToggleTheme, Undo, Unsnooze,
-    Unsubscribe, Zoom,
+    AddAccount, AddAttachment, Archive, CancelReminder, Delete, DiscardDraft, FocusSearch, Forward,
+    GoBack, Hide, HideOthers, InsertTemplate, Minimize, NewMessage, OpenSettings, Quit,
+    RemindIfNoReply, Reply, ReplyAll, RetryOutbox, SaveAsTemplate, SaveAttachments, SaveDraft,
+    SearchAllAccounts, SearchInAccount, SearchInFolder, Send, SendLater, ShowAll, ShowBcc, ShowCc,
+    ShowDrafts, ShowKeyboardShortcuts, ShowMail, ShowOutbox, Snooze, SyncAccount, SyncAll,
+    ToggleCommandPalette, ToggleDensity, ToggleFlag, TogglePrivacyMode, ToggleRead, ToggleSidebar,
+    ToggleTheme, Undo, Unsnooze, Unsubscribe, Zoom,
 };
 use crate::components::text_input;
 use crate::styles::{MenuPlacement, Platform, PlatformStyle};
@@ -307,6 +307,8 @@ impl MenuModel {
                 command("Delete", Delete),
                 command("Snooze…", Snooze),
                 command("Unsnooze", Unsnooze),
+                command("Remind Me If No Reply…", RemindIfNoReply),
+                command("Cancel Reminder", CancelReminder),
                 MenuModelItem::Separator,
                 command("Flag / Unflag", ToggleFlag),
                 command("Mark Read / Unread", ToggleRead),

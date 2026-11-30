@@ -162,6 +162,11 @@ pub(crate) fn entries(
         "flag",
         all_accounts(),
     ));
+    entries.push(virtual_entry(
+        VirtualMailbox::Reminders,
+        "bell",
+        all_accounts(),
+    ));
     // With one account its own Snoozed folder is the same list.
     if several
         && mailboxes
@@ -835,6 +840,7 @@ mod tests {
             labels(&one),
             [
                 "Go to Flagged",
+                "Go to Reminders",
                 "Go to Inbox",
                 "Go to Archive",
                 "Go to Website (Projects)",
@@ -854,6 +860,7 @@ mod tests {
             [
                 "Go to Unified Inbox",
                 "Go to Flagged (All accounts)",
+                "Go to Reminders (All accounts)",
                 "Go to Sent (All accounts)",
                 "Go to Inbox (Work)",
                 "Go to Archive (Work)",

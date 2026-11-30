@@ -226,6 +226,7 @@ impl WorkspaceView {
             virtual_mailbox: None,
             virtual_counts: Default::default(),
             flagged_unread: 0,
+            reminder_counts: Default::default(),
             auto_reply_notices: Default::default(),
             sidebar_tree: Default::default(),
             selected_thread_id: None,
@@ -504,7 +505,20 @@ impl WorkspaceView {
             InitialView::Snoozed => {
                 view.select_virtual_mailbox(VirtualMailbox::Unified(MailboxRole::Snoozed), cx);
             }
-            InitialView::ReminderPicker(_) | InitialView::Reminders => {}
+            InitialView::ReminderPicker(thread_id) => {
+                if let Ok(Some(thread)) = view.store.thread_view(thread_id) {
+                    view.select_mailbox(thread.mailbox_id, cx);
+                    view.show_thread(thread_id, thread.mailbox_id, cx);
+                    view.refresh_from_store(cx);
+                    // Once the main window is up.
+                    cx.defer_in(window, |view, window, cx| {
+                        view.remind_if_no_reply(&crate::actions::RemindIfNoReply, window, cx);
+                    });
+                }
+            }
+            InitialView::Reminders => {
+                view.select_virtual_mailbox(VirtualMailbox::Reminders, cx);
+            }
             InitialView::DeleteForGood(thread_id) => {
                 if let Ok(Some(thread)) = view.store.thread_view(thread_id) {
                     view.select_mailbox(thread.mailbox_id, cx);
@@ -638,6 +652,7 @@ impl WorkspaceView {
                 ListMode::Search => SidebarHighlight::None,
             },
             flagged_unread: self.flagged_unread,
+            reminders: self.reminder_counts,
             draft_count: self.drafts.len(),
             outbox: OutboxStatus {
                 waiting: self.outbox_jobs.len(),
@@ -717,6 +732,15 @@ impl WorkspaceView {
             remote_content_messages: self.remote_content_messages.clone(),
             download_failed: self.body_download_failed.is_some()
                 && self.body_download_failed == self.selected_thread_id,
+            follow_up: self
+                .selected_thread_id
+                .filter(|_| selected_count <= 1)
+                .and_then(|thread_id| {
+                    self.store
+                        .follow_up_states(&[thread_id])
+                        .ok()
+                        .and_then(|mut states| states.remove(&thread_id))
+                }),
         };
         self.reader
             .update(cx, |reader, cx| reader.set_state(reader_state, cx));
@@ -849,6 +873,10 @@ impl WorkspaceView {
             .store
             .selection_counts(&MailboxSelection::Virtual(VirtualMailbox::Flagged))
             .map(|counts| counts.unread_threads)
+            .unwrap_or_default();
+        self.reminder_counts = self
+            .store
+            .selection_counts(&MailboxSelection::Virtual(VirtualMailbox::Reminders))
             .unwrap_or_default();
         // Re-run the shown search so read state, flags and moves made since
         // it ran show up in the results.
@@ -3904,6 +3932,8 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::archive))
             .on_action(cx.listener(Self::snooze))
             .on_action(cx.listener(Self::unsnooze))
+            .on_action(cx.listener(Self::remind_if_no_reply))
+            .on_action(cx.listener(Self::cancel_reminder))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::toggle_flag))
             .on_action(cx.listener(Self::toggle_read))
@@ -3993,6 +4023,7 @@ impl Render for WorkspaceView {
             .children(self.render_keyboard_shortcuts(cx))
             .children(self.render_delete_confirm(cx))
             .children(self.render_snooze_dialog(cx))
+            .children(self.render_follow_up_dialog(cx))
             .child(self.toasts.clone());
         // The Linux client-side decoration frame (nothing elsewhere); it
         // also paints the window background.

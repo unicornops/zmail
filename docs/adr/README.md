@@ -14,4 +14,4 @@ Each architecture decision record (ADR) explains one decision about how Zmail is
 | [0008](./0008-own-jmap-client-library.md) | Zmail's own JMAP client library | Accepted |
 | [0009](./0009-one-tls-trust-policy.md) | One TLS trust policy for mail connections | Accepted |
 | [0010](./0010-privacy-mode.md) | Privacy mode | Proposed |
-| [0011](./0011-snooze.md) | Snooze: a Snoozed folder on the server, the wake time on the device | Proposed |
+| [0011](./0011-snooze.md) | Snooze: a Snoozed folder on the server, the wake time on the device; follow-up reminders on the device too | Proposed |

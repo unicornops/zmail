@@ -320,7 +320,7 @@ fn snoozed_threads(
 /// Marks the conversation's newest message unread, then moves it to
 /// `inbox`. The read change is queued first, where the server has the
 /// message now; the move is queued after it.
-fn wake_thread(transaction: &Transaction<'_>, thread_id: i64, inbox: i64) -> Result<()> {
+pub(crate) fn wake_thread(transaction: &Transaction<'_>, thread_id: i64, inbox: i64) -> Result<()> {
     if let Some(state) = thread_state(transaction, thread_id)?
         && let Some(newest) = state.messages.last()
         && newest.is_read

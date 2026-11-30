@@ -9,10 +9,10 @@ use zmail_core::{
 use crate::{FiredReminder, LocalStore};
 
 /// When the user sets the reminder.
-const SET_AT: &str = "2026-12-01T09:00:00Z";
+const SET_AT: &str = "2025-12-01T09:00:00Z";
 /// When it comes due.
-const DUE: &str = "2026-12-03T08:00:00Z";
-const BEFORE_DUE: &str = "2026-12-03T07:59:59Z";
+const DUE: &str = "2025-12-03T08:00:00Z";
+const BEFORE_DUE: &str = "2025-12-03T07:59:59Z";
 
 const ME: &str = "Operations Desk <ops1@zmail.dev>";
 const MY_ALIAS: &str = "alerts1@zmail.dev";
@@ -55,8 +55,8 @@ fn conversation(name: &'static str, folder: &'static str, messages: &[Message]) 
 /// Sent copy of the answer is a conversation of its own in Sent.
 fn answered(folder: &'static str) -> Vec<Conversation> {
     vec![
-        conversation("a", folder, &[message(KAI, "2026-11-30T10:00:00Z")]),
-        conversation("a", "Sent", &[message(ME, "2026-12-01T08:55:00Z")]),
+        conversation("a", folder, &[message(KAI, "2025-11-30T10:00:00Z")]),
+        conversation("a", "Sent", &[message(ME, "2025-12-01T08:55:00Z")]),
     ]
 }
 
@@ -275,7 +275,7 @@ fn a_reply_cancels_the_reminder_without_a_word_even_before_it_is_due() {
     let mut replied = answered("Inbox");
     replied[0]
         .messages
-        .push(message(KAI, "2026-12-02T14:00:00Z"));
+        .push(message(KAI, "2025-12-02T14:00:00Z"));
     fixture.synced(&replied);
 
     let settled = fixture
@@ -305,7 +305,7 @@ fn the_users_own_messages_and_mail_from_before_it_was_set_are_not_replies() {
     let mut nudged = answered("Inbox");
     nudged[1]
         .messages
-        .push(message(MY_ALIAS, "2026-12-02T09:00:00Z"));
+        .push(message(MY_ALIAS, "2025-12-02T09:00:00Z"));
     fixture.synced(&nudged);
 
     let settled = fixture
@@ -327,7 +327,7 @@ fn a_reply_already_on_the_server_when_it_was_set_cancels_it_once_it_syncs() {
     let mut replied = answered("Inbox");
     replied[0]
         .messages
-        .push(message(KAI, "2026-12-01T08:58:00Z"));
+        .push(message(KAI, "2025-12-01T08:58:00Z"));
     fixture.synced(&replied);
 
     let settled = fixture
@@ -446,7 +446,7 @@ fn a_conversation_only_in_sent_is_left_where_it_is_with_its_marker() {
     let only_sent = [conversation(
         "a",
         "Sent",
-        &[message(ME, "2026-12-01T08:55:00Z")],
+        &[message(ME, "2025-12-01T08:55:00Z")],
     )];
     let fixture = Fixture::new(&only_sent);
     let sent = fixture.thread("a", "Sent");
@@ -484,11 +484,11 @@ fn a_reply_after_it_fired_clears_the_marker() {
     let mut replied = answered("Inbox");
     replied[0]
         .messages
-        .push(message(KAI, "2026-12-04T10:00:00Z"));
+        .push(message(KAI, "2025-12-04T10:00:00Z"));
     fixture.synced(&replied);
     let settled = fixture
         .store
-        .settle_follow_up_reminders("2026-12-04T11:00:00Z", None)
+        .settle_follow_up_reminders("2025-12-04T11:00:00Z", None)
         .expect("settles");
 
     assert_eq!(settled.cancelled, 1);
@@ -503,7 +503,7 @@ fn a_conversation_thrown_away_forgets_its_reminder_when_it_comes_due() {
     fixture.synced(&[conversation(
         "a",
         "Trash",
-        &[message(KAI, "2026-11-30T10:00:00Z")],
+        &[message(KAI, "2025-11-30T10:00:00Z")],
     )]);
 
     let settled = fixture
@@ -529,7 +529,7 @@ fn cancelling_and_restoring_a_reminder() {
         .expect("has one");
     assert_eq!(stored.remind_at, DUE);
     assert_eq!(stored.set_at, SET_AT);
-    assert_eq!(stored.since, "2026-12-01T08:55:00Z", "the newest message");
+    assert_eq!(stored.since, "2025-12-01T08:55:00Z", "the newest message");
     assert_eq!(stored.fired_at, None);
 
     fixture
@@ -560,12 +560,12 @@ fn the_reminders_view_lists_each_conversation_once_preferring_its_inbox_copy() {
     conversations.push(conversation(
         "b",
         "Sent",
-        &[message(ME, "2026-12-01T08:00:00Z")],
+        &[message(ME, "2025-12-01T08:00:00Z")],
     ));
     conversations.push(conversation(
         "c",
         "Inbox",
-        &[message(KAI, "2026-12-01T07:00:00Z")],
+        &[message(KAI, "2025-12-01T07:00:00Z")],
     ));
     let fixture = Fixture::new(&conversations);
     fixture.remind(fixture.thread("a", "Sent")).expect("sets a");

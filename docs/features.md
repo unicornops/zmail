@@ -11,6 +11,7 @@ What is built so far (Zmail is beta, so expect gaps and rough edges):
 - SQLite-backed local mirror, encrypted at rest with SQLCipher ([ADR 0005](./adr/0005-store-encryption.md)), with migrations, paging, and persisted sync state
 - local mailbox operations for read or unread, flag, move, archive, delete, and full-text search
 - snooze for IMAP and JMAP accounts, in the desktop app and the terminal UI: a conversation waits in the account's Snoozed folder on the server until a time you pick, then comes back to the Inbox, unread ([Snooze](#snooze), [ADR 0011](./adr/0011-snooze.md))
+- follow-up reminders in the desktop app: "remind me if no reply" brings a conversation back to the Inbox, unread and marked No reply yet, if nobody has answered by a time you pick ([Follow-up reminders](#follow-up-reminders))
 - real IMAP and JMAP account sync behind a dedicated Tokio background runtime
 - mail watchers (IMAP IDLE and NOTIFY, JMAP push, Proton's event stream) that reconnect and catch up at once after the machine sleeps or the network comes back: a clock watchdog notices a sleep within about 5 s on every platform, on Linux Zmail also listens for the resume and network-up signals of systemd-logind and NetworkManager, and on macOS and Windows the desktop app reacts to the system's wake notification ([Platform notes](./install.md#platform-notes))
 - account setup in the app itself (first-run onboarding, then the Add Account window), with provider presets (Gmail, Microsoft 365), background access-token refresh, and XOAUTH2 for IMAP sync, SMTP submission, and JMAP bearer authentication
@@ -75,6 +76,17 @@ Snooze hides a conversation until a time you pick, then puts it back in the Inbo
 - The time a conversation comes back is kept on this device only. Zmail wakes it while it runs, at the start of each sync and within a minute of its time (at once after the computer wakes from sleep), or when it next starts. On another device the conversation shows in the Snoozed view with "Other device" where the time would be, and waits there until the device that snoozed it wakes it, or you unsnooze it.
 - The terminal UI snoozes too: `B` offers the same times, and its Snoozed folder and view say when each conversation comes back ([Snoozing in the terminal UI](./tui.md#snoozing)). Whichever of the two holds the sync lock wakes snoozed conversations.
 - Not yet: Proton Mail accounts ("Snooze isn't available for Proton Mail accounts yet.").
+
+## Follow-up reminders
+
+A follow-up reminder brings a conversation back if nobody answers it ([ADR 0011](./adr/0011-snooze.md#follow-up-reminders)):
+
+- **Remind Me If No Reply…** is in the conversation's action bar, the list's right-click menu, the Message menu and the command palette. It has no key of its own. It offers In 2 days and In a week (08:00 that day), each with its time, or a date and time you type, as Snooze… does. The conversation stays where it is, and Undo takes the reminder off.
+- A **reply** is a message in the conversation, in any folder but Junk and Drafts, from an address that isn't one of the account's own, newer than the newest message the conversation had when you set the reminder. A reply cancels the reminder without a word, even one that was already on the server but hadn't synced yet.
+- When the time comes with no reply, the conversation comes back: its Inbox copy is marked unread, or an archived conversation moves back to the Inbox, unread, as a snoozed one wakes. A conversation that is only in Sent (or another folder) stays where it is. Either way its rows say **No reply yet**, and so does a banner over it in the reader, until a reply arrives or you dismiss it. The conversation keeps its place by date in the list; it does not jump to the top.
+- Zmail checks for a reply before it reminds you: a reminder that is due waits until the account has synced since its time, so it fires within a minute of its time while Zmail runs and is online, or after the first sync when Zmail next starts.
+- The **Reminders** view in the sidebar (while there are any) lists every conversation with a reminder in every account, waiting ones with the time they come due. **Cancel Reminder** (the right-click menu, the Message menu, the palette, and the reader's banner, where it says Dismiss once one came due) takes a reminder off.
+- Reminders are kept on this device only, like a snooze's time: another device knows nothing of them. They work for IMAP, JMAP and Proton Mail accounts. The terminal UI has no reminders yet.
 
 ## Privacy mode
 

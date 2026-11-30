@@ -1,6 +1,8 @@
 //! The reader's banners on each message: the sender-safety banner and the
-//! remote-content notice; and, over a conversation whose message bodies
-//! could not be downloaded, one that says so with Retry.
+//! remote-content notice; over a conversation whose message bodies
+//! could not be downloaded, one that says so with Retry; and over a
+//! conversation with a follow-up reminder (#138), when it comes due or
+//! that no reply came, with Cancel Reminder or Dismiss.
 //!
 //! Remote content (ADR 0006, Rob's decision) is blocked by default. A
 //! message that references any shows a neutral notice with "Load remote
@@ -44,15 +46,21 @@
 //! banners do not show; Caution and Danger always do.
 
 use gpui::{AnyElement, IntoElement, SharedString, div, prelude::*};
-use zmail_core::{ThreadMessage, participants::sender_identity, preferences::SenderWarnings};
+use zmail_core::{
+    ThreadMessage,
+    follow_up::{FollowUpState, NO_REPLY_YET},
+    participants::sender_identity,
+    preferences::SenderWarnings,
+    time::{HourCycle, format_wake_time, parse_timestamp},
+};
 use zmail_security::{
     sender_safety::SafetyTier,
     sender_warning::{sender_confirmed, sender_is_suspect, sender_warning},
 };
 
 use crate::actions::{
-    AlwaysLoadRemoteContent, BlockRemoteContent, DismissSenderWarning, LoadRemoteContent,
-    RetryDownload,
+    AlwaysLoadRemoteContent, BlockRemoteContent, CancelReminder, DismissSenderWarning,
+    LoadRemoteContent, RetryDownload,
 };
 use crate::components::{Banner, BannerTone, Button, ButtonSize};
 
@@ -99,6 +107,61 @@ pub(crate) fn download_failed_banner(thread_id: i64) -> Banner {
                     }),
             ),
     )
+}
+
+/// What the follow-up banner says (#138): its title, its sentence and
+/// its button.
+pub(crate) fn follow_up_wording(
+    follow_up: &FollowUpState,
+    now: &zmail_core::time::ZonedDateTime,
+    hour_cycle: HourCycle,
+) -> (&'static str, String, &'static str) {
+    match follow_up {
+        FollowUpState::NoReplyYet => (
+            NO_REPLY_YET,
+            "You asked to be reminded if nobody answered.".to_owned(),
+            "Dismiss",
+        ),
+        FollowUpState::Waiting { remind_at } => (
+            "Reminder set",
+            match parse_timestamp(remind_at) {
+                Some(at) => format!(
+                    "If nobody replies, it comes back to the Inbox {}.",
+                    in_sentence(&format_wake_time(at, now, hour_cycle))
+                ),
+                None => "If nobody replies, it comes back to the Inbox.".to_owned(),
+            },
+            "Cancel Reminder",
+        ),
+    }
+}
+
+/// "Tomorrow, 08:00" as it reads inside a sentence: "tomorrow, 08:00";
+/// a weekday keeps its capital.
+fn in_sentence(text: &str) -> String {
+    match text.split_once(',') {
+        Some((day @ ("Today" | "Tomorrow"), rest)) => format!("{},{rest}", day.to_lowercase()),
+        _ => format!("on {text}"),
+    }
+}
+
+/// The banner over a conversation with a follow-up reminder.
+pub(crate) fn follow_up_banner(follow_up: &FollowUpState, hour_cycle: HourCycle) -> Banner {
+    let (title, sentence, button) =
+        follow_up_wording(follow_up, &zmail_core::time::now(), hour_cycle);
+    Banner::new("follow-up", sentence)
+        .tone(BannerTone::Info)
+        .title(title)
+        .action(
+            div().debug_selector(|| "reader-follow-up".into()).child(
+                Button::new("reader-follow-up", button)
+                    .icon("bell")
+                    .size(ButtonSize::Small)
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(CancelReminder), cx);
+                    }),
+            ),
+        )
 }
 
 /// What a message's remote content is allowed to do, as its banner says.
@@ -267,4 +330,48 @@ fn sender_safety_banner(message: &ThreadMessage, level: SenderWarnings) -> Optio
         banner = banner.detail(label, value);
     }
     Some(banner)
+}
+
+#[cfg(test)]
+mod tests {
+    use zmail_core::{
+        follow_up::FollowUpState,
+        time::{HourCycle, clock_at},
+    };
+
+    use super::follow_up_wording;
+
+    #[test]
+    fn the_follow_up_banner_says_when_or_that_no_reply_came() {
+        let now = clock_at("2026-12-02T09:00:00+00:00").expect("a time");
+        let waiting = |remind_at: &str| {
+            follow_up_wording(
+                &FollowUpState::Waiting {
+                    remind_at: remind_at.to_owned(),
+                },
+                &now,
+                HourCycle::H24,
+            )
+        };
+        assert_eq!(
+            waiting("2026-12-03T08:00:00Z"),
+            (
+                "Reminder set",
+                "If nobody replies, it comes back to the Inbox tomorrow, 08:00.".to_owned(),
+                "Cancel Reminder"
+            )
+        );
+        assert_eq!(
+            waiting("2026-12-04T08:00:00Z").1,
+            "If nobody replies, it comes back to the Inbox on Fri, 08:00."
+        );
+        assert_eq!(
+            follow_up_wording(&FollowUpState::NoReplyYet, &now, HourCycle::H24),
+            (
+                "No reply yet",
+                "You asked to be reminded if nobody answered.".to_owned(),
+                "Dismiss"
+            )
+        );
+    }
 }
