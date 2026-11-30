@@ -17,7 +17,9 @@
 //! delta instead, so each listed message lands where Proton has it. Each step stores its
 //! checkpoint, so a failure resumes where it stopped, and the next sync is
 //! scheduled [`BACKFILL_PAUSE`] later until the history is complete;
-//! write-back, sending and events run between the stretches.
+//! write-back, sending and events run between the stretches. A sync that
+//! stops at its event limit with events still waiting has the next start
+//! as soon as it ends (#641).
 
 use std::time::Duration;
 
@@ -283,6 +285,17 @@ impl SyncService {
                     service.request_sync(account_id);
                 });
             }
+        }
+        // A label whose mail could not be listed is said once, by the sync
+        // that read its event; the sync itself carried on (#641).
+        if let Some(warning) = update.warning() {
+            detail = format!("{}. {warning}", detail.trim_end_matches('.'));
+        }
+        // Events still waiting past this sync's limit are read by the next
+        // sync straight away, not at the next event poll 20 to 40 s later
+        // (#641). Asked while this sync runs, it starts as this one ends.
+        if update.events_pending() {
+            self.request_sync(account_id);
         }
         // A refresh token the keychain refused is said in the account's
         // status, so the user knows why the next start would ask to sign

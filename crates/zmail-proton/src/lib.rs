@@ -66,6 +66,12 @@ pub enum MirrorUpdate {
         checkpoint: String,
         /// The status detail.
         detail: String,
+        /// A warning for the account's report: mailboxes added without
+        /// the mail already in them, as it could not be listed.
+        warning: Option<String>,
+        /// Events are still waiting after the ones read: sync again
+        /// straight away.
+        events_pending: bool,
     },
     /// The events since the checkpoint changed nothing Zmail mirrors: only
     /// the checkpoint moves.
@@ -74,6 +80,9 @@ pub enum MirrorUpdate {
         checkpoint: String,
         /// The status detail.
         detail: String,
+        /// Events are still waiting after the ones read: sync again
+        /// straight away.
+        events_pending: bool,
     },
 }
 
@@ -91,6 +100,27 @@ impl MirrorUpdate {
         match self {
             Self::Replace(snapshot) => &snapshot.detail,
             Self::Apply { detail, .. } | Self::Unchanged { detail, .. } => detail,
+        }
+    }
+
+    /// A warning to add to the account's report, said once: by the sync
+    /// that read the events behind it.
+    pub fn warning(&self) -> Option<&str> {
+        match self {
+            Self::Apply { warning, .. } => warning.as_deref(),
+            Self::Replace(_) | Self::Unchanged { .. } => None,
+        }
+    }
+
+    /// Whether the sync stopped at its event limit with events still
+    /// waiting, so the next should start straight away rather than at the
+    /// next event poll.
+    pub fn events_pending(&self) -> bool {
+        match self {
+            Self::Apply { events_pending, .. } | Self::Unchanged { events_pending, .. } => {
+                *events_pending
+            }
+            Self::Replace(_) => false,
         }
     }
 }
@@ -184,10 +214,18 @@ pub async fn discover_and_sync(
                 created: applied.created,
                 checkpoint,
                 detail: applied.summary.detail(),
+                warning: applied.warning,
+                events_pending: applied.backlog,
+            },
+            None if applied.backlog => MirrorUpdate::Unchanged {
+                checkpoint,
+                detail: "Proton account: reading more changes".to_owned(),
+                events_pending: true,
             },
             None => MirrorUpdate::Unchanged {
                 checkpoint,
                 detail: "Proton account up to date".to_owned(),
+                events_pending: false,
             },
         });
     }
@@ -307,6 +345,8 @@ async fn relist(
         created: Vec::new(),
         checkpoint: checkpoint.to_json(),
         detail,
+        warning: None,
+        events_pending: false,
     })
 }
 

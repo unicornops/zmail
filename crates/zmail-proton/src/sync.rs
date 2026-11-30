@@ -12,6 +12,8 @@
 // so a first sync shows the newest mail and the rest arrives in chunks.
 // Modified on 2026-11-27 (#462): listing a label's mail stops at
 // `MAX_LABEL_MESSAGES` instead of following the server without end.
+// Modified on 2026-11-30 (#641): a label over that limit is a typed error,
+// `LabelTooLarge`, so the events can carry on without its mail.
 
 //! Read sync: labels to mailboxes and message metadata into the store.
 //!
@@ -32,7 +34,7 @@ use std::{
     future::Future,
 };
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use zmail_core::{MailboxSnapshot, MessageHeaders, MessageSnapshot, ThreadSnapshot};
 use zmail_proton_api::{Client, EmailAddress, Label, LabelType, MessageFilter, MessageMetadata};
 
@@ -51,10 +53,29 @@ pub(crate) const FIRST_SYNC_PAGES: usize = 4;
 pub(crate) const BACKFILL_PAGES_PER_RUN: usize = 8;
 
 /// The most messages listing a label's mail reads (5 million, as
-/// [`zmail_proton_api::MAX_PAGED_ITEMS`]): a label with more fails the
-/// sync rather than keep the listing going for as long as the server
-/// answers.
+/// [`zmail_proton_api::MAX_PAGED_ITEMS`]), rather than keep the listing
+/// going for as long as the server answers. A label with more is
+/// [`LabelTooLarge`]: its mailbox is added without the mail already in it.
 pub(crate) const MAX_LABEL_MESSAGES: usize = zmail_proton_api::MAX_PAGED_ITEMS;
+
+/// A label holds more messages than Zmail lists ([`MAX_LABEL_MESSAGES`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LabelTooLarge {
+    /// The most messages Zmail lists for a label.
+    pub(crate) limit: usize,
+}
+
+impl std::fmt::Display for LabelTooLarge {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "the Proton label holds more than {} messages, more than Zmail lists",
+            self.limit
+        )
+    }
+}
+
+impl std::error::Error for LabelTooLarge {}
 
 /// Every label type Bridge mirrors.
 pub(crate) const LABEL_TYPES: [LabelType; 3] =
@@ -121,11 +142,12 @@ pub(crate) async fn fetch_metadata_pages(
 
 /// Lists the metadata of every message with the label, newest first: the
 /// mail of a mailbox a label change adds. A label of more than
-/// [`MAX_LABEL_MESSAGES`] messages is an error.
+/// `max_messages` ([`MAX_LABEL_MESSAGES`]) messages is [`LabelTooLarge`].
 pub(crate) async fn fetch_label_messages(
     client: &Client,
     label_id: &str,
     page_size: usize,
+    max_messages: usize,
 ) -> Result<Vec<MessageMetadata>> {
     list_label(
         |mut filter| async move {
@@ -136,7 +158,7 @@ pub(crate) async fn fetch_label_messages(
                 .map_err(anyhow::Error::from)
         },
         page_size,
-        MAX_LABEL_MESSAGES,
+        max_messages,
     )
     .await
 }
@@ -157,7 +179,10 @@ where
     let pages = max_messages.div_ceil(page_size.saturating_sub(1).max(1)) + 1;
     let listed = list_pages(fetch, "", pages, &|_| {}).await?;
     if listed.next_end_id.is_some() || listed.messages.len() > max_messages {
-        bail!("the Proton label holds more than {max_messages} messages, more than Zmail lists");
+        return Err(LabelTooLarge {
+            limit: max_messages,
+        }
+        .into());
     }
     Ok(listed.messages)
 }
@@ -599,6 +624,11 @@ mod tests {
             .await
             .expect_err("12 do not fit 11");
         assert!(error.to_string().contains("more than 11"), "{error:#}");
+        assert_eq!(
+            error.downcast_ref::<LabelTooLarge>(),
+            Some(&LabelTooLarge { limit: 11 }),
+            "the events tell it from a failed request (#641)"
+        );
 
         // A server whose pages never run out: new IDs on every page.
         let pages = std::sync::Mutex::new(0usize);

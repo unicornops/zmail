@@ -21,7 +21,9 @@
 // label map, so they no longer resync; only a refresh does. Modified on
 // 2026-11-27 (#462): one sync reads at most `MAX_EVENTS_PER_RUN` events and
 // the next carries on from there, where Bridge follows `More` for as long
-// as the server sets it.
+// as the server sets it. Modified on 2026-11-30 (#641): the next sync
+// starts straight away while events wait, and a label whose mail cannot be
+// listed is added without it, with a warning, instead of failing the sync.
 
 //! Incremental sync from the account's event stream.
 
@@ -32,7 +34,10 @@ use std::{
 
 use anyhow::Result;
 use rand::RngExt;
-use zmail_core::{MailDelta, MailboxRename, text::count_noun};
+use zmail_core::{
+    MailDelta, MailboxRename,
+    text::{count_noun, thousands},
+};
 use zmail_proton_api::{Client, Event, EventAction, Label, MessageEvent, MessageMetadata};
 
 use crate::{
@@ -48,8 +53,9 @@ pub const EVENT_JITTER: Duration = Duration::from_secs(20);
 
 /// The most events one sync reads before it applies them and saves its
 /// place: 20 calls of up to `MAX_COLLECTED_EVENTS` (50). While the server
-/// still has more, the next event poll (20 to 40 s later) finds them and
-/// syncs again, so a long backlog arrives in stretches of 1,000.
+/// still has more ([`AppliedEvents::backlog`]), the next sync starts
+/// straight away, so a long backlog arrives in stretches of 1,000 with each
+/// stretch written before the next is read.
 pub(crate) const MAX_EVENTS_PER_RUN: usize = 1_000;
 
 /// The wait before the next event poll: the period plus a random jitter,
@@ -94,6 +100,12 @@ pub(crate) struct AppliedEvents {
     pub(crate) labels: Option<BTreeMap<String, String>>,
     /// What changed, for the status line.
     pub(crate) summary: ChangeSummary,
+    /// The server still has events after these: the sync stopped at
+    /// [`MAX_EVENTS_PER_RUN`].
+    pub(crate) backlog: bool,
+    /// What to tell the user about the labels whose mail could not be
+    /// listed ([`unlisted_labels_warning`]).
+    pub(crate) warning: Option<String>,
 }
 
 /// What a batch of events changed, for the status line.
@@ -163,6 +175,12 @@ impl ChangeSummary {
 /// At most [`MAX_EVENTS_PER_RUN`] events are read; the returned event ID
 /// is the last one read, so the next sync carries on after it.
 ///
+/// A new mailbox whose mail cannot be listed (more than
+/// [`sync::MAX_LABEL_MESSAGES`] messages, or a list Proton still calls
+/// stale after the retries) is added without that mail, and the outcome
+/// carries one warning naming it. Failing instead would fail every later
+/// sync too, as each would read the same events again.
+///
 /// While older mail is still being fetched the mirror holds only part of
 /// the history; an event for a message not listed yet places it now, and
 /// the backfill listing it later finds it already there.
@@ -172,18 +190,40 @@ pub(crate) async fn apply_events(
     stored: &HashSet<String>,
     page_size: usize,
 ) -> Result<EventsOutcome> {
+    apply_events_within(
+        client,
+        checkpoint,
+        stored,
+        page_size,
+        sync::MAX_LABEL_MESSAGES,
+    )
+    .await
+}
+
+/// [`apply_events`], listing at most `max_label_messages` messages for a
+/// new mailbox.
+async fn apply_events_within(
+    client: &Client,
+    checkpoint: &ProtonCheckpoint,
+    stored: &HashSet<String>,
+    page_size: usize,
+    max_label_messages: usize,
+) -> Result<EventsOutcome> {
     let mut events = Vec::new();
     let mut from = checkpoint.event_id.clone();
-    loop {
+    let backlog = loop {
         let (batch, more) = client.get_events(&from).await?;
         if let Some(last) = batch.last() {
             from = last.event_id.clone();
         }
         events.extend(batch);
-        if !more || events.len() >= MAX_EVENTS_PER_RUN {
-            break;
+        if !more {
+            break false;
         }
-    }
+        if events.len() >= MAX_EVENTS_PER_RUN {
+            break true;
+        }
+    };
     if events.iter().any(Event::needs_mail_refresh) {
         return Ok(EventsOutcome::Refresh);
     }
@@ -200,6 +240,8 @@ pub(crate) async fn apply_events(
             created: Vec::new(),
             labels: None,
             summary: ChangeSummary::default(),
+            backlog,
+            warning: None,
         })));
     }
 
@@ -220,8 +262,21 @@ pub(crate) async fn apply_events(
         MailboxChanges::default()
     };
     let mut listed = Vec::new();
+    let mut unlisted = Vec::new();
     for label_id in &structure.added {
-        listed.extend(sync::fetch_label_messages(client, label_id, page_size).await?);
+        match sync::fetch_label_messages(client, label_id, page_size, max_label_messages).await {
+            Ok(messages) => listed.extend(messages),
+            Err(error) => {
+                let Some(reason) = unlisted_reason(&error) else {
+                    return Err(error);
+                };
+                let name = label_names
+                    .get(label_id)
+                    .cloned()
+                    .unwrap_or_else(|| label_id.clone());
+                unlisted.push((name, reason));
+            }
+        }
     }
     let (mut delta, created) = message_delta(
         &labels,
@@ -261,7 +316,53 @@ pub(crate) async fn apply_events(
         created,
         labels,
         summary,
+        backlog,
+        warning: unlisted_labels_warning(&unlisted),
     })))
+}
+
+/// Why the mail already in a new mailbox's label could not be listed, when
+/// listing it again would fail the same way: more messages than Zmail
+/// lists, or a list Proton still called stale after the retries. `None`
+/// for any other failure (a dropped connection, say), which fails the sync
+/// so the next one tries again.
+fn unlisted_reason(error: &anyhow::Error) -> Option<String> {
+    if let Some(too_large) = error.downcast_ref::<sync::LabelTooLarge>() {
+        return Some(format!(
+            "it holds more than {} messages",
+            thousands(too_large.limit)
+        ));
+    }
+    match error.downcast_ref::<zmail_proton_api::Error>() {
+        Some(zmail_proton_api::Error::StillStale { .. }) => {
+            Some("Proton's list of it stayed out of date".to_owned())
+        }
+        _ => None,
+    }
+}
+
+/// The one warning for the account about the new mailboxes whose mail
+/// could not be listed (mailbox name and reason): they show only the mail
+/// that arrives in them or changes from now on. `None` when there are
+/// none.
+fn unlisted_labels_warning(unlisted: &[(String, String)]) -> Option<String> {
+    if unlisted.is_empty() {
+        return None;
+    }
+    let named: Vec<String> = unlisted
+        .iter()
+        .map(|(name, reason)| format!("{name} ({reason})"))
+        .collect();
+    let (them, those) = if unlisted.len() == 1 {
+        ("it", "that mailbox shows")
+    } else {
+        ("them", "those mailboxes show")
+    };
+    Some(format!(
+        "Zmail could not list the mail already in {}. It added {them} without that mail: \
+         {those} only mail that arrives or changes from now on",
+        named.join(", ")
+    ))
 }
 
 /// Each mirrored label's mailbox name, by label ID.
