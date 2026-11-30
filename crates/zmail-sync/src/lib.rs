@@ -189,6 +189,28 @@ impl Drop for BackgroundRuntime {
     }
 }
 
+/// What opening a conversation downloaded
+/// ([`SyncService::download_thread_bodies_and_wait`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BodyDownload {
+    /// Messages whose bodies (or, on JMAP, headers) were stored.
+    pub hydrated: usize,
+    /// The download stopped at its batch budget with messages of the
+    /// conversation still to download (Proton, #641). Downloading again
+    /// fetches the next batch.
+    pub more_to_download: bool,
+}
+
+impl BodyDownload {
+    /// A download that left nothing behind.
+    fn complete(hydrated: usize) -> Self {
+        Self {
+            hydrated,
+            more_to_download: false,
+        }
+    }
+}
+
 /// Cloneable handle for background account supervisors.
 #[derive(Clone)]
 pub struct SyncService {
@@ -812,6 +834,19 @@ impl SyncService {
         account_id: i64,
         thread_id: i64,
     ) -> Result<usize> {
+        self.download_thread_bodies_and_wait(account_id, thread_id)
+            .await
+            .map(|download| download.hydrated)
+    }
+
+    /// [`Self::hydrate_thread_body_and_wait`], saying too whether messages
+    /// are still to download: a Proton download stops at its batch budget
+    /// (#462), and the reader then says there is more (#641).
+    pub async fn download_thread_bodies_and_wait(
+        &self,
+        account_id: i64,
+        thread_id: i64,
+    ) -> Result<BodyDownload> {
         let service = self.clone();
         self.inner
             .handle
@@ -825,7 +860,11 @@ impl SyncService {
     /// Must be polled from the background Tokio runtime; use
     /// [`SyncService::hydrate_thread_body`] or
     /// [`SyncService::hydrate_thread_body_and_wait`] from other executors.
-    async fn hydrate_thread_body_job(&self, account_id: i64, thread_id: i64) -> Result<usize> {
+    async fn hydrate_thread_body_job(
+        &self,
+        account_id: i64,
+        thread_id: i64,
+    ) -> Result<BodyDownload> {
         let Some(target) = self.inner.store.sync_target(account_id)? else {
             bail!("account {account_id} no longer exists");
         };
@@ -833,7 +872,7 @@ impl SyncService {
             bail!("thread {thread_id} does not exist");
         };
         if missing.is_empty() {
-            return Ok(0);
+            return Ok(BodyDownload::default());
         }
         if target.protocol == ProtocolKind::Jmap {
             // JMAP delivers bodies with the sync snapshot: what is missing
@@ -841,7 +880,8 @@ impl SyncService {
             // the reply headers of mail stored before Zmail kept them.
             return self
                 .hydrate_jmap_messages(&target, thread_id, &missing)
-                .await;
+                .await
+                .map(BodyDownload::complete);
         }
 
         let thread = self
@@ -849,20 +889,22 @@ impl SyncService {
             .store
             .thread_view(thread_id)?
             .with_context(|| format!("thread {thread_id} does not exist"))?;
-        let by_uid: std::collections::HashMap<String, zmail_core::HydratedBody> = match self
-            .connect(&target)
-            .await?
-        {
+        let (by_uid, more_to_download): (
+            std::collections::HashMap<String, zmail_core::HydratedBody>,
+            bool,
+        ) = match self.connect(&target).await? {
             Credentials::Secret(secret) => {
                 let uids = missing
                     .iter()
                     .filter_map(|(_, remote_id)| remote_id.parse::<u32>().ok())
                     .collect::<Vec<_>>();
-                zmail_imap::fetch_message_bodies(&target, &secret, &thread.mailbox_name, &uids)
-                    .await?
-                    .into_iter()
-                    .map(|(uid, body)| (uid.to_string(), body))
-                    .collect()
+                let bodies =
+                    zmail_imap::fetch_message_bodies(&target, &secret, &thread.mailbox_name, &uids)
+                        .await?
+                        .into_iter()
+                        .map(|(uid, body)| (uid.to_string(), body))
+                        .collect();
+                (bodies, false)
             }
             #[cfg(feature = "proton")]
             Credentials::Proton(session) => {
@@ -870,10 +912,17 @@ impl SyncService {
                     .iter()
                     .map(|(_, remote_id)| remote_id.clone())
                     .collect::<Vec<_>>();
-                zmail_proton::fetch_message_bodies(&target, &session, &thread.mailbox_name, &ids)
-                    .await?
-                    .into_iter()
-                    .collect()
+                let fetched = zmail_proton::fetch_message_bodies(
+                    &target,
+                    &session,
+                    &thread.mailbox_name,
+                    &ids,
+                )
+                .await?;
+                (
+                    fetched.bodies.into_iter().collect(),
+                    fetched.more_to_download,
+                )
             }
         };
 
@@ -885,7 +934,10 @@ impl SyncService {
             self.inner.store.hydrate_message_body(*message_id, body)?;
             hydrated += 1;
         }
-        Ok(hydrated)
+        Ok(BodyDownload {
+            hydrated,
+            more_to_download,
+        })
     }
 
     /// Fetches and stores what a JMAP thread's `missing` messages

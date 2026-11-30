@@ -157,7 +157,7 @@ pub(crate) const ACTIONS_NOT_IN_MENUS: &[(&str, &str)] = &[
     ),
     (
         "zmail::RetryDownload",
-        "the Retry button on the reader's download-failed banner",
+        "the Retry button on the reader's download-failed banner, and Download More on its more-to-download banner",
     ),
     (
         "zmail::AlwaysLoadRemoteContent",

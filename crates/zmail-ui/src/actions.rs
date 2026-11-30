@@ -257,8 +257,9 @@ pub struct DismissSenderWarning {
     pub message_id: i64,
 }
 
-/// Retry on the reader's "Couldn't download this message" banner: fetch
-/// the conversation's message bodies again.
+/// Retry on the reader's "Couldn't download this message" banner, and
+/// Download More on its "More to download" banner: fetch the
+/// conversation's missing message bodies again.
 #[derive(Clone, Debug, PartialEq, Eq, Action)]
 #[action(namespace = zmail, no_json)]
 pub struct RetryDownload {

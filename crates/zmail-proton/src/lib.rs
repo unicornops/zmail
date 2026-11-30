@@ -32,7 +32,7 @@ use zmail_proton_api::{Address, AddressStatus, User};
 pub use checkpoint::{ProtonCheckpoint, RequestCost, StretchCost};
 use events::EventsOutcome;
 pub use events::{EVENT_JITTER, EVENT_PERIOD, event_poll_delay, has_new_events};
-pub use hydrate::fetch_message_bodies;
+pub use hydrate::{FetchedBodies, fetch_message_bodies};
 pub use send::{OutgoingTrace, UnverifiedContactCard};
 pub use session::{
     ProtonSession, ProtonSessions, StoredSession, delete_session, has_session, store_new_session,

@@ -260,7 +260,7 @@ stops at these limits, chosen well past what a large real account needs
 | A message count from the server, paged through (`get_message_metadata`) | 5 million (`MAX_PAGED_ITEMS`) | refused before any page is fetched |
 | Messages listed for a label a label event adds | 5 million (`MAX_LABEL_MESSAGES`) | its mailbox is added without the mail already in it, which would fail the same way on every sync; the account's report warns once, naming it, and the sync carries on. A label whose pages stay stale after the retries is treated the same (#641) |
 | Contact addresses equal to one address (`Total` from the server) | 15,000, 100 pages (`MAX_CONTACT_EMAILS`) | refused before the second page; leaving some out could drop a pinned key, so it is never cut short |
-| Encrypted mail one hydration batch holds | 256 MiB (`HYDRATION_BATCH_BYTES`) | the batch stops before the message that would pass it, by the sizes Proton declares or by the bytes that arrive, whichever is larger; those messages are hydrated the next time the thread is opened. A first message larger than that on its own fails. |
+| Encrypted mail one hydration batch holds | 256 MiB (`HYDRATION_BATCH_BYTES`) | the batch stops before the message that would pass it, by the sizes Proton declares or by the bytes that arrive, whichever is larger; those messages are hydrated the next time the thread is opened, and meanwhile the reader says there is more to download, with Download More to fetch the next batch (#641). A first message larger than that on its own fails. |
 
 A response's size is checked against its `Content-Length` before any of
 it is read, and counted as it arrives otherwise, so the rest of an

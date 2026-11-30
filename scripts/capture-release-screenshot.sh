@@ -190,6 +190,7 @@ MATRIX=(
   "reader-attachments-light reader-attachments light 1440 920"
   "reader-attachments-dark-720 reader-attachments dark 720 720"
   "reader-download-failed-dark reader-download-failed dark 1440 920"
+  "reader-more-to-download-dark reader-more-to-download dark 1440 920"
   "reader-trackers-dark reader-trackers dark 1440 920"
   "reader-trackers-light reader-trackers light 1440 920"
   "settings-accounts-dark settings-accounts dark 820 900"

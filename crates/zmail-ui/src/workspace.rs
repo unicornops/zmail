@@ -41,6 +41,20 @@ mod store_refresh;
 const MAILTO_WAITS: &str =
     "Add a mail account first. Your email link opens in a new message once it is set up.";
 
+/// How opening a conversation's message bodies went, for the reader's
+/// banners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BodyDownloadOutcome {
+    /// Every missing body was fetched (or there was nothing to fetch).
+    Downloaded,
+    /// The download stopped at its batch budget with messages still to
+    /// download (#641): "More to download".
+    MoreToDownload,
+    /// The download failed (offline, say): "Couldn't download this
+    /// message".
+    Failed,
+}
+
 use super::{DetailMode, InitialView, ListMode, WorkspaceView};
 use crate::a11y::{AccessibleExt, Politeness};
 use crate::account_setup::{
@@ -244,6 +258,7 @@ impl WorkspaceView {
             detail_mode: DetailMode::Reader,
             store_error: None,
             body_download_failed: None,
+            body_download_more: None,
             status_message: None,
             status_generation: 0,
             thread_view_cache: None,
@@ -462,14 +477,21 @@ impl WorkspaceView {
             | InitialView::ThreadUnsubscribe(thread_id)
             | InitialView::ThreadMessageMenu(thread_id)
             | InitialView::ThreadScrolled(thread_id)
-            | InitialView::ThreadDownloadFailed(thread_id) => {
+            | InitialView::ThreadDownloadFailed(thread_id)
+            | InitialView::ThreadMoreToDownload(thread_id) => {
                 if let Ok(Some(thread)) = view.store.thread_view(thread_id) {
                     view.show_thread(thread_id, thread.mailbox_id, cx);
                     view.refresh_from_store(cx);
                     view.focus_pane(Pane::Detail, window, cx);
                 }
-                if let InitialView::ThreadDownloadFailed(_) = initial_view {
-                    view.body_download_failed = Some(thread_id);
+                match initial_view {
+                    InitialView::ThreadDownloadFailed(_) => {
+                        view.body_download_failed = Some(thread_id);
+                    }
+                    InitialView::ThreadMoreToDownload(_) => {
+                        view.body_download_more = Some(thread_id);
+                    }
+                    _ => {}
                 }
                 view.sync_panes(cx);
                 view.reader.update(cx, |reader, cx| match initial_view {
@@ -745,6 +767,8 @@ impl WorkspaceView {
             remote_content_messages: self.remote_content_messages.clone(),
             download_failed: self.body_download_failed.is_some()
                 && self.body_download_failed == self.selected_thread_id,
+            more_to_download: self.body_download_more.is_some()
+                && self.body_download_more == self.selected_thread_id,
             follow_up: self
                 .selected_thread_id
                 .filter(|_| selected_count <= 1)
@@ -1674,7 +1698,9 @@ impl WorkspaceView {
     ///
     /// When the download fails (offline, say) the reader keeps showing the
     /// stored preview, with a "Couldn't download this message" banner and
-    /// Retry above it.
+    /// Retry above it. When it stops at its batch budget with messages
+    /// still to download (#641), a "More to download" banner says so, with
+    /// Download More.
     pub(crate) fn hydrate_selected_thread_bodies(&mut self, cx: &mut Context<Self>) {
         let (Some(account_id), Some(thread_id)) =
             (self.selected_account_id, self.selected_thread_id)
@@ -1691,34 +1717,44 @@ impl WorkspaceView {
 
         let service = self.sync_service.clone();
         cx.spawn(async move |this, cx| {
-            let downloaded = service
-                .hydrate_thread_body_and_wait(account_id, thread_id)
-                .await;
+            let outcome = match service
+                .download_thread_bodies_and_wait(account_id, thread_id)
+                .await
+            {
+                Ok(download) if download.more_to_download => BodyDownloadOutcome::MoreToDownload,
+                Ok(_) => BodyDownloadOutcome::Downloaded,
+                Err(_) => BodyDownloadOutcome::Failed,
+            };
             let _ = this.update(cx, |view, cx| {
-                view.body_download_finished(thread_id, downloaded.is_ok(), cx)
+                view.body_download_finished(thread_id, outcome, cx)
             });
         })
         .detach();
     }
 
     /// A body download for `thread_id` finished: the reader shows the
-    /// bodies, or says the download failed.
+    /// bodies, and says when the download failed or left messages to
+    /// download.
     pub(crate) fn body_download_finished(
         &mut self,
         thread_id: i64,
-        downloaded: bool,
+        outcome: BodyDownloadOutcome,
         cx: &mut Context<Self>,
     ) {
-        self.body_download_failed = if downloaded {
-            self.body_download_failed.filter(|id| *id != thread_id)
-        } else {
-            Some(thread_id)
-        };
+        let others = |slot: Option<i64>| slot.filter(|id| *id != thread_id);
+        self.body_download_failed = others(self.body_download_failed);
+        self.body_download_more = others(self.body_download_more);
+        match outcome {
+            BodyDownloadOutcome::Downloaded => {}
+            BodyDownloadOutcome::MoreToDownload => self.body_download_more = Some(thread_id),
+            BodyDownloadOutcome::Failed => self.body_download_failed = Some(thread_id),
+        }
         self.refresh_from_store(cx);
         cx.notify();
     }
 
-    /// The download-failed banner's Retry.
+    /// The download-failed banner's Retry, and the more-to-download
+    /// banner's Download More.
     fn retry_download(
         &mut self,
         action: &crate::actions::RetryDownload,
@@ -1727,6 +1763,9 @@ impl WorkspaceView {
     ) {
         if self.body_download_failed == Some(action.thread_id) {
             self.body_download_failed = None;
+        }
+        if self.body_download_more == Some(action.thread_id) {
+            self.body_download_more = None;
         }
         if self.selected_thread_id == Some(action.thread_id) {
             self.hydrate_selected_thread_bodies(cx);

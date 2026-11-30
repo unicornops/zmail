@@ -160,6 +160,9 @@ pub(crate) enum FixtureView {
     ReaderAttachments,
     /// The reader on a conversation whose message could not be downloaded.
     ReaderDownloadFailed,
+    /// The reader on a conversation whose download stopped at its batch
+    /// budget with messages still to download (#641).
+    ReaderMoreToDownload,
     /// The reader on an HTML newsletter whose blocked remote images
     /// include two that look like trackers (#139): the count in the
     /// remote-content notice.
@@ -333,6 +336,7 @@ impl FixtureView {
             "reader-safety-dmarc" => Self::ReaderSafetyDmarc,
             "reader-attachments" => Self::ReaderAttachments,
             "reader-download-failed" => Self::ReaderDownloadFailed,
+            "reader-more-to-download" => Self::ReaderMoreToDownload,
             "reader-trackers" => Self::ReaderTrackers,
             "command-palette" => Self::CommandPalette,
             "cheat-sheet" => Self::CheatSheet,
@@ -723,6 +727,12 @@ pub(crate) fn seed(store: &LocalStore, view: FixtureView, now: u64) -> Result<In
             InitialView::Thread(thread_id(store, account_id, "inbox", TRACKERS_SUBJECT)?)
         }
         FixtureView::ReaderDownloadFailed => InitialView::ThreadDownloadFailed(thread_id(
+            store,
+            account_id,
+            "inbox",
+            "Q4 roadmap review",
+        )?),
+        FixtureView::ReaderMoreToDownload => InitialView::ThreadMoreToDownload(thread_id(
             store,
             account_id,
             "inbox",
@@ -2244,6 +2254,7 @@ mod tests {
             "reader-safety-dmarc",
             "reader-attachments",
             "reader-download-failed",
+            "reader-more-to-download",
             "reader-trackers",
             "command-palette",
             "cheat-sheet",

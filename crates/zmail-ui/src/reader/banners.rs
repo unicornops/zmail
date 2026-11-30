@@ -109,6 +109,32 @@ pub(crate) fn download_failed_banner(thread_id: i64) -> Banner {
     )
 }
 
+/// The banner over a conversation whose download stopped at its batch
+/// budget with messages still to download (#641; a Proton download holds
+/// up to 256 MiB of encrypted mail at a time): those messages show their
+/// stored previews, and Download More fetches the next batch.
+pub(crate) fn more_to_download_banner(thread_id: i64) -> Banner {
+    Banner::new(
+        ("more-to-download", thread_id as u64),
+        "Some messages in this conversation still show a preview. Zmail downloads large \
+         conversations a part at a time.",
+    )
+    .tone(BannerTone::Info)
+    .title("More to download")
+    .action(
+        div()
+            .debug_selector(|| "reader-download-more".into())
+            .child(
+                Button::new("reader-download-more", "Download More")
+                    .icon("download")
+                    .size(ButtonSize::Small)
+                    .on_click(move |_, window, cx| {
+                        window.dispatch_action(Box::new(RetryDownload { thread_id }), cx);
+                    }),
+            ),
+    )
+}
+
 /// What the follow-up banner says (#138): its title, its sentence and
 /// its button.
 pub(crate) fn follow_up_wording(
