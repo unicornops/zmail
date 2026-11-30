@@ -309,6 +309,11 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0046_address_history_junk_moves",
         address_history::ADDRESS_HISTORY_JUNK_MOVES_SCHEMA,
     ),
+    // 0047 is left to the search prefix index (#584).
+    (
+        "0048_flagged_conversation_index",
+        FLAGGED_CONVERSATION_INDEX_SCHEMA,
+    ),
 ];
 
 /// Failed background body fetches after which a message is skipped by the
@@ -570,6 +575,15 @@ ALTER TABLE accounts ADD COLUMN color TEXT;
 const FLAGGED_THREADS_INDEX_SCHEMA: &str = r#"
 CREATE INDEX IF NOT EXISTS idx_threads_flagged
     ON threads(mailbox_id, remote_thread_id, unread_count) WHERE is_flagged = 1;
+"#;
+
+/// The flagged threads by remote thread id, so the Flagged virtual
+/// mailbox finds a flagged conversation's other copies (Gmail's labels,
+/// All Mail) with a lookup instead of numbering every flagged
+/// conversation's copies (#633).
+const FLAGGED_CONVERSATION_INDEX_SCHEMA: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_threads_flagged_conversation
+    ON threads(remote_thread_id, mailbox_id) WHERE is_flagged = 1;
 "#;
 
 /// What HTML renderers need (ADR 0006): each message's original
@@ -6541,32 +6555,46 @@ fn selection_filter(selection: &MailboxSelection) -> (String, Vec<rusqlite::type
             .to_owned(),
             vec![role.as_str().to_owned().into()],
         ),
-        // One copy of each flagged conversation per account: a
-        // conversation filed in several mailboxes (Gmail's labels, or All
-        // Mail) is listed once, preferring its Inbox copy.
+        // One copy of each flagged conversation per account, outside
+        // Trash and Junk: a conversation filed in several mailboxes
+        // (Gmail's labels, or All Mail) is listed once, preferring its
+        // Inbox copy, then its oldest. A conversation with no remote
+        // thread id is its own.
         //
-        // `is_flagged = 1` lets the outer query walk the flagged-threads
-        // index; the `+` keeps SQLite from looking each listed id up in
-        // the table instead.
+        // A copy is listed unless another flagged copy of the same
+        // conversation in its account comes first, which the
+        // flagged-conversation index finds by the remote thread id
+        // (`idx_threads_flagged_conversation`, #633): a lookup or two per
+        // flagged conversation. Numbering every flagged conversation's
+        // copies instead (`ROW_NUMBER()`) took about 97 VM steps for each
+        // flagged conversation in the store, whichever one was asked
+        // about: 106 ms of the 110 ms refresh after a change at a million
+        // conversations, 51,000 of them flagged.
         MailboxSelection::Virtual(VirtualMailbox::Flagged) => (
-            r#"threads.is_flagged = 1 AND +threads.id IN (
-                SELECT thread_id FROM (
-                    SELECT
-                        flagged.id AS thread_id,
-                        ROW_NUMBER() OVER (
-                            PARTITION BY
-                                flagged_mailbox.account_id,
-                                COALESCE(NULLIF(flagged.remote_thread_id, ''), 'local:' || flagged.id)
-                            ORDER BY
-                                CASE lower(flagged_mailbox.role) WHEN 'inbox' THEN 0 ELSE 1 END,
-                                flagged.id
-                        ) AS copy
-                    FROM threads AS flagged
-                    JOIN mailboxes AS flagged_mailbox ON flagged_mailbox.id = flagged.mailbox_id
-                    WHERE flagged.is_flagged = 1
-                      AND COALESCE(lower(flagged_mailbox.role), '') NOT IN ('trash', 'junk')
-                )
-                WHERE copy = 1
+            r#"threads.is_flagged = 1
+            AND threads.mailbox_id IN (
+                SELECT counted.id FROM mailboxes AS counted
+                WHERE COALESCE(lower(counted.role), '') NOT IN ('trash', 'junk')
+            )
+            AND NOT EXISTS (
+                SELECT 1
+                FROM threads AS other
+                JOIN mailboxes AS other_mailbox ON other_mailbox.id = other.mailbox_id
+                WHERE other.is_flagged = 1
+                  AND other.remote_thread_id = NULLIF(threads.remote_thread_id, '')
+                  AND other.id <> threads.id
+                  AND other_mailbox.account_id = (
+                      SELECT own.account_id FROM mailboxes AS own
+                      WHERE own.id = threads.mailbox_id
+                  )
+                  AND COALESCE(lower(other_mailbox.role), '') NOT IN ('trash', 'junk')
+                  AND (CASE lower(other_mailbox.role) WHEN 'inbox' THEN 0 ELSE 1 END, other.id) < (
+                      CASE WHEN threads.mailbox_id IN (
+                          SELECT inbox.id FROM mailboxes AS inbox
+                          WHERE lower(inbox.role) = 'inbox'
+                      ) THEN 0 ELSE 1 END,
+                      threads.id
+                  )
             )"#
             .to_owned(),
             Vec::new(),
