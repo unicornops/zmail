@@ -1221,4 +1221,161 @@ mod tests {
             assert_only_the_new_session_is_kept(&keychain);
         });
     }
+
+    /// Opens a latch when dropped, so a test that fails while the mock
+    /// server waits at it still lets the server finish.
+    struct OpenOnDrop(Latch);
+
+    impl Drop for OpenOnDrop {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+
+    /// Issue #649: the sessions lock is per account. Signing one account
+    /// in again holds its own lock across the old session's sign-out,
+    /// which may take up to `SIGN_OUT_TIMEOUT`; another Proton account's
+    /// session resumes meanwhile, so its sync does not wait for it.
+    #[test]
+    fn signing_one_account_in_again_does_not_hold_up_another() {
+        const OTHER: i64 = 8;
+        let runtime = runtime();
+        let keychain = Arc::new(Keychain::default());
+        let sign_out_started = Latch::default();
+        let finish_sign_out = Latch::default();
+        let _finish = OpenOnDrop(finish_sign_out.clone());
+        let server = {
+            let (started, finish) = (sign_out_started.clone(), finish_sign_out.clone());
+            runtime.block_on(MockServer::start(move |request, _| {
+                if request.method == "DELETE" && request.header("x-pm-uid") == Some("uid-old") {
+                    // Proton is slow to sign the old session out.
+                    started.open();
+                    finish.wait();
+                }
+                if request.path == "/auth/v4/refresh"
+                    && request.json()["RefreshToken"].as_str() == Some("other-1")
+                {
+                    return tokens("uid-other", "other-access-2", "other-2");
+                }
+                proton(request, || tokens("uid-old", "old-access-3", "old-3"))
+            }))
+        };
+        let service = service(&runtime, &server, &keychain);
+        for (slot, secret) in [
+            (SecretSlot::ProtonUid, "uid-other"),
+            (SecretSlot::ProtonRefreshToken, "other-1"),
+            (SecretSlot::ProtonKeyPass, "other-key-pass"),
+        ] {
+            keychain
+                .inner
+                .set_account_secret_in_slot(OTHER, slot, secret)
+                .expect("stored");
+        }
+
+        runtime.block_on(async {
+            let sessions = service.proton_sessions().expect("Proton is configured");
+            sessions
+                .session(ACCOUNT)
+                .await
+                .expect("the old session resumes");
+            let replace =
+                tokio::spawn(service.replace_proton_session(ACCOUNT, store_new_session(&keychain)));
+            sign_out_started.reached().await;
+
+            let other =
+                tokio::time::timeout(std::time::Duration::from_secs(5), sessions.session(OTHER))
+                    .await
+                    .expect("another account's session resumes while one signs in again")
+                    .expect("the other session resumes");
+            assert_eq!(other.client().uid(), "uid-other");
+
+            finish_sign_out.open();
+            replace.await.expect("the swap finished").expect("replaced");
+            assert_only_the_new_session_is_kept(&keychain);
+        });
+    }
+
+    /// Issue #649 (from #460): a Proton send checks its envelope when it
+    /// sends, before anything reaches Proton, so an address that went bad
+    /// after the draft was queued fails the job at once, naming it,
+    /// instead of being retried.
+    #[test]
+    fn a_proton_send_to_an_invalid_address_fails_at_once_naming_it() {
+        use zmail_core::{NewDraft, OutboxJobState, ProtocolKind};
+
+        let runtime = runtime();
+        let server = runtime.block_on(MockServer::start(|request, _| {
+            match request.path.as_str() {
+                "/auth/v4/refresh" => tokens("uid-1", "access-1", "refresh-2"),
+                _ => Reply::json(200, serde_json::json!({"Code": 1000})),
+            }
+        }));
+        let store = Arc::new(LocalStore::open_ephemeral().expect("store"));
+        let account_id = store
+            .create_demo_account(ProtocolKind::Proton)
+            .expect("account");
+        let secrets = InMemorySecretStore::shared();
+        for (slot, secret) in [
+            (SecretSlot::ProtonUid, "uid-1"),
+            (SecretSlot::ProtonRefreshToken, "refresh-1"),
+            (SecretSlot::ProtonKeyPass, "key-pass"),
+        ] {
+            secrets
+                .set_account_secret_in_slot(account_id, slot, secret)
+                .expect("stored");
+        }
+        let service = SyncService::new(runtime.handle().clone(), store.clone(), secrets);
+        service
+            .configure_proton(zmail_proton_api::mock::config(&server.url, None))
+            .expect("Proton");
+        let identity_id = store.list_identities(account_id).expect("identities")[0].id;
+        let draft_id = store
+            .create_draft(&NewDraft {
+                account_id,
+                identity_id,
+                to: vec!["bob@example.org".to_owned()],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject: "Spoiled".to_owned(),
+                body: "Never sent".to_owned(),
+                threading: Default::default(),
+            })
+            .expect("draft");
+        store.queue_draft(draft_id).expect("queued");
+        let mut job = store
+            .claim_due_outbox_job(Some(account_id))
+            .expect("claimed")
+            .expect("due");
+        // As an identity edited after queueing, or a job an older Zmail
+        // queued, could leave it: the store checked it when it was queued.
+        job.message.bcc = vec!["Eve <eve@example.org\r\nBcc: mallory@example.org>".to_owned()];
+
+        let delivered = runtime.block_on(service.deliver_outbox_job(&job));
+        service.record_attempt(&job, delivered).expect("recorded");
+        let after = store
+            .list_outbox_jobs(Some(account_id))
+            .expect("jobs")
+            .into_iter()
+            .find(|summary| summary.id == job.job_id)
+            .expect("job");
+        assert_eq!(after.state, OutboxJobState::Failed, "{after:?}");
+        assert_eq!(after.attempt_count, 1, "{after:?}");
+        assert_eq!(after.next_attempt_at, None, "{after:?}");
+        assert_eq!(
+            after.last_error_message.as_deref(),
+            Some(
+                "Not an address Zmail can send to: Eve <eve@example.org\\r\\nBcc: mallory@example.org>"
+            )
+        );
+        let asked: Vec<String> = server
+            .requests()
+            .into_iter()
+            .map(|request| format!("{} {}", request.method, request.path))
+            .filter(|request| !request.ends_with("/auth/v4/refresh"))
+            .collect();
+        assert!(
+            asked.is_empty(),
+            "nothing but the session was asked of Proton: {asked:?}"
+        );
+    }
 }
