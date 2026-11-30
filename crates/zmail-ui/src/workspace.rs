@@ -245,6 +245,10 @@ impl WorkspaceView {
             refresh_scheduled: false,
             refresh_generation: 0,
             background_refresh: None,
+            sidebar_counts_read: None,
+            sidebar_counts_wanted: false,
+            sidebar_counts_started: 0,
+            sidebar_counts_shown: 0,
             #[cfg(test)]
             periodic_refreshes: 0,
             theme_overridden: false,
@@ -771,7 +775,10 @@ impl WorkspaceView {
     // -----------------------------------------------------------------------
 
     /// Re-read all relevant state from the local store, on the UI thread:
-    /// a change the user made shows in the frame it runs in.
+    /// a change the user made shows in the frame it runs in. The sidebar's
+    /// counts (Flagged's unread conversations and the Reminders view),
+    /// which read every flagged conversation and every reminder, follow
+    /// from a background read (#633).
     ///
     /// Clears `refresh_scheduled` so the debounce guard is reset, and
     /// drops the result of a periodic refresh still reading.
@@ -787,6 +794,54 @@ impl WorkspaceView {
         // row changed.
         self.message_list
             .update(cx, |list, cx| list.reload_rows(cx));
+        self.read_sidebar_counts(cx);
+    }
+
+    /// Reads the sidebar's counts on a background thread and shows them
+    /// (#633). At a million conversations, 51,000 of them flagged,
+    /// counting Flagged took 106 ms, which held up the frame of every
+    /// change. One read runs at a time: a change made while it runs reads
+    /// them again when it finishes.
+    fn read_sidebar_counts(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar_counts_read.is_some() {
+            self.sidebar_counts_wanted = true;
+            return;
+        }
+        self.sidebar_counts_started += 1;
+        let read = self.sidebar_counts_started;
+        let store = self.store.clone();
+        self.sidebar_counts_read = Some(cx.spawn(async move |this, cx| {
+            let counts = cx
+                .background_spawn(async move { store_refresh::read_sidebar_counts(&store) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.sidebar_counts_read = None;
+                this.show_sidebar_counts(read, counts, cx);
+                if std::mem::take(&mut this.sidebar_counts_wanted) {
+                    this.read_sidebar_counts(cx);
+                }
+            });
+        }));
+    }
+
+    /// Shows the sidebar's counts that read number `read` found, unless
+    /// the sidebar already shows a later read's.
+    fn show_sidebar_counts(
+        &mut self,
+        read: u64,
+        counts: store_refresh::SidebarCounts,
+        cx: &mut Context<Self>,
+    ) {
+        if read <= self.sidebar_counts_shown {
+            return;
+        }
+        self.sidebar_counts_shown = read;
+        if (self.flagged_unread, self.reminder_counts) != (counts.flagged_unread, counts.reminders)
+        {
+            self.flagged_unread = counts.flagged_unread;
+            self.reminder_counts = counts.reminders;
+            cx.notify();
+        }
     }
 
     /// The periodic refresh (#625): reads what [`Self::refresh_from_store`]
@@ -812,9 +867,11 @@ impl WorkspaceView {
         let also = store_refresh::ReadAlso {
             rows: self.message_list.read(cx).rows_to_read(),
         };
+        self.sidebar_counts_started += 1;
+        let counts_read = self.sidebar_counts_started;
         let store = self.store.clone();
         self.background_refresh = Some(cx.spawn(async move |this, cx| {
-            let (inputs, refreshed) = cx
+            let (inputs, mut refreshed) = cx
                 .background_spawn(async move {
                     let refreshed = store_refresh::read(&store, &inputs, Some(&also));
                     (inputs, refreshed)
@@ -822,6 +879,11 @@ impl WorkspaceView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.background_refresh = None;
+                // The counts do not depend on what the window shows, so
+                // they stand even when the rest is dropped.
+                if let Some(counts) = refreshed.sidebar_counts.take() {
+                    this.show_sidebar_counts(counts_read, counts, cx);
+                }
                 if this.refresh_generation != generation || this.refresh_inputs() != inputs {
                     return;
                 }
@@ -892,8 +954,6 @@ impl WorkspaceView {
         if let Some(jobs) = refreshed.every_outbox_job {
             self.notice_last_session_sends(&jobs, cx);
         }
-        self.flagged_unread = refreshed.flagged_unread;
-        self.reminder_counts = refreshed.reminder_counts;
         // Re-run the shown search so read state, flags and moves made since
         // it ran show up in the results.
         self.refresh_search_results(cx);

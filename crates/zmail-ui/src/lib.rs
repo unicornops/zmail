@@ -701,13 +701,24 @@ struct WorkspaceView {
     /// The virtual mailbox's thread counts, read with the rest of the
     /// store state.
     virtual_counts: ThreadCounts,
-    /// Unread conversations in Flagged, for the sidebar.
     /// The quiet notice of each account whose automatic replies are on
     /// or will be, for the sidebar (#138).
     auto_reply_notices: std::collections::HashMap<i64, String>,
+    /// Unread conversations in Flagged, for the sidebar.
     flagged_unread: usize,
     /// The Reminders view's counts, for the sidebar.
     reminder_counts: ThreadCounts,
+    /// The sidebar's counts being read in the background after a change
+    /// (`WorkspaceView::read_sidebar_counts`, #633), if they are.
+    sidebar_counts_read: Option<gpui::Task<()>>,
+    /// Another change came while `sidebar_counts_read` ran, so the counts
+    /// are read again when it finishes.
+    sidebar_counts_wanted: bool,
+    /// Reads of the sidebar's counts started, numbering them, and the
+    /// number of the read the sidebar shows: an older read never replaces
+    /// a newer one's counts.
+    sidebar_counts_started: u64,
+    sidebar_counts_shown: u64,
     /// Collapsed accounts and folders in the sidebar (persisted).
     sidebar_tree: zmail_core::preferences::SidebarTree,
     selected_thread_id: Option<i64>,

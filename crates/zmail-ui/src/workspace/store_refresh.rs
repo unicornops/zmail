@@ -6,8 +6,12 @@
 //! the same on a background thread instead ([`read`] is `Send` work on
 //! its own connection) and applies it on the UI thread, unless the user
 //! changed what it was read for in the meantime. At a million
-//! conversations its reads take about 110 ms, most of it counting Flagged,
+//! conversations its reads took about 110 ms, most of it counting Flagged,
 //! which held up a frame every 5 s.
+//!
+//! The sidebar's counts ([`read_sidebar_counts`]) read every flagged
+//! conversation and every reminder, so the refresh after a change leaves
+//! them out and the window reads them in the background after it (#633).
 
 use std::collections::HashMap;
 
@@ -60,8 +64,9 @@ pub(crate) struct StoreRefresh {
     pub(crate) outbox_jobs: Vec<OutboxJobSummary>,
     /// Every outbox job, sent ones too, when the inputs asked for them.
     pub(crate) every_outbox_job: Option<Vec<OutboxJobSummary>>,
-    pub(crate) flagged_unread: usize,
-    pub(crate) reminder_counts: ThreadCounts,
+    /// The sidebar's counts (background reads only: after a change the
+    /// window reads them in the background on their own).
+    pub(crate) sidebar_counts: Option<SidebarCounts>,
     /// The marks of the list's multi-row selection, if it has one.
     pub(crate) list_marks: Option<Result<Vec<ThreadMarks>, String>>,
     /// The open conversation, read for the reader (background reads only:
@@ -71,9 +76,32 @@ pub(crate) struct StoreRefresh {
     pub(crate) rows: Option<ReadRows>,
 }
 
-/// What a background read needs besides the inputs: the open conversation
-/// and the list's rows are read with the rest, so the UI thread does not
-/// read them again.
+/// The sidebar's counts, which grow with the flagged conversations and
+/// the reminders in the store.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SidebarCounts {
+    /// Unread conversations in Flagged.
+    pub(crate) flagged_unread: usize,
+    /// The Reminders view's counts, which show or hide its row.
+    pub(crate) reminders: ThreadCounts,
+}
+
+/// Reads the sidebar's counts.
+pub(crate) fn read_sidebar_counts(store: &LocalStore) -> SidebarCounts {
+    SidebarCounts {
+        flagged_unread: store
+            .selection_counts(&MailboxSelection::Virtual(VirtualMailbox::Flagged))
+            .map(|counts| counts.unread_threads)
+            .unwrap_or_default(),
+        reminders: store
+            .selection_counts(&MailboxSelection::Virtual(VirtualMailbox::Reminders))
+            .unwrap_or_default(),
+    }
+}
+
+/// What a background read needs besides the inputs: the open conversation,
+/// the list's rows and the sidebar's counts are read with the rest, so the
+/// UI thread does not read them again.
 pub(crate) struct ReadAlso {
     pub(crate) rows: RowsToRead,
 }
@@ -164,13 +192,6 @@ pub(crate) fn read(
     let every_outbox_job = inputs
         .last_session_jobs
         .then(|| store.list_outbox_jobs(None).unwrap_or_default());
-    let flagged_unread = store
-        .selection_counts(&MailboxSelection::Virtual(VirtualMailbox::Flagged))
-        .map(|counts| counts.unread_threads)
-        .unwrap_or_default();
-    let reminder_counts = store
-        .selection_counts(&MailboxSelection::Virtual(VirtualMailbox::Reminders))
-        .unwrap_or_default();
 
     selected_mailbox_id = selected_mailbox_id
         .filter(|selected_id| mailboxes.iter().any(|mailbox| mailbox.id == *selected_id))
@@ -214,15 +235,16 @@ pub(crate) fn read(
             .map_err(error)
     });
 
-    let (thread_view, rows) = match also {
+    let (thread_view, rows, sidebar_counts) = match also {
         Some(also) => (
             Some(
                 selected_thread_id
                     .and_then(|thread_id| store.thread_view(thread_id).ok().flatten()),
             ),
             Some(also.rows.read(store)),
+            Some(read_sidebar_counts(store)),
         ),
-        None => (None, None),
+        None => (None, None, None),
     };
 
     StoreRefresh {
@@ -240,8 +262,7 @@ pub(crate) fn read(
         drafts,
         outbox_jobs,
         every_outbox_job,
-        flagged_unread,
-        reminder_counts,
+        sidebar_counts,
         list_marks,
         thread_view,
         rows,
