@@ -144,6 +144,7 @@ fn run(command: Command, flags: cli::Flags) -> Result<()> {
             server,
         } => search_threads(account_id, &query, server, format),
         Command::IndexAccount(account_id) => index_account(account_id, force),
+        Command::IndexSearch => index_search(force),
         Command::ReadThread(thread_id) => read_thread(thread_id, format),
         Command::ListAttachments(thread_id) => list_attachments(thread_id, format),
         Command::SaveAttachment {
@@ -169,6 +170,7 @@ fn run(command: Command, flags: cli::Flags) -> Result<()> {
         Command::Backup { directory } => create_backup(directory.as_deref()),
         Command::ResetStore => reset_unreadable_store(),
         Command::RotateKey => rotate_store_key(),
+        Command::Compact => compact_store(),
         Command::ExportAccount { account_id, path } => export_account(account_id, &path),
         Command::DeadOps { account_id } => list_dead_ops(account_id, format),
         Command::RetryOp(op_id) => retry_dead_op(op_id),
@@ -249,6 +251,9 @@ fn launch_gui(mailto: Option<String>) -> Result<()> {
             let _ = sync_service.bootstrap_existing_accounts();
             let _ = sync_service.start_mail_watcher();
             sync_service.start_background_indexing();
+            // Builds the search index's prefix indexes after an upgrade, on
+            // a thread of its own and only while the user is idle (#250).
+            sync_service.start_search_index_rebuild();
             *os_wake_slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
@@ -572,6 +577,43 @@ fn index_account(account_id: i64, force: bool) -> Result<()> {
         progress.messages,
         progress.pending(),
         progress.skipped
+    );
+    Ok(())
+}
+
+/// `index --search`: runs the search index's rebuild to its end here, in
+/// its small steps but without the pauses the background leaves (#250).
+fn index_search(force: bool) -> Result<()> {
+    use zmail_store::search_rebuild::{Gate, Pace, RebuildGate, SearchIndexRebuild};
+
+    struct NoWaiting;
+    impl RebuildGate for NoWaiting {
+        fn gate(&self) -> Gate {
+            Gate::Go
+        }
+    }
+
+    let store = open_store().context("failed to open the local store")?;
+    if store.search_index_rebuild()? == SearchIndexRebuild::Done {
+        println!("The search index is up to date.");
+        return Ok(());
+    }
+    // The process that syncs the store rebuilds its index too: never two.
+    let _lock = if force {
+        None
+    } else {
+        Some(store.try_sync_lock()?.context(
+            "another Zmail syncs this store and rebuilds its search index itself; \
+             quit it first, or pass --force",
+        )?)
+    };
+    println!("Rebuilding the search index…");
+    let report = store.run_search_index_rebuild(&NoWaiting, Pace::Flat)?;
+    println!(
+        "Done in {:.1} s: {} documents copied in {} steps.",
+        report.elapsed.as_secs_f64(),
+        report.documents,
+        report.steps
     );
     Ok(())
 }
@@ -1488,6 +1530,19 @@ fn print_progress(step: MigrationProgress) {
 
 /// `rotate-key`: re-encrypts the store under a new key and deletes the old
 /// one (ADR 0005 §3). Refuses while the store is open anywhere.
+/// `compact`: gives the store file's free space back.
+fn compact_store() -> Result<()> {
+    let store = open_store().context("failed to open the local store")?;
+    println!("Compacting the store; on a large one this takes a few minutes…");
+    let report = store.compact()?;
+    println!(
+        "The store went from {:.1} MB to {:.1} MB.",
+        report.before_bytes as f64 / 1_000_000.,
+        report.after_bytes as f64 / 1_000_000.
+    );
+    Ok(())
+}
+
 fn rotate_store_key() -> Result<()> {
     let path = store_path()?;
     let new = LocalStore::rotate_key(&path, &OsKeychain, &print_progress)

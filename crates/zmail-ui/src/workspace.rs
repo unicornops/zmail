@@ -3871,6 +3871,17 @@ impl Render for WorkspaceView {
             .relative()
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus_handle)
+            // Background work (the search index rebuild) waits while the
+            // user types, clicks or scrolls.
+            .capture_key_down(cx.listener(|view, _, _, _| {
+                view.sync_service.note_user_activity();
+            }))
+            .capture_any_mouse_down(cx.listener(|view, _, _, _| {
+                view.sync_service.note_user_activity();
+            }))
+            .on_scroll(cx.listener(|view, _, _, _| {
+                view.sync_service.note_user_activity();
+            }))
             .when(can_unsubscribe, |root| {
                 root.on_action(cx.listener(Self::unsubscribe))
             })

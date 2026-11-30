@@ -197,6 +197,22 @@ fn the_rebuild_waits_for_syncs_the_user_and_battery_power() {
     mark_syncing(&service, account_id, false);
     assert_eq!(service.search_rebuild_gate(), Gate::Go);
 
+    // Nor while body indexing writes.
+    service
+        .inner
+        .indexing_accounts
+        .lock()
+        .expect("indexing accounts")
+        .insert(account_id);
+    assert!(matches!(service.search_rebuild_gate(), Gate::Wait(_)));
+    service
+        .inner
+        .indexing_accounts
+        .lock()
+        .expect("indexing accounts")
+        .remove(&account_id);
+    assert_eq!(service.search_rebuild_gate(), Gate::Go);
+
     service.note_user_activity();
     match service.search_rebuild_gate() {
         Gate::Wait(wait) => assert!(

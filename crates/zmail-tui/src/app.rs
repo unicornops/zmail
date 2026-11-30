@@ -1286,6 +1286,11 @@ impl App {
 
     /// Handles one terminal event.
     pub fn handle_event(&mut self, event: Event) {
+        // Background work (the search index rebuild) waits while the user
+        // is active.
+        if let Some(sync) = &self.sync {
+            sync.note_user_activity();
+        }
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key),
             Event::Mouse(mouse) => self.on_mouse(mouse),

@@ -283,7 +283,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
         address_history::ADDRESS_HISTORY_INCREMENTAL_SCHEMA,
     ),
     ("0035_recipient_key_pins", key_trust::KEY_PINS_SCHEMA),
-    // 0036 is left to the search prefix index (#250, #584).
+    // 0036 is unused: the search prefix index it was kept for is 0047.
     ("0037_pending_ops_by_message", PENDING_OPS_BY_MESSAGE_SCHEMA),
     (
         "0038_message_authentication_results",
@@ -311,6 +311,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0046_address_history_junk_moves",
         address_history::ADDRESS_HISTORY_JUNK_MOVES_SCHEMA,
+    ),
+    (
+        "0047_search_prefix_index",
+        search_rebuild::SEARCH_PREFIX_INDEX_SCHEMA,
     ),
 ];
 
@@ -722,7 +726,9 @@ const CUSTOM_THEME_KEY: &str = "custom_theme";
 /// indexed text changes in `search_dirty_threads`, and writers call
 /// [`flush_search_index`] before they commit, so the index stays exact
 /// without re-indexing whole accounts. All existing threads start dirty and
-/// are indexed by the flush that runs after the migrations.
+/// are indexed by the flush that runs after the migrations. Migration 0047
+/// gives the index prefix indexes, rebuilt in the background
+/// (`search_rebuild.rs`).
 const SEARCH_INDEX_V2_SCHEMA: &str = r#"
 DROP TABLE IF EXISTS search_documents;
 CREATE VIRTUAL TABLE search_documents USING fts5(
@@ -796,7 +802,9 @@ CREATE TABLE IF NOT EXISTS server_search_hits (
 
 /// Re-indexes every dirty thread: drops its document, rebuilds it from the
 /// stored rows (deleted threads simply get no new document) and clears the
-/// dirty set. Run inside the writer's transaction. Messages are joined
+/// dirty set (the last step is [`flush_search_index`]'s, after a pending
+/// search index rebuild has logged the dirty threads). Run inside the
+/// writer's transaction. Messages are joined
 /// oldest first, so a document never depends on the query plan, and the
 /// `CROSS JOIN` keeps the dirty set as the outer loop: grouping by
 /// `threads.id` let the planner scan every thread to avoid a sort.
@@ -816,7 +824,6 @@ FROM search_dirty_threads
 CROSS JOIN threads ON threads.id = search_dirty_threads.thread_id
 LEFT JOIN messages ON messages.thread_id = threads.id
 GROUP BY search_dirty_threads.thread_id;
-DELETE FROM search_dirty_threads;
 "#;
 
 const PENDING_OP_STATES_SCHEMA: &str = r#"
@@ -5327,10 +5334,13 @@ impl LocalStore {
         }
 
         // Index whatever a migration (or an interrupted earlier flush) left
-        // dirty; a no-op on an up-to-date store.
+        // dirty; a no-op on an up-to-date store. A search index rebuild
+        // with nothing to copy (a new store) switches first, so the flush
+        // fills the new index; any other runs in the background.
         let transaction = conn
             .transaction()
             .context("failed to begin the search index transaction")?;
+        search_rebuild::complete_rebuild_if_empty(&transaction)?;
         flush_search_index(&transaction)?;
         transaction
             .commit()
@@ -6160,7 +6170,13 @@ fn run_search(
 
 fn flush_search_index(conn: &Connection) -> Result<()> {
     conn.execute_batch(SEARCH_INDEX_FLUSH)
-        .context("failed to update the search index")
+        .context("failed to update the search index")?;
+    // While a rebuild is pending, it is told which threads changed.
+    search_rebuild::log_dirty_threads(conn)?;
+    conn.prepare_cached("DELETE FROM search_dirty_threads")?
+        .execute([])
+        .context("failed to update the search index")?;
+    Ok(())
 }
 
 /// Measures the account's blob usage from stored rows: the character

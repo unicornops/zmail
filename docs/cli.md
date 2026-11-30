@@ -32,7 +32,7 @@ Reading and triage:
   sync [all|ACCOUNT]          Sync every account, or one
   mailboxes ACCOUNT           List an account's mailboxes and their ids
   search ACCOUNT QUERY...     Search an account's mail
-  index ACCOUNT               Fetch and index message bodies for search
+  index [ACCOUNT]             Fetch and index message bodies for search
   read THREAD                 Print a conversation
   attachments THREAD          List a conversation's attachments
   save-attachment ATTACHMENT [DIRECTORY]
@@ -72,6 +72,7 @@ Accounts:
 
 The mail store:
   backup [DIRECTORY]          Back up the mail store, keeping the 10 newest
+  compact                     Give the store's free space back (takes a while)
   rotate-key                  Re-encrypt the store (quit Zmail first)
   reset-store                 Start over when the store's key is lost
 
@@ -199,13 +200,18 @@ Searches use the same language as the app (`from:`, `has:attachment`, `after:30d
 zmail-app search 1 'from:alice "budget review" -in:junk after:30d'
 zmail-app search --server 1 invoice      # also ask the server about mail not indexed yet
 zmail-app index 1                        # one indexing pass, in the foreground
+zmail-app index --search                 # finish rebuilding the search index now
 ```
+
+After an upgrade that rebuilds the search index (as the one that added one- and two-letter prefixes does), the desktop app and the terminal UI rebuild it in the background while you are idle; search works throughout, from the old index. A store only the command line uses never runs it by itself: `index --search` finishes it in the foreground, in the same small steps, so it can run while you read mail elsewhere. Like `index ACCOUNT`, it stops with an error while another Zmail syncs the store (that Zmail rebuilds it), unless `--force`.
 
 ## Writing and sending
 
 `compose ACCOUNT [IDENTITY]` writes a draft at prompts and then sends it or keeps it. `drafts`, `draft`, `attach`, `detach` and `send` work on drafts by id, and `outbox`, `retry-outbox` and `process-outbox` on the outbox. `mailto URL` opens the desktop app on a new draft from a `mailto:` link; the system's mail link handler runs `zmail-app mailto:...` with the whole link. When a Zmail window is already open on the same store, the link goes to it (a compose window opens there) and the command exits; otherwise the window starts, and the compose window opens once the store is unlocked. See [Make Zmail your mail app](./install.md#make-zmail-your-mail-app).
 
 ## The mail store
+
+`compact` gives back the space deleted mail and replaced search indexes leave inside the store file (SQLite's `VACUUM`, the same as Settings → Mail → Compact Store). On a large store it takes minutes, and changes and syncing wait for it, so it is best run with Zmail closed. Zmail never compacts by itself. It also turns on incremental auto-vacuum, so later search index rebuilds give their space back as they go.
 
 `backup [DIRECTORY]` backs up the encrypted store (to `backups` beside the store by default, keeping the 10 newest; backups are encrypted with the store's key). `rotate-key` re-encrypts the store with a new key (quit Zmail first; backups made with the old key no longer open). `reset-store` starts over when the store's key is lost: it moves the unreadable store aside, and refuses while the store still unlocks. See [ADR 0005](./adr/0005-store-encryption.md) and [Where Zmail keeps its data](./install.md#where-zmail-keeps-its-data).
 

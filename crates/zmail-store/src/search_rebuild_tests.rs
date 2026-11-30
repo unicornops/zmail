@@ -21,8 +21,8 @@ use crate::{
     search::store_tests::{MAIL, Mail, snapshot},
     search_rebuild::{
         Gate, Pace, REBUILD_BATCH_BYTES, REBUILD_BATCH_DOCUMENTS, REBUILD_DUTY_PERCENT,
-        REBUILD_MIN_PAUSE, RebuildGate, RebuildLimits, RebuildStep, SearchIndexRebuild,
-        pause_after, scratch_path,
+        REBUILD_MIN_PAUSE, RebuildGate, RebuildLimits, RebuildStep, SMALL_ROWS_FACTOR,
+        SearchIndexRebuild, pause_after, scratch_path,
     },
 };
 
@@ -443,6 +443,7 @@ const SMALL: RebuildLimits = RebuildLimits {
     changes: 4,
     move_rows: 5,
     retire_rows: 5,
+    store_bytes: REBUILD_BATCH_BYTES,
     merge_pages: 8,
 };
 
@@ -532,8 +533,10 @@ fn results_are_identical_before_during_and_after_the_rebuild() {
     for step in &steps {
         match step {
             RebuildStep::Copied { documents, .. } => assert!(*documents <= 3),
-            RebuildStep::Moved { rows } => assert!(*rows <= 5),
-            RebuildStep::Retired { rows } => assert!(*rows <= 5),
+            // Small rows (document sizes, the page directory, log
+            // entries) go SMALL_ROWS_FACTOR times as many at a time.
+            RebuildStep::Moved { rows } => assert!(*rows <= 5 * SMALL_ROWS_FACTOR),
+            RebuildStep::Retired { rows } => assert!(*rows <= 5 * SMALL_ROWS_FACTOR),
             _ => {}
         }
     }
@@ -759,6 +762,33 @@ fn writes_during_the_rebuild_reach_the_new_index() {
     assert!(hits(store, account_id, "removed").is_empty());
 }
 
+#[test]
+fn writes_faster_than_the_copy_catches_up_do_not_hold_it_back() {
+    let mail = all_mail(30);
+    let old = OldStore::new(&mail);
+    let store = &old.store;
+    // Six changed conversations after every step, more than a step
+    // applies (four): the copy must end once every document is copied,
+    // and leave the rest of the log to the catch-up.
+    let mut froze = false;
+    for round in 0..200 {
+        let step = store.search_index_rebuild_step(SMALL).expect("steps");
+        if step == RebuildStep::Froze {
+            froze = true;
+            break;
+        }
+        for item in mail.iter().cycle().skip(round * 6).take(6) {
+            hydrate(store, item.id, &format!("busy afternoon {round}"));
+        }
+    }
+    assert!(froze, "the copy ended while writes kept coming");
+    // Once the writes stop, the catch-up drains the log and switches.
+    finish(store, SMALL, |_| {});
+    assert_eq!(documents(store), expected_documents(store));
+    integrity_check(store, "search_documents");
+    assert!(!hits(store, old.account_id, "busy").is_empty());
+}
+
 /// Runs `work` on `rebuilder` and returns the SQLite virtual machine
 /// steps its connection ran for it, FTS5's own statements included: a
 /// measure of the work that does not depend on the machine or on what
@@ -843,12 +873,15 @@ fn steps_that_write_the_store_are_bounded_whatever_its_size() {
         documents: 16,
         bytes: REBUILD_BATCH_BYTES,
         changes: 8,
-        move_rows: 16,
+        // Few enough that even the smaller store's page directory takes
+        // several steps, so both stores' steps are full ones.
+        move_rows: 4,
         retire_rows: 16,
+        store_bytes: REBUILD_BATCH_BYTES,
         merge_pages: 8,
     };
-    let (small, small_steps) = largest_store_steps(150, limits);
-    let (large, large_steps) = largest_store_steps(1_200, limits);
+    let (small, small_steps) = largest_store_steps(400, limits);
+    let (large, large_steps) = largest_store_steps(3_200, limits);
     assert!(large_steps > 4 * small_steps);
     assert_eq!(
         small.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
@@ -856,13 +889,74 @@ fn steps_that_write_the_store_are_bounded_whatever_its_size() {
     );
     eprintln!("VM steps of the store's write transactions: {small:?} then {large:?}");
     // Eight times the mail, and no step that holds the store's write lock
-    // does much more than the same kind of step in the smaller store.
+    // does much more than the same kind of step in the smaller store; and
+    // none more than renaming the two indexes, about 39,000 (some 30 ms of
+    // a 100,000-conversation store's write lock in `cargo bench -p
+    // zmail-store --bench search_index`).
+    for (name, steps) in &large {
+        assert!(*steps <= 40_000, "a {name} step took {steps} VM steps");
+    }
     for ((name, small), (_, large)) in small.iter().zip(&large) {
         assert!(
             *large <= small * 3 / 2,
             "the largest {name} step grew from {small} to {large} VM steps"
         );
     }
+}
+
+/// The SQLite VM steps this thread's connections to `store` ran for
+/// `work`.
+fn thread_vm_steps(store: &LocalStore, work: impl FnOnce()) -> u64 {
+    let counter = Arc::new(AtomicU64::new(0));
+    let install = |counter: Option<Arc<AtomicU64>>| {
+        // A thread keeps up to two connections to a store; both count.
+        let mut first = store.connection().expect("connection");
+        let mut second = store.connection().expect("connection");
+        for conn in [&mut first, &mut second] {
+            let handler = counter.clone().map(|counter| {
+                move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    false
+                }
+            });
+            conn.progress_handler(1, handler).expect("progress handler");
+        }
+    };
+    install(Some(counter.clone()));
+    work();
+    install(None);
+    counter.load(Ordering::Relaxed)
+}
+
+/// The VM steps of applying migration 0047 to an older store with
+/// `extra` generated conversations.
+fn migration_steps(extra: usize) -> u64 {
+    let origin = LocalStore::open_ephemeral().expect("store should open");
+    let account_id = origin
+        .create_demo_account(ProtocolKind::Imap)
+        .expect("account should be created");
+    origin
+        .replace_account_snapshot(account_id, &snapshot(&all_mail(extra)))
+        .expect("snapshot should apply");
+    roll_back_to_plain_index(&origin);
+    let steps = thread_vm_steps(&origin, || {
+        origin.apply_migrations().expect("migrates");
+    });
+    assert_eq!(
+        origin.search_index_rebuild().expect("reads"),
+        SearchIndexRebuild::Copying
+    );
+    steps
+}
+
+#[test]
+fn the_migration_does_the_same_work_whatever_the_store_size() {
+    let small = migration_steps(150);
+    let large = migration_steps(1_200);
+    assert!(
+        large <= small * 11 / 10,
+        "opening an older store grew from {small} to {large} VM steps"
+    );
 }
 
 /// Holds the store's write lock from another connection until dropped.
@@ -953,6 +1047,7 @@ fn a_step_copies_at_most_its_limits() {
         changes: 16,
         move_rows: 64,
         retire_rows: 64,
+        store_bytes: 32 * 1024,
         merge_pages: 8,
     };
     let mut copied = 0;

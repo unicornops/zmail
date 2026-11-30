@@ -18,7 +18,15 @@
 //!   and turning it on resumes after the next sync. Only Linux reports
 //!   battery power so far, and no platform reports a metered connection
 //!   (`zmail_sync::power`), which the rows say.
+//! - **Optimising search…**: a quiet line while the search index's
+//!   background rebuild (#250) is still building the new index; search
+//!   works from the old one meanwhile. Read when the section opens.
+//! - **Compact Store** gives back the space deleted mail and replaced
+//!   search indexes leave in the store file ([`LocalStore::compact`]), on a
+//!   background thread. Zmail never does it by itself: it takes minutes on
+//!   a large store, and changes and syncing wait for it.
 //!
+//! [`LocalStore::compact`]: zmail_store::LocalStore::compact
 //! [`UiPreferences`]: zmail_core::preferences::UiPreferences
 
 use gpui::{
@@ -30,7 +38,8 @@ use zmail_core::preferences::UiPreferences;
 use super::{
     SettingsEvent, SettingsHost, apply_to_workspace, group_heading, section_heading, setting_row,
 };
-use crate::components::{ComponentTheme, Select, SelectEvent};
+use crate::components::{Button, ComponentTheme, Select, SelectEvent};
+use crate::widgets::format_size;
 
 /// Width of the section's pickers.
 const SELECT_WIDTH: f32 = 200.0;
@@ -59,6 +68,10 @@ pub(crate) struct MailSettings {
     indexing: Switch,
     index_on_battery: Switch,
     index_on_metered: Switch,
+    /// Whether the search index's rebuild is still building the new index.
+    optimising_search: bool,
+    /// Whether a compaction runs.
+    compacting: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -153,6 +166,8 @@ impl MailSettings {
             indexing,
             index_on_battery,
             index_on_metered,
+            optimising_search: false,
+            compacting: false,
             _subscriptions: subscriptions,
         };
         this.reload(cx);
@@ -161,10 +176,11 @@ impl MailSettings {
 
     /// Show the saved choices.
     pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
-        let preferences = SettingsHost::get(cx)
-            .store
-            .ui_preferences()
-            .unwrap_or_default();
+        let store = &SettingsHost::get(cx).store;
+        let preferences = store.ui_preferences().unwrap_or_default();
+        self.optimising_search = store
+            .search_index_rebuild()
+            .is_ok_and(|rebuild| rebuild.is_optimising());
         for switch in self.switches() {
             let on = (switch.get)(&preferences);
             let index = switch.choice.iter().position(|(value, _)| *value == on);
@@ -188,6 +204,35 @@ impl MailSettings {
         }
     }
 
+    /// Compacts the store on a background thread and says how it went.
+    fn compact(&mut self, cx: &mut Context<Self>) {
+        if self.compacting {
+            return;
+        }
+        self.compacting = true;
+        cx.notify();
+        let store = SettingsHost::get(cx).store.clone();
+        let compacting = cx.background_spawn(async move { store.compact() });
+        cx.spawn(async move |this, cx| {
+            let report = compacting.await;
+            let _ = this.update(cx, |this, cx| {
+                this.compacting = false;
+                match report {
+                    Ok(report) => cx.emit(SettingsEvent::Status(format!(
+                        "Compacted the store from {} to {}.",
+                        format_size(report.before_bytes),
+                        format_size(report.after_bytes)
+                    ))),
+                    Err(error) => cx.emit(SettingsEvent::Error(format!(
+                        "Could not compact the store: {error:#}"
+                    ))),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn switches(&self) -> [&Switch; 6] {
         [
             &self.html_as_text,
@@ -199,15 +244,17 @@ impl MailSettings {
         ]
     }
 
-    /// Whether the "Optimising search…" line shows, for tests. Stub.
+    /// Whether the "Optimising search…" line shows, for tests.
     #[cfg(test)]
     pub(crate) fn optimising_search(&self) -> bool {
-        false
+        self.optimising_search
     }
 
-    /// Presses Compact Store, for tests. Stub.
+    /// Presses Compact Store, for tests.
     #[cfg(test)]
-    pub(crate) fn press_compact(&mut self, _cx: &mut Context<Self>) {}
+    pub(crate) fn press_compact(&mut self, cx: &mut Context<Self>) {
+        self.compact(cx);
+    }
 
     /// The pickers, in the order they show, for tests to drive.
     #[cfg(test)]
@@ -282,6 +329,38 @@ impl Render for MailSettings {
                         .into(),
                 ),
                 self.index_on_metered.select.clone(),
+                &colors,
+            ))
+            .when(self.optimising_search, |section| {
+                section.child(setting_row(
+                    "Optimising search…",
+                    Some(
+                        "Zmail is rebuilding its search index so that short words search faster. It works a little at a time while you are not using Zmail, and search works as before meanwhile."
+                            .into(),
+                    ),
+                    div().debug_selector(|| "optimising-search".into()),
+                    &colors,
+                ))
+            })
+            .child(group_heading("Storage", &colors))
+            .child(setting_row(
+                "Compact store",
+                Some(
+                    "Gives back the space deleted mail and replaced search indexes leave inside the store file. On a large mailbox this takes a few minutes, and syncing and changes wait until it finishes. Zmail never does this by itself."
+                        .into(),
+                ),
+                div().debug_selector(|| "compact-store".into()).child(
+                    Button::new(
+                        "compact-store",
+                        if self.compacting {
+                            "Compacting…"
+                        } else {
+                            "Compact Store"
+                        },
+                    )
+                    .disabled(self.compacting)
+                    .on_click(cx.listener(|this, _, _, cx| this.compact(cx))),
+                ),
                 &colors,
             ))
     }

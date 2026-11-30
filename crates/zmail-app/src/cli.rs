@@ -39,6 +39,8 @@ pub(crate) enum Command {
     },
     ResetStore,
     RotateKey,
+    /// `compact`: give the store file's free space back (`VACUUM`).
+    Compact,
     DeadOps {
         account_id: Option<i64>,
     },
@@ -69,6 +71,8 @@ pub(crate) enum Command {
         server: bool,
     },
     IndexAccount(i64),
+    /// `index --search`: finish the search index's rebuild now (#250).
+    IndexSearch,
     ReadThread(i64),
     ListAttachments(i64),
     SaveAttachment {
@@ -217,6 +221,11 @@ const YES: Opt = Opt {
     value: None,
     help: "Don't ask first (needed off a terminal)",
 };
+const SEARCH_INDEX: Opt = Opt {
+    name: "--search",
+    value: None,
+    help: "Finish rebuilding the search index now, instead of an account's bodies",
+};
 const SERVER: Opt = Opt {
     name: "--server",
     value: None,
@@ -303,14 +312,24 @@ pub(crate) static COMMANDS: &[Spec] = &[
     Spec {
         name: "index",
         args: &["ACCOUNT"],
-        required: 1,
+        required: 0,
         rest: false,
-        options: &[FORCE],
+        options: &[SEARCH_INDEX, FORCE],
         summary: "Fetch and index message bodies for search",
-        details: "",
+        details: "With --search instead of ACCOUNT, finishes the background rebuild of \
+                  the search index after an upgrade, which the desktop app and the \
+                  terminal UI otherwise do while you are idle. It works in small steps, \
+                  so Zmail stays usable meanwhile, and only where no other Zmail syncs \
+                  the store (unless --force).",
         group: Group::Mail,
         available: true,
-        build: |args| Ok(Command::IndexAccount(args.id(0)?)),
+        build: |args| {
+            if args.flag(SEARCH_INDEX.name) {
+                Ok(Command::IndexSearch)
+            } else {
+                Ok(Command::IndexAccount(args.id(0)?))
+            }
+        },
     },
     Spec {
         name: "read",
@@ -772,6 +791,22 @@ pub(crate) static COMMANDS: &[Spec] = &[
                 directory: args.arg(0).map(PathBuf::from),
             })
         },
+    },
+    Spec {
+        name: "compact",
+        args: &[],
+        required: 0,
+        rest: false,
+        options: &[],
+        summary: "Give the store's free space back (takes a while)",
+        details: "Rewrites the store without the space deleted mail and replaced search \
+                  indexes left (SQLite's VACUUM). On a large store this takes minutes, \
+                  and changes and syncing wait for it, so it is best run with Zmail \
+                  closed. It also lets later search index rebuilds give their space back \
+                  by themselves.",
+        group: Group::Store,
+        available: true,
+        build: |_| Ok(Command::Compact),
     },
     Spec {
         name: "rotate-key",
@@ -1271,9 +1306,9 @@ mod tests {
     }
 
     /// Arguments that satisfy `spec`: a valid value for each required one.
-    fn minimal_line(spec: &Spec) -> String {
+    fn line_with(spec: &Spec, count: usize) -> String {
         let mut line = spec.name.to_owned();
-        for arg in &spec.args[..spec.required] {
+        for arg in &spec.args[..count] {
             line.push(' ');
             line.push_str(match *arg {
                 "VIEW" => "inbox",
@@ -1286,6 +1321,18 @@ mod tests {
             });
         }
         line
+    }
+
+    /// The shortest line that parses: the required arguments, or all of
+    /// them for a command whose option can stand in for its argument
+    /// (`index ACCOUNT` or `index --search`).
+    fn minimal_line(spec: &Spec) -> String {
+        let line = line_with(spec, spec.required);
+        if parse_line(&line).is_ok() {
+            line
+        } else {
+            line_with(spec, spec.args.len())
+        }
     }
 
     #[test]
