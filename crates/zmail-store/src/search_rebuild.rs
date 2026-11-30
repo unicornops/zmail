@@ -133,7 +133,8 @@ pub const REBUILD_SCRATCH_CHECKPOINT_EVERY: usize = 4;
 /// checkpoint wrote would take at this rate. Counted from the pages each
 /// checkpoint copies (written once into the write-ahead log and once into
 /// the database): all of the scratch database's, and the store's after a
-/// step that wrote it.
+/// step that wrote it (the store's log is checkpointed just before such a
+/// step too, so the app's pages are not counted).
 pub const REBUILD_IO_BYTES_PER_SECOND: u64 = 2 * 1024 * 1024;
 /// The free space a phase that writes a copy of the index (the copy into
 /// the scratch database, and the move into the store) needs: this times
@@ -870,9 +871,7 @@ impl<'a> SearchRebuilder<'a> {
             frames += copied;
             self.checkpointed[index] = Some(checkpointed);
         }
-        // Stub: what was written is not counted yet.
-        let _ = (frames, page);
-        Ok(0)
+        Ok(u64::try_from(frames).unwrap_or(0) * page * 2)
     }
 
     /// How far the rebuild got, per mille: the copy is most of the work
@@ -954,10 +953,6 @@ impl<'a> SearchRebuilder<'a> {
     /// writes a copy of the index: the copy into a scratch database not
     /// yet made, or the move into the store not yet begun.
     fn space_needed(&mut self) -> Result<Option<u64>> {
-        // Stub: no free space check yet.
-        if self.attached.is_none() || self.attached.is_some() {
-            return Ok(None);
-        }
         let Some(state) = state(&self.conn)? else {
             return Ok(None);
         };
@@ -1382,16 +1377,22 @@ fn estimate_index_bytes(conn: &Connection) -> Result<u64> {
 /// The free space on the disk that holds `path`, where the platform can
 /// tell (Unix); `None` elsewhere, and unknown never holds the rebuild back.
 pub fn available_bytes(path: &Path) -> Option<u64> {
-    // Stub: the free space is not looked at yet.
-    let _ = path;
-    None
+    #[cfg(unix)]
+    {
+        let directory = path.parent().unwrap_or(path);
+        let stats = rustix::fs::statvfs(directory).ok()?;
+        Some(stats.f_bavail.saturating_mul(stats.f_frsize))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// How long writing `bytes` takes at [`REBUILD_IO_BYTES_PER_SECOND`].
 pub fn io_pause(bytes: u64) -> Duration {
-    // Stub: no disk budget yet.
-    let _ = bytes;
-    Duration::ZERO
+    Duration::from_secs_f64(bytes as f64 / REBUILD_IO_BYTES_PER_SECOND as f64)
 }
 
 /// `(generation, phase)` as this transaction sees it.
@@ -1720,7 +1721,14 @@ impl LocalStore {
                     continue;
                 }
             }
-            observer.step_begins(self.search_index_rebuild()? == SearchIndexRebuild::Copying);
+            let copying = self.search_index_rebuild()? == SearchIndexRebuild::Copying;
+            if !copying {
+                // Copy what the app wrote since the last checkpoint first
+                // (as its own commits would), so that the checkpoint after
+                // the step counts only what the step wrote.
+                rebuilder.checkpoint(true, false)?;
+            }
+            observer.step_begins(copying);
             let step_started = Instant::now();
             let step = rebuilder.step(RebuildLimits::default())?;
             observer.step_ended(step, step_started.elapsed());

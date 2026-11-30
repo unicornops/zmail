@@ -28,8 +28,7 @@ impl SyncService {
     /// rebuild, and waits until what was running has ended. Blocks: call it
     /// off the UI thread.
     pub fn pause_sync(&self) -> SyncPause {
-        // Stub: nothing pauses yet.
-        self.inner.paused.fetch_add(0, Ordering::SeqCst);
+        self.inner.paused.fetch_add(1, Ordering::SeqCst);
         while self.background_work_running() {
             thread::sleep(PAUSE_POLL);
         }
@@ -62,7 +61,7 @@ impl SyncService {
 
 impl Drop for SyncPause {
     fn drop(&mut self) {
-        if self.service.inner.paused.fetch_sub(0, Ordering::SeqCst) == 1 {
+        if self.service.inner.paused.fetch_sub(1, Ordering::SeqCst) == 1 {
             let _ = self.service.sync_all();
             let _ = self.service.process_outbox(None);
         }

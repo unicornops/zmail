@@ -7,10 +7,10 @@
 //! ZMAIL_SEARCH_BENCH_NO_PAUSE=1 ZMAIL_SEARCH_BENCH_SIZES=1000000 cargo bench -p zmail-store --bench search_index
 //! ```
 //!
-//! `ZMAIL_SEARCH_BENCH_NO_PAUSE=1` leaves out the sleep after each step,
-//! so a large rebuild runs in its working time alone (the paced rebuild
-//! takes about ten times as long); the latencies "during" are then the
-//! worst case of a rebuild that never pauses.
+//! `ZMAIL_SEARCH_BENCH_NO_PAUSE=1` runs the rebuild without its pauses
+//! (as `zmail-app index --search` does); `ZMAIL_SEARCH_BENCH_STOP_AFTER_SECS`
+//! stops it after that long, to measure part of a long run;
+//! `ZMAIL_SEARCH_BENCH_IDLE_SAMPLES` sets the idle baseline (3,000).
 //!
 //! For each size, an encrypted store on disk holds the dataset of the UI's
 //! `performance_budgets` (an Inbox of that many one-message conversations
@@ -21,17 +21,21 @@
 //!
 //! 1. **Before**: each query of [`QUERIES`] in the Inbox's folder scope for
 //!    the first page of 100, as the search field asks (the warm median of
-//!    [`RUNS`]); the index's and the store's size; and the latency of a
-//!    user action (marking a conversation read), a sync write (storing a
-//!    body, which re-indexes its conversation) and a scroll (a page of 100
-//!    at a random offset), with nothing else running.
-//! 2. **During**: the rebuild runs on a thread of its own, step by step as
-//!    `run_search_index_rebuild` runs it but with its gate always open (no
-//!    waiting for an idle user or a finished sync: the worst case), while
-//!    this thread keeps acting, writing and scrolling every 40 ms. Reports
-//!    the total time, the time working, the duty cycle, each kind of
-//!    step's times, and the latencies again.
-//! 3. **After**: the queries and sizes again, on the new index.
+//!    [`RUNS`]); the index's and the store's size; a sync write of new mail
+//!    ([`STEADY_WRITES`]); and the latency of a user action (marking a
+//!    conversation read), a sync write (storing a body, which re-indexes
+//!    its conversation) and a scroll (a page of 100 at a random offset),
+//!    one of each every 40 ms with nothing else running.
+//! 2. **During**: the rebuild runs on a thread of its own, through the
+//!    app's own loop (`run_search_index_rebuild_with`, paced as the app
+//!    paces it) with its gate always open (no waiting for an idle user or a
+//!    finished sync: the worst case), while this thread keeps sampling.
+//!    Reports the total time, the time working, the duty cycle, what the
+//!    checkpoints wrote, each kind of step's times and writes, the
+//!    latencies' percentiles, and what the rebuild was doing when each slow
+//!    sample began.
+//! 3. **After**: the queries, sizes and sync writes again, on the new
+//!    index.
 //!
 //! The tables are Markdown, for `docs/performance.md`. Not part of CI.
 
@@ -40,7 +44,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -54,8 +58,7 @@ use zmail_security::vault::{KeyId, StoreKey};
 use zmail_store::{
     LocalStore,
     search_rebuild::{
-        REBUILD_CHECKPOINT_EVERY, REBUILD_CONTENDED_PAUSE, REBUILD_MIN_PAUSE, RebuildLimits,
-        RebuildStep, SearchIndexRebuild, pause_after,
+        Gate, Pace, RebuildGate, RebuildObserver, RebuildStep, SearchIndexRebuild, available_bytes,
     },
 };
 use zmail_test_support::{SyntheticMailboxSpec, reader_stress_threads};
@@ -83,7 +86,10 @@ const ARCHIVE: usize = 20_000;
 /// The pause between two latency samples while the rebuild runs.
 const SAMPLE_GAP: Duration = Duration::from_millis(40);
 /// Samples of each latency taken with nothing else running.
-const BASELINE_SAMPLES: usize = 200;
+const BASELINE_SAMPLES: usize = 3_000;
+/// How many new messages the steady-state sync writes carry, and how
+/// many of each are timed.
+const STEADY_WRITES: &[(usize, usize)] = &[(1, 21), (64, 11), (1_024, 5)];
 
 fn key() -> StoreKey {
     StoreKey::from_fixture(KeyId::from_bytes([0x25; 16]), [0x50; 32])
@@ -247,11 +253,56 @@ fn median(mut samples: Vec<Duration>) -> Duration {
     samples[samples.len() / 2]
 }
 
-/// The median, 95th percentile and largest of `samples`.
-fn spread(mut samples: Vec<Duration>) -> (Duration, Duration, Duration) {
+/// The median, 95th, 99th and 99.9th percentiles and largest of
+/// `samples`.
+fn spread(mut samples: Vec<Duration>) -> [Duration; 5] {
     samples.sort_unstable();
     let at = |share: f64| samples[((samples.len() - 1) as f64 * share).round() as usize];
-    (at(0.5), at(0.95), at(1.0))
+    [at(0.5), at(0.95), at(0.99), at(0.999), at(1.0)]
+}
+
+/// A sync write of `count` new conversations into the Inbox, as a sync
+/// merges new mail: its time.
+fn steady_write(store: &LocalStore, seeded: &Seeded, round: usize, count: usize) -> Duration {
+    let mut snapshot = SyntheticMailboxSpec {
+        mailbox_count: 1,
+        threads_per_mailbox: count,
+        messages_per_thread: 1,
+        average_body_bytes: 600,
+    }
+    .snapshot(1_000 + round as u64, 1);
+    let mailbox = &mut snapshot.mailboxes[0];
+    mailbox.name = "INBOX".to_owned();
+    mailbox.role = Some("inbox".to_owned());
+    for thread in &mut mailbox.threads {
+        thread.remote_thread_id = format!("steady-{round}-{}", thread.remote_thread_id);
+        for message in &mut thread.messages {
+            message.remote_id = format!("steady-{round}-{}", message.remote_id);
+        }
+    }
+    let started = Instant::now();
+    store
+        .merge_account_snapshot(seeded.account_id, &snapshot)
+        .expect("the new mail is stored");
+    started.elapsed()
+}
+
+/// The median time of each size of [`STEADY_WRITES`].
+fn steady_writes(store: &LocalStore, seeded: &Seeded, first_round: usize) -> Vec<Duration> {
+    let mut round = first_round;
+    STEADY_WRITES
+        .iter()
+        .map(|(count, runs)| {
+            median(
+                (0..*runs)
+                    .map(|_| {
+                        round += 1;
+                        steady_write(store, seeded, round, *count)
+                    })
+                    .collect(),
+            )
+        })
+        .collect()
 }
 
 fn ms(duration: Duration) -> String {
@@ -433,6 +484,15 @@ fn sample(
 struct Rebuilt {
     steps: Vec<(&'static str, Duration)>,
     elapsed: Duration,
+    /// Whether it got to the end (or was stopped by
+    /// `ZMAIL_SEARCH_BENCH_STOP_AFTER_SECS`).
+    finished: bool,
+    /// Bytes its checkpoints wrote, about.
+    written: u64,
+    /// The same by the kind of step before each checkpoint.
+    written_by: Vec<(&'static str, u64)>,
+    /// Time it waited for free space.
+    held: Duration,
 }
 
 impl Rebuilt {
@@ -441,17 +501,19 @@ impl Rebuilt {
     }
 }
 
-/// The rebuild as `LocalStore::run_search_index_rebuild` runs it with its
-/// gate always open, timing each step (its write transaction) and each
-/// checkpoint.
-fn rebuild(store: &LocalStore, paced: bool, doing: &AtomicU8) -> Rebuilt {
-    let started = Instant::now();
-    let mut steps = Vec::new();
-    let mut unchecked = 0;
-    let mut rebuilder = store.search_index_rebuilder().expect("the rebuilder opens");
-    loop {
-        let copying = store.search_index_rebuild().expect("reads") == SearchIndexRebuild::Copying;
-        doing.store(
+/// Records each step and checkpoint of a run, and tells the sampler what
+/// the rebuild is doing.
+struct Observer<'a> {
+    doing: &'a AtomicU8,
+    steps: std::sync::Mutex<Vec<(&'static str, Duration)>>,
+    written: AtomicU64,
+    /// Bytes the checkpoints wrote, by the kind of step before them.
+    written_by: std::sync::Mutex<Vec<(&'static str, u64)>>,
+}
+
+impl RebuildObserver for Observer<'_> {
+    fn step_begins(&self, copying: bool) {
+        self.doing.store(
             if copying {
                 Doing::COPYING
             } else {
@@ -459,13 +521,11 @@ fn rebuild(store: &LocalStore, paced: bool, doing: &AtomicU8) -> Rebuilt {
             },
             Ordering::SeqCst,
         );
-        let step_started = Instant::now();
-        let step = rebuilder
-            .step(RebuildLimits::default())
-            .expect("the step runs");
-        let time = step_started.elapsed();
+    }
+
+    fn step_ended(&self, step: RebuildStep, took: Duration) {
         let kind = match step {
-            RebuildStep::Done => break,
+            RebuildStep::Done => return,
             RebuildStep::Contended => "contended",
             RebuildStep::Copied { .. } => "copy",
             RebuildStep::Froze => "freeze",
@@ -475,38 +535,74 @@ fn rebuild(store: &LocalStore, paced: bool, doing: &AtomicU8) -> Rebuilt {
             RebuildStep::Retired { .. } => "retire",
             RebuildStep::Finished => "finish",
         };
-        steps.push((kind, time));
-        if kind == "contended" {
-            thread::sleep(if paced {
-                REBUILD_CONTENDED_PAUSE
-            } else {
-                REBUILD_MIN_PAUSE
-            });
-            continue;
-        }
-        unchecked += 1;
-        let mut checkpoint = Duration::ZERO;
-        if unchecked >= REBUILD_CHECKPOINT_EVERY || matches!(kind, "switch" | "finish") {
-            doing.store(Doing::CHECKPOINTING, Ordering::SeqCst);
-            let checkpoint_started = Instant::now();
-            rebuilder.checkpoint().expect("checkpoints");
-            checkpoint = checkpoint_started.elapsed();
-            steps.push(("checkpoint", checkpoint));
-            unchecked = 0;
-        }
-        if kind == "finish" {
-            break;
-        }
-        doing.store(Doing::SLEEPING, Ordering::SeqCst);
-        if kind == "catch up" {
-            thread::sleep(REBUILD_MIN_PAUSE);
-        } else if paced {
-            thread::sleep(pause_after(time + checkpoint));
+        self.steps.lock().expect("steps").push((kind, took));
+    }
+
+    fn checkpoint_begins(&self) {
+        self.doing.store(Doing::CHECKPOINTING, Ordering::SeqCst);
+    }
+
+    fn checkpoint_ended(&self, took: Duration, bytes: u64) {
+        let mut steps = self.steps.lock().expect("steps");
+        let kind = steps.last().map_or("copy", |(kind, _)| *kind);
+        steps.push(("checkpoint", took));
+        self.written.fetch_add(bytes, Ordering::SeqCst);
+        let mut written_by = self.written_by.lock().expect("written");
+        match written_by.iter_mut().find(|(name, _)| *name == kind) {
+            Some((_, total)) => *total += bytes,
+            None => written_by.push((kind, bytes)),
         }
     }
+
+    fn sleeps(&self) {
+        self.doing.store(Doing::SLEEPING, Ordering::SeqCst);
+    }
+}
+
+/// The rebuild as the app's worker runs it
+/// (`LocalStore::run_search_index_rebuild`), but with its gate always
+/// open, timing each step (its write transaction) and each checkpoint.
+fn rebuild(store: &LocalStore, paced: bool, doing: &AtomicU8) -> Rebuilt {
+    let observer = Observer {
+        doing,
+        steps: std::sync::Mutex::new(Vec::new()),
+        written: AtomicU64::new(0),
+        written_by: std::sync::Mutex::new(Vec::new()),
+    };
+    let report = store
+        .run_search_index_rebuild_with(
+            &AlwaysGo(
+                env::var("ZMAIL_SEARCH_BENCH_STOP_AFTER_SECS")
+                    .ok()
+                    .and_then(|secs| secs.parse().ok())
+                    .map(|secs| Instant::now() + Duration::from_secs(secs)),
+            ),
+            if paced { Pace::DutyCycle } else { Pace::Flat },
+            &available_bytes,
+            &observer,
+        )
+        .expect("the rebuild runs");
+    doing.store(Doing::SLEEPING, Ordering::SeqCst);
     Rebuilt {
-        steps,
-        elapsed: started.elapsed(),
+        steps: observer.steps.into_inner().expect("steps"),
+        elapsed: report.elapsed,
+        finished: report.finished,
+        written: observer.written.load(Ordering::SeqCst),
+        written_by: observer.written_by.into_inner().expect("written"),
+        held: report.held,
+    }
+}
+
+/// The rebuild with its gate always open, the worst case for the app,
+/// until an optional deadline.
+struct AlwaysGo(Option<Instant>);
+
+impl RebuildGate for AlwaysGo {
+    fn gate(&self) -> Gate {
+        match self.0 {
+            Some(deadline) if Instant::now() >= deadline => Gate::Stop,
+            _ => Gate::Go,
+        }
     }
 }
 
@@ -522,6 +618,10 @@ struct Run {
     report: Rebuilt,
     open_after_upgrade: Duration,
     later_open: Duration,
+    steady_before: Vec<Duration>,
+    steady_after: Vec<Duration>,
+    /// Where a rebuild stopped early got to, in percent.
+    stopped_at: Option<u8>,
 }
 
 fn run(size: usize, root: &Path) -> Run {
@@ -543,11 +643,16 @@ fn run(size: usize, root: &Path) -> Run {
     let seeded = seeded(&store);
     let sizes_before = sizes_of(&path);
     let before = search_medians(&store, &seeded);
+    let steady_before = steady_writes(&store, &seeded, 0);
 
     let mut random = Lcg(42);
     let doing = Arc::new(AtomicU8::new(Doing::SLEEPING));
     let mut idle = Latencies::default();
-    for round in 0..BASELINE_SAMPLES {
+    let baseline = env::var("ZMAIL_SEARCH_BENCH_IDLE_SAMPLES")
+        .ok()
+        .and_then(|samples| samples.parse().ok())
+        .unwrap_or(BASELINE_SAMPLES);
+    for round in 0..baseline {
         sample(&store, &seeded, round, &mut random, &doing, &mut idle);
         thread::sleep(SAMPLE_GAP);
     }
@@ -569,13 +674,39 @@ fn run(size: usize, root: &Path) -> Run {
             .expect("the worker starts")
     };
     let mut during = Latencies::default();
-    let mut round = BASELINE_SAMPLES;
+    let mut round = baseline;
     while !done.load(Ordering::SeqCst) {
         sample(&store, &seeded, round, &mut random, &doing, &mut during);
         round += 1;
         thread::sleep(SAMPLE_GAP);
     }
     let report = worker.join().expect("the worker finishes");
+    if !report.finished {
+        // Stopped early: what it did so far, and how far it got.
+        let progress = store.search_index_rebuild_progress().expect("reads");
+        eprintln!("stopped at {}% ({:?})", progress.percent, progress.state);
+        let _ = fs::remove_dir_all(&dir);
+        return Run {
+            size,
+            seeding,
+            after: before.clone(),
+            before,
+            sizes_after: Sizes {
+                index_bytes: 0,
+                file_bytes: 0,
+                free_bytes: 0,
+            },
+            sizes_before,
+            idle,
+            during,
+            report,
+            open_after_upgrade,
+            later_open: Duration::ZERO,
+            steady_after: steady_before.clone(),
+            steady_before,
+            stopped_at: Some(progress.percent),
+        };
+    }
     assert_eq!(
         store.search_index_rebuild().expect("reads"),
         SearchIndexRebuild::Done
@@ -585,6 +716,7 @@ fn run(size: usize, root: &Path) -> Run {
         .expect("checkpoint");
     let sizes_after = sizes_of(&path);
     let after = search_medians(&store, &seeded);
+    let steady_after = steady_writes(&store, &seeded, 1_000);
     drop(store);
     // An open with nothing to migrate, for comparison with the first.
     let started = Instant::now();
@@ -603,6 +735,9 @@ fn run(size: usize, root: &Path) -> Run {
         report,
         open_after_upgrade,
         later_open,
+        steady_before,
+        steady_after,
+        stopped_at: None,
     }
 }
 
@@ -645,12 +780,22 @@ fn print(run: &Run) {
     if env::var_os("ZMAIL_SEARCH_BENCH_NO_PAUSE").is_some() {
         println!("\nThe rebuild ran without its pauses.");
     }
+    if let Some(percent) = run.stopped_at {
+        println!(
+            "\nThe rebuild was stopped at {percent}% (`ZMAIL_SEARCH_BENCH_STOP_AFTER_SECS`): \
+             the \"after\" columns repeat \"before\"."
+        );
+    }
     println!(
-        "\nRebuild: {:.1} s in all, {:.1} s of it in {} steps, duty cycle {:.1}%.\n",
+        "\nRebuild: {:.1} s in all, {:.1} s of it in {} steps, duty cycle {:.1}%; its \
+         checkpoints wrote about {} ({:.2} MB/s over the run); {:.0} s waiting for free space.\n",
         report.elapsed.as_secs_f64(),
         busy.as_secs_f64(),
         report.steps.len(),
         100. * busy.as_secs_f64() / report.elapsed.as_secs_f64().max(f64::EPSILON),
+        mb(report.written),
+        report.written as f64 / 1_000_000. / report.elapsed.as_secs_f64().max(f64::EPSILON),
+        report.held.as_secs_f64(),
     );
     let store_lock = |kind: &str| {
         matches!(
@@ -671,7 +816,9 @@ fn print(run: &Run) {
          Longest hold of the store's write lock: {}.\n",
         ms(longest_store_lock)
     );
-    println!("| Step | Count | Total | Median | p99 | Longest |\n|---|---|---|---|---|---|");
+    println!(
+        "| Step | Count | Total | Median | p99 | Longest | Written |\n|---|---|---|---|---|---|---|"
+    );
     for kind in [
         "copy",
         "freeze",
@@ -697,8 +844,13 @@ fn print(run: &Run) {
         let mut sorted = times;
         sorted.sort_unstable();
         let at = |share: f64| sorted[((count - 1) as f64 * share).round() as usize];
+        let written = report
+            .written_by
+            .iter()
+            .find(|(name, _)| *name == kind)
+            .map_or(String::new(), |(_, bytes)| mb(*bytes));
         println!(
-            "| {kind} | {count} | {:.1} s | {} | {} | {} |",
+            "| {kind} | {count} | {:.1} s | {} | {} | {} | {written} |",
             total.as_secs_f64(),
             ms(at(0.5)),
             ms(at(0.99)),
@@ -706,8 +858,18 @@ fn print(run: &Run) {
         );
     }
     println!();
-    println!("| Latency | Idle: median / p95 / max | During the rebuild: median / p95 / max |");
+    println!(
+        "| Latency: median / p95 / p99 / p99.9 / max | Idle (n = {}) | During the rebuild (n = {}) |",
+        run.idle.action.len(),
+        run.during.action.len()
+    );
     println!("|---|---|---|");
+    let row = |samples: &[Duration]| {
+        spread(samples.to_vec())
+            .map(|value| format!("{:.1}", value.as_secs_f64() * 1_000.))
+            .join(" / ")
+            + " ms"
+    };
     for (name, idle, during) in [
         ("Action (mark read)", &run.idle.action, &run.during.action),
         (
@@ -717,18 +879,7 @@ fn print(run: &Run) {
         ),
         ("Scroll (page of 100)", &run.idle.scroll, &run.during.scroll),
     ] {
-        let (a, b, c) = spread(idle.clone());
-        let (d, e, f) = spread(during.clone());
-        println!(
-            "| {name} | {} / {} / {} | {} / {} / {} (n = {}) |",
-            ms(a),
-            ms(b),
-            ms(c),
-            ms(d),
-            ms(e),
-            ms(f),
-            during.len()
-        );
+        println!("| {name} | {} | {} |", row(idle), row(during));
     }
     let mut slow = [0_usize; 4];
     for was in &run.during.slow {
@@ -745,6 +896,23 @@ fn print(run: &Run) {
             .collect::<Vec<_>>()
             .join(", ")
     );
+    println!(
+        "\nA sync write of new mail (`merge_account_snapshot` into the Inbox), median, \
+         on the old index before the rebuild and on the new one after:\n"
+    );
+    println!("| New messages | Before | After | Ratio |\n|---|---|---|---|");
+    for (((count, _), before), after) in STEADY_WRITES
+        .iter()
+        .zip(&run.steady_before)
+        .zip(&run.steady_after)
+    {
+        println!(
+            "| {count} | {} | {} | {:.2} |",
+            ms(*before),
+            ms(*after),
+            after.as_secs_f64() / before.as_secs_f64().max(f64::EPSILON)
+        );
+    }
 }
 
 fn main() {

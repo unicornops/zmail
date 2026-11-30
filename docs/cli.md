@@ -211,7 +211,7 @@ After an upgrade that rebuilds the search index (as the one that added one- and 
 
 ## The mail store
 
-`compact` gives back the space deleted mail and replaced search indexes leave inside the store file (SQLite's `VACUUM`, the same as Settings → Mail → Compact Store). On a large store it takes minutes, and changes and syncing wait for it, so it is best run with Zmail closed. Zmail never compacts by itself. It also turns on incremental auto-vacuum, so later search index rebuilds give their space back as they go.
+`compact` gives back the space deleted mail and replaced search indexes leave inside the store file (SQLite's `VACUUM`, the same as Settings → Mail → Compact Store). On a large store it takes minutes. It stops with an error while another Zmail syncs the store (quit it, or use Compact Store in its Settings, which pauses its sync), and no Zmail starts syncing until it is over. Zmail never compacts by itself. It also turns on incremental auto-vacuum, so later search index rebuilds give their space back as they go.
 
 `backup [DIRECTORY]` backs up the encrypted store (to `backups` beside the store by default, keeping the 10 newest; backups are encrypted with the store's key). `rotate-key` re-encrypts the store with a new key (quit Zmail first; backups made with the old key no longer open). `reset-store` starts over when the store's key is lost: it moves the unreadable store aside, and refuses while the store still unlocks. See [ADR 0005](./adr/0005-store-encryption.md) and [Where Zmail keeps its data](./install.md#where-zmail-keeps-its-data).
 
