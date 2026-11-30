@@ -32,7 +32,7 @@ use zmail_security::sanitize_html_for_display;
 use zmail_smtp::render_rfc822_message;
 
 pub use auto_reply::{ServerAutoReply, update_auto_reply};
-pub use body_index::{BodyIndexSession, IndexedBodies};
+pub use body_index::{BodyIndexSession, IndexedBodies, fetch_message_bodies};
 pub use identities::{create_server_identity, destroy_server_identity, update_server_identity};
 pub use push::{
     PUSH_PING_INTERVAL, PushEnd, PushEvent, PushPreference, PushTransport, watch_mail_changes,

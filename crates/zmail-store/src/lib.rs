@@ -2800,7 +2800,9 @@ impl LocalStore {
     /// migration 0025, or a Proton message known only from its metadata):
     /// on IMAP and Proton accounts the body fetch reads them, and on JMAP
     /// accounts [`Self::set_message_headers`] stores them from a small
-    /// `Email/get`.
+    /// `Email/get`. A JMAP message with no body at all (evicted by the disk
+    /// budget, or left out by the server) is fetched with its body
+    /// ([`Self::messages_without_bodies`], #641).
     pub fn messages_missing_bodies(&self, thread_id: i64) -> Result<Option<Vec<(i64, String)>>> {
         let conn = self.connection()?;
         let exists: Option<i64> = conn
@@ -2836,6 +2838,23 @@ impl LocalStore {
             .collect::<rusqlite::Result<Vec<_>>>()
             .context("failed to list the messages missing bodies")?;
         Ok(Some(rows))
+    }
+
+    /// The messages of thread `thread_id` with no body at all, neither text
+    /// nor HTML: never hydrated, or evicted by the disk budget. Of the
+    /// messages [`Self::messages_missing_bodies`] lists, these need their
+    /// bodies on JMAP accounts, and the rest only their headers (#641).
+    pub fn messages_without_bodies(&self, thread_id: i64) -> Result<Vec<i64>> {
+        let conn = self.connection()?;
+        let mut statement = conn.prepare(
+            "SELECT id FROM messages \
+             WHERE thread_id = ?1 AND body_text IS NULL AND sanitized_html IS NULL",
+        )?;
+        let ids = statement
+            .query_map(params![thread_id], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("failed to list the messages without bodies")?;
+        Ok(ids)
     }
 
     /// Stores the headers read from message `message_id` (a JMAP

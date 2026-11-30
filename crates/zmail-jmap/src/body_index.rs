@@ -6,6 +6,10 @@
 //! `BodyIndexSession` does: one connection for a pass, sizes first so
 //! emails over the cap never download in the background, then the bodies,
 //! read into the stored fields exactly as a sync reads them.
+//!
+//! Opening one of those emails fetches its body at once with
+//! [`fetch_message_bodies`], whatever its size, and asks for no sizes
+//! first (#641).
 
 use anyhow::{Context, Result, bail};
 use jmap_wire::{
@@ -102,37 +106,76 @@ impl BodyIndexSession {
             }
         }
 
-        let mut batches = GetBatches::new(client, "email with its body");
-        let mut pending = within.as_slice();
-        while !pending.is_empty() {
-            let response = batches
-                .next(&mut pending, |batch| {
-                    client.call(emails_get(account_id, batch))
-                })
-                .await
-                .context("failed to fetch JMAP email bodies for indexing")?;
-            for email in response.list {
-                let Some(id) = email.id.clone() else { continue };
-                if !within.contains(&id) {
-                    continue;
-                }
-                let (body_text, sanitized_html, has_remote_content, preview) =
-                    extract_renderable_bodies(&email);
-                let attachments = download_attachments(client, &email, &id, &self.blobs).await;
-                let body = HydratedBody {
-                    body_text,
-                    sanitized_html,
-                    raw_html: raw_html_body(&email),
-                    has_remote_content,
-                    body_preview: preview
-                        .or_else(|| email.preview.clone())
-                        .unwrap_or_else(|| "No preview available.".to_owned()),
-                    attachments,
-                    headers: email_headers(&email),
-                };
-                result.bodies.push((id, body));
-            }
-        }
+        result.bodies = fetch_bodies(client, &self.blobs, &within)
+            .await
+            .context("failed to fetch JMAP email bodies for indexing")?;
         Ok(result)
     }
+}
+
+/// Fetches the bodies of the emails `ids` for messages being opened, as a
+/// sync reads them, attachments and headers included: what opening an
+/// email whose body the disk budget evicted, or the server left out,
+/// downloads (#641). Unlike background indexing there is no size cap and
+/// no request for sizes first, as the user is waiting for the body.
+/// Emails the server no longer has are left out.
+pub async fn fetch_message_bodies(
+    target: &SyncTarget,
+    secret: &str,
+    ids: &[String],
+) -> Result<Vec<(String, HydratedBody)>> {
+    if target.protocol != ProtocolKind::Jmap {
+        bail!("JMAP adapter received a non-JMAP sync target");
+    }
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let client = connect_client(&target.endpoint, &target.username, secret, target.auth).await?;
+    fetch_bodies(&client, &target.blobs, ids)
+        .await
+        .context("failed to fetch JMAP email bodies")
+}
+
+/// One `Email/get` with the bodies per batch of `ids` the server accepts,
+/// each email read into the stored fields as a sync reads it and its
+/// attachments downloaded as a sync's are. Emails the server does not
+/// return are left out.
+async fn fetch_bodies(
+    client: &Connection,
+    blobs: &BlobStore,
+    ids: &[String],
+) -> Result<Vec<(String, HydratedBody)>> {
+    let account_id = client.account_id();
+    let mut bodies = Vec::new();
+    let mut batches = GetBatches::new(client, "email with its body");
+    let mut pending = ids;
+    while !pending.is_empty() {
+        let response = batches
+            .next(&mut pending, |batch| {
+                client.call(emails_get(account_id, batch))
+            })
+            .await?;
+        for email in response.list {
+            let Some(id) = email.id.clone() else { continue };
+            if !ids.contains(&id) || bodies.iter().any(|(done, _)| *done == id) {
+                continue;
+            }
+            let (body_text, sanitized_html, has_remote_content, preview) =
+                extract_renderable_bodies(&email);
+            let attachments = download_attachments(client, &email, &id, blobs).await;
+            let body = HydratedBody {
+                body_text,
+                sanitized_html,
+                raw_html: raw_html_body(&email),
+                has_remote_content,
+                body_preview: preview
+                    .or_else(|| email.preview.clone())
+                    .unwrap_or_else(|| "No preview available.".to_owned()),
+                attachments,
+                headers: email_headers(&email),
+            };
+            bodies.push((id, body));
+        }
+    }
+    Ok(bodies)
 }

@@ -752,7 +752,8 @@ impl SyncService {
 
     /// Fetches and stores the bodies of a thread's not-yet-hydrated messages,
     /// and the reply headers of messages stored before Zmail kept them
-    /// (on JMAP, which syncs bodies with the message, only those).
+    /// (on JMAP, which syncs bodies with the message, the bodies the disk
+    /// budget evicted and those headers).
     pub fn hydrate_thread_body(&self, account_id: i64, thread_id: i64) -> Result<bool> {
         let service = self.clone();
         self.inner.handle.spawn(async move {
@@ -801,8 +802,11 @@ impl SyncService {
         }
         if target.protocol == ProtocolKind::Jmap {
             // JMAP delivers bodies with the sync snapshot: what is missing
-            // is the reply headers of mail stored before Zmail kept them.
-            return self.fetch_jmap_headers(&target, &missing).await;
+            // is a body the disk budget evicted or the server left out, and
+            // the reply headers of mail stored before Zmail kept them.
+            return self
+                .hydrate_jmap_messages(&target, thread_id, &missing)
+                .await;
         }
 
         let thread = self
@@ -847,6 +851,57 @@ impl SyncService {
             hydrated += 1;
         }
         Ok(hydrated)
+    }
+
+    /// Fetches and stores what a JMAP thread's `missing` messages
+    /// (`(row id, email id)` pairs) lack: the body of each message without
+    /// one, which opening it downloads at once rather than leaving to the
+    /// background indexer (#641), and the reply headers of the rest.
+    /// Returns the number stored.
+    async fn hydrate_jmap_messages(
+        &self,
+        target: &SyncTarget,
+        thread_id: i64,
+        missing: &[(i64, String)],
+    ) -> Result<usize> {
+        let without_bodies: std::collections::HashSet<i64> = self
+            .inner
+            .store
+            .messages_without_bodies(thread_id)?
+            .into_iter()
+            .collect();
+        let (bodies, headers): (Vec<_>, Vec<_>) =
+            missing
+                .iter()
+                .cloned()
+                .partition(|(message_id, remote_id)| {
+                    without_bodies.contains(message_id) && !remote_id.is_empty()
+                });
+        let mut stored = 0;
+        if !bodies.is_empty() {
+            let secret = self.connect_secret(target).await?;
+            let mut ids: Vec<String> = Vec::with_capacity(bodies.len());
+            for (_, remote_id) in &bodies {
+                if !ids.contains(remote_id) {
+                    ids.push(remote_id.clone());
+                }
+            }
+            let fetched: std::collections::HashMap<String, zmail_core::HydratedBody> =
+                zmail_jmap::fetch_message_bodies(target, &secret, &ids)
+                    .await?
+                    .into_iter()
+                    .collect();
+            for (message_id, remote_id) in &bodies {
+                if let Some(body) = fetched.get(remote_id) {
+                    self.inner.store.hydrate_message_body(*message_id, body)?;
+                    stored += 1;
+                }
+            }
+        }
+        if !headers.is_empty() {
+            stored += self.fetch_jmap_headers(target, &headers).await?;
+        }
+        Ok(stored)
     }
 
     /// Fetches and stores the reply headers of a JMAP account's messages
