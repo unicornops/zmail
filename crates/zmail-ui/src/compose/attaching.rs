@@ -141,7 +141,19 @@ impl ComposeView {
 
         let store = self.store.clone();
         let mail_actions = self.mail_actions.clone();
+        // The copies go one after another, so the attachments land in the
+        // draft in the order they were added, not in the order their
+        // copies happened to finish.
+        let previous = self.attachment_copied.take();
+        let (copied, next) = futures_channel::oneshot::channel::<()>();
+        self.attachment_copied = Some(next);
         cx.spawn(async move |this, cx| {
+            let after_previous = async move {
+                if let Some(previous) = previous {
+                    // Sent or dropped, the copy before is over.
+                    let _ = previous.await;
+                }
+            };
             let added = match source {
                 Source::File(path) => {
                     // The size first, for the card while the copy runs,
@@ -153,6 +165,7 @@ impl ComposeView {
                     match size {
                         Ok(size) => {
                             let _ = this.update(cx, |this, cx| this.set_size(id, size, cx));
+                            after_previous.await;
                             cx.background_spawn(async move {
                                 store
                                     .add_draft_attachment(draft_id, &path)
@@ -165,6 +178,7 @@ impl ComposeView {
                     }
                 }
                 Source::Received(attachment_id) => {
+                    after_previous.await;
                     cx.background_spawn(async move {
                         store
                             .add_forwarded_attachment(draft_id, attachment_id)
@@ -181,6 +195,7 @@ impl ComposeView {
                 });
             }
             let _ = this.update(cx, |this, cx| this.finish_attachment(id, added, cx));
+            let _ = copied.send(());
         })
         .detach();
     }

@@ -364,6 +364,9 @@ pub(crate) struct ComposeView {
     /// not be ([`attaching`]).
     pending_attachments: Vec<attaching::PendingAttachment>,
     next_pending_attachment: usize,
+    /// Says when the last attachment started has been copied: the next
+    /// one waits for it, so they land in the order they were added.
+    attachment_copied: Option<futures_channel::oneshot::Receiver<()>>,
     /// The "Discard this draft?" confirmation, and its Cancel button, which
     /// has focus when it opens.
     discard_modal: ModalState,
@@ -432,6 +435,7 @@ impl ComposeView {
             send_later: None,
             pending_attachments: Vec::new(),
             next_pending_attachment: 0,
+            attachment_copied: None,
             discard_modal: ModalState::new(cx),
             discard_cancel: cx.focus_handle(),
             template_picker: None,
