@@ -27,7 +27,10 @@ use zmail_core::{
     PendingOp, PendingOpKind, ProtocolKind, SyncTarget,
 };
 
-use crate::{JmapSync, apply_pending_ops, discover_and_sync, fetch_message_headers, search_emails};
+use crate::{
+    JmapSync, SearchFilterMemory, SearchFolder, apply_pending_ops, discover_and_sync,
+    fetch_message_headers, search_emails,
+};
 
 /// The properties of the light `Email/get` an incremental sync makes for
 /// emails whose keywords or mailboxes changed.
@@ -66,22 +69,67 @@ fn recorded(path: &Path) -> Value {
 /// `Email/query` filters a server refuses (`unsupportedFilter`).
 #[derive(Clone, Copy)]
 enum RefusedFilters {
-    /// `inMailbox` inside an operator, as Apache James refuses it.
-    NestedInMailbox,
-    /// Any `inMailbox`.
+    /// What Apache James 3.9 refuses (`FilterQuery.validateFilter` and
+    /// `MailboxFilter`): a mailbox condition (`inMailbox`,
+    /// `inMailboxOtherThan`) anywhere but in the filter itself or, alone,
+    /// directly under a top-level `AND`; and the thread keyword
+    /// conditions (`someInThreadHaveKeyword` and the like).
+    James,
+    /// A mailbox condition inside any operator: stricter than James.
+    MailboxInOperator,
+    /// Any mailbox condition (`inMailbox`, `inMailboxOtherThan`).
     InMailbox,
 }
 
+/// The mailbox properties of a *FilterCondition*.
+const MAILBOX_PROPERTIES: [&str; 2] = ["inMailbox", "inMailboxOtherThan"];
+
 impl RefusedFilters {
+    /// The kind of server, for messages.
+    fn name(self) -> &'static str {
+        match self {
+            Self::James => "James",
+            Self::MailboxInOperator => "stricter than James",
+            Self::InMailbox => "no mailbox filters",
+        }
+    }
+
     fn refuse(self, filter: &Value) -> bool {
-        fn nested(filter: &Value, inside: bool) -> bool {
+        /// How many mailbox properties the filter sets, anywhere in it.
+        fn mailbox_count(filter: &Value) -> usize {
             match filter["conditions"].as_array() {
-                Some(conditions) => conditions.iter().any(|condition| nested(condition, true)),
-                None => inside && !filter["inMailbox"].is_null(),
+                Some(conditions) => conditions.iter().map(mailbox_count).sum(),
+                None => MAILBOX_PROPERTIES
+                    .iter()
+                    .filter(|property| !filter[**property].is_null())
+                    .count(),
             }
         }
+        let operator = filter["operator"].as_str();
+        let nested = match operator {
+            Some(_) => mailbox_count(filter),
+            None => 0,
+        };
         match self {
-            Self::NestedInMailbox => nested(filter, false),
+            Self::James => {
+                let thread_keyword = [
+                    "someInThreadHaveKeyword",
+                    "allInThreadHaveKeyword",
+                    "noneInThreadHaveKeyword",
+                ]
+                .iter()
+                .any(|property| filter.to_string().contains(property));
+                let direct = filter["conditions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|condition| condition["operator"].is_null())
+                    .map(mailbox_count)
+                    .sum::<usize>();
+                let taken = nested == 0 || (operator == Some("AND") && nested == 1 && direct == 1);
+                thread_keyword || !taken
+            }
+            Self::MailboxInOperator => nested > 0,
             Self::InMailbox => filter.to_string().contains("inMailbox"),
         }
     }
@@ -217,20 +265,39 @@ impl Replay {
     }
 }
 
-/// Whether `email` is in the mailboxes an `Email/query` filter names:
-/// its `inMailbox` conditions, under `AND`, `OR` and `NOT`. `None` when
-/// the filter names none: the recorded answers hold no text or dates to
-/// match the other conditions with, so they do not narrow the replay.
-fn in_mailboxes(filter: &Value, email: &Value) -> Option<bool> {
+/// Whether `email` (of the emails `all`) matches the mailbox and thread
+/// conditions of an `Email/query` filter: `inMailbox`,
+/// `inMailboxOtherThan` and `someInThreadHaveKeyword`, under `AND`, `OR`
+/// and `NOT`. `None` when the filter has none of them: the recorded
+/// answers hold no text or dates to match the other conditions with, so
+/// they do not narrow the replay.
+fn in_mailboxes(filter: &Value, email: &Value, all: &[Value]) -> Option<bool> {
     let Some(operator) = filter["operator"].as_str() else {
-        let mailbox = filter["inMailbox"].as_str()?;
-        return Some(email["mailboxIds"][mailbox] == true);
+        let mut known = Vec::new();
+        if let Some(mailbox) = filter["inMailbox"].as_str() {
+            known.push(email["mailboxIds"][mailbox] == true);
+        }
+        if let Some(others) = filter["inMailboxOtherThan"].as_array() {
+            known.push(
+                email["mailboxIds"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .any(|(mailbox, _)| !others.iter().any(|other| other == mailbox)),
+            );
+        }
+        if let Some(keyword) = filter["someInThreadHaveKeyword"].as_str() {
+            known.push(all.iter().any(|other| {
+                other["threadId"] == email["threadId"] && other["keywords"][keyword] == true
+            }));
+        }
+        return (!known.is_empty()).then(|| known.iter().all(|matched| *matched));
     };
     let known = filter["conditions"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|condition| in_mailboxes(condition, email))
+        .filter_map(|condition| in_mailboxes(condition, email, all))
         .collect::<Vec<_>>();
     if known.is_empty() {
         return None;
@@ -376,12 +443,11 @@ fn answer(state: &State, name: &str, arguments: &Value) -> Result<Value, Value> 
         "Email/query" => {
             let position = arguments["position"].as_u64().unwrap_or(0) as usize;
             let limit = arguments["limit"].as_u64().unwrap_or(u64::MAX) as usize;
-            let ids = state.full["list"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            let all = state.full["list"].as_array().map_or(&[][..], Vec::as_slice);
+            let ids = all
+                .iter()
                 .filter(visible)
-                .filter(|email| in_mailboxes(&arguments["filter"], email).unwrap_or(true))
+                .filter(|email| in_mailboxes(&arguments["filter"], email, all).unwrap_or(true))
                 .map(|email| email["id"].clone())
                 .skip(position)
                 .take(limit)
@@ -644,16 +710,32 @@ async fn headers_search_and_moves_read_what_they_read_before() {
 
         let now = zmail_core::time::clock_at("2026-11-10T12:00:00Z").expect("a time");
         let query = zmail_core::search::SearchQuery::parse("report from:cy -is:unread");
-        let hits = search_emails(&target, "pw", &query, None, &now, 3)
-            .await
-            .expect("the search runs");
+        let hits = search_emails(
+            &target,
+            "pw",
+            &query,
+            SearchFolder::Account,
+            &now,
+            3,
+            &SearchFilterMemory::default(),
+        )
+        .await
+        .expect("the search runs");
         writeln!(text, "hits: {hits:#?}").expect("writes");
         let nowhere = zmail_core::search::SearchQuery::parse("report in:nowhere");
         assert!(
-            search_emails(&target, "pw", &nowhere, None, &now, 3)
-                .await
-                .expect("the search runs")
-                .is_empty()
+            search_emails(
+                &target,
+                "pw",
+                &nowhere,
+                SearchFolder::Account,
+                &now,
+                3,
+                &SearchFilterMemory::default(),
+            )
+            .await
+            .expect("the search runs")
+            .is_empty()
         );
 
         // A move names its mailbox as the mirror does; the id comes from
@@ -700,12 +782,13 @@ async fn headers_search_and_moves_read_what_they_read_before() {
 /// A search scoped to a folder asks the server for each of its
 /// mailboxes' mail (`inMailbox`), so the newest hits elsewhere in the
 /// account no longer use up the hits it takes and leave none for the
-/// folder (#187). Each mailbox is one *FilterCondition*, never
-/// `inMailbox` inside an operator, which Apache James refuses.
+/// folder (#187). A mailbox is one *FilterCondition* when the query fits
+/// one, and otherwise its `inMailbox` sits alone under the top-level
+/// `AND`, the one nesting Apache James takes (#642).
 #[tokio::test]
 async fn a_folder_search_asks_for_the_folders_mail_only() {
     let replay = Replay::start("shapes");
-    replay.with_state(|state| state.refused_filters = Some(RefusedFilters::NestedInMailbox));
+    replay.with_state(|state| state.refused_filters = Some(RefusedFilters::James));
     // The newest 250 matches are in the Inbox, three older ones in the
     // Archive (the replay answers in this order).
     let email = |id: String, mailbox: &str| json!({"id": id, "threadId": format!("t-{id}"), "mailboxIds": {mailbox: true}});
@@ -741,9 +824,19 @@ async fn a_folder_search_asks_for_the_folders_mail_only() {
         });
         let target = &target;
         async move {
-            search_emails(target, "pw", &query, folder.as_deref(), now, max_hits)
-                .await
-                .expect("the search runs")
+            search_emails(
+                target,
+                "pw",
+                &query,
+                folder
+                    .as_deref()
+                    .map_or(SearchFolder::Account, SearchFolder::Mailboxes),
+                now,
+                max_hits,
+                &SearchFilterMemory::default(),
+            )
+            .await
+            .expect("the search runs")
         }
     };
 
@@ -778,14 +871,19 @@ async fn a_folder_search_asks_for_the_folders_mail_only() {
         ]
     );
 
-    // A query one condition cannot hold searches the account, without
-    // `inMailbox`: the store keeps the folder's hits.
+    // A query one condition cannot hold asks for the folder's mail too,
+    // with `inMailbox` beside the query's conditions under `AND` (#642).
     let start = calls();
     let found = search("report -is:unread", Some(&["Archive"]), 200).await;
-    assert_eq!(found.len(), 200);
-    let sent = queries(start);
-    assert_eq!(sent.len(), 1);
-    assert!(!sent[0].to_string().contains("inMailbox"), "{sent:?}");
+    assert_eq!(ids(found), ["archive-0", "archive-1", "archive-2"]);
+    assert_eq!(
+        queries(start),
+        [json!({"operator": "AND", "conditions": [
+            {"inMailbox": "mb-archive"},
+            {"text": "report"},
+            {"operator": "NOT", "conditions": [{"notKeyword": "$seen"}]},
+        ]})]
+    );
 
     // A folder the server has none of finds nothing, without asking.
     let start = calls();
@@ -808,15 +906,16 @@ async fn a_folder_search_asks_for_the_folders_mail_only() {
 }
 
 /// An `in:` search asks the server for the mail of the mailboxes it
-/// names, each with one *FilterCondition*: Apache James refuses
-/// `inMailbox` inside an operator, which `in:` used to send (#594). A
-/// query one condition cannot hold searches the account without
-/// `inMailbox`, and the store keeps the mailboxes' hits; it never fails
-/// for this.
+/// names, each with one *FilterCondition* or, for a query one condition
+/// cannot hold, with its `inMailbox` alone under the top-level `AND`:
+/// Apache James refuses `inMailbox` deeper in an operator, which `in:`
+/// used to send (#594). A query with only a negated `in:` leaves those
+/// mailboxes out with `inMailboxOtherThan` (#642). The store keeps the
+/// mailboxes' hits; the search never fails for this.
 #[tokio::test]
 async fn an_in_search_asks_for_its_mailboxes_mail_as_james_takes_it() {
     let replay = Replay::start("shapes");
-    replay.with_state(|state| state.refused_filters = Some(RefusedFilters::NestedInMailbox));
+    replay.with_state(|state| state.refused_filters = Some(RefusedFilters::James));
     // The newest 250 matches are in the Inbox, three older ones in the
     // Archive (the replay answers in this order).
     let email = |id: String, mailbox: &str| json!({"id": id, "threadId": format!("t-{id}"), "mailboxIds": {mailbox: true}});
@@ -852,9 +951,19 @@ async fn an_in_search_asks_for_its_mailboxes_mail_as_james_takes_it() {
         });
         let (target, text) = (&target, text.to_owned());
         async move {
-            search_emails(target, "pw", &query, folder.as_deref(), now, 200)
-                .await
-                .unwrap_or_else(|error| panic!("the search {text:?} runs: {error:#}"))
+            search_emails(
+                target,
+                "pw",
+                &query,
+                folder
+                    .as_deref()
+                    .map_or(SearchFolder::Account, SearchFolder::Mailboxes),
+                now,
+                200,
+                &SearchFilterMemory::default(),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("the search {text:?} runs: {error:#}"))
         }
     };
 
@@ -895,21 +1004,45 @@ async fn an_in_search_asks_for_its_mailboxes_mail_as_james_takes_it() {
         [json!({"inMailbox": "mb-archive", "text": "report"})]
     );
 
-    // A query one condition cannot hold, or with only a negated `in:`,
-    // searches the account without `inMailbox`: the store keeps the
-    // mailboxes' hits.
-    for text in [
-        "report budget in:archive",
-        "report -is:unread in:archive",
-        "report -in:inbox",
+    // A query one condition cannot hold puts `inMailbox` beside its
+    // conditions under `AND`, which James takes.
+    for (text, conditions) in [
+        (
+            "report budget in:archive",
+            json!([{"inMailbox": "mb-archive"}, {"text": "report"}, {"text": "budget"}]),
+        ),
+        (
+            "report -is:unread in:archive",
+            json!([
+                {"inMailbox": "mb-archive"},
+                {"text": "report"},
+                {"operator": "NOT", "conditions": [{"notKeyword": "$seen"}]},
+            ]),
+        ),
     ] {
         let start = calls();
         let found = search(text, None).await;
-        assert_eq!(found.len(), 200, "{text:?}");
-        let sent = queries(start);
-        assert_eq!(sent.len(), 1, "{text:?}: {sent:?}");
-        assert!(!sent[0].to_string().contains("inMailbox"), "{sent:?}");
+        assert_eq!(
+            ids(found),
+            ["archive-0", "archive-1", "archive-2"],
+            "{text:?}"
+        );
+        assert_eq!(
+            queries(start),
+            [json!({"operator": "AND", "conditions": conditions})],
+            "{text:?}"
+        );
     }
+
+    // Only a negated `in:`: the account's mail but what is only in those
+    // mailboxes (`inMailboxOtherThan`).
+    let start = calls();
+    let found = search("report -in:inbox", None).await;
+    assert_eq!(ids(found), ["archive-0", "archive-1", "archive-2"]);
+    assert_eq!(
+        queries(start),
+        [json!({"inMailboxOtherThan": ["mb-inbox"], "text": "report"})]
+    );
 
     // No mailbox is named, or none is both: nothing is asked.
     for text in ["report in:nowhere", "report in:inbox in:archive"] {
@@ -933,6 +1066,422 @@ async fn an_in_search_asks_for_its_mailboxes_mail_as_james_takes_it() {
             json!({"inMailbox": "mb-archive", "text": "report"}),
             json!({"operator": "AND", "conditions": [{"text": "report"}]}),
         ]
+    );
+}
+
+/// The mail of the narrowing tests, newest first as the replay answers:
+/// 250 Inbox emails, then one in the Inbox and Bulk, a thread in the
+/// Archive with one of its two emails flagged, three more in the Archive
+/// and one in Bulk.
+fn narrowing_mail() -> Vec<Value> {
+    let email = |id: &str, thread: &str, mailboxes: &[&str], flagged: bool| {
+        let mailbox_ids = mailboxes
+            .iter()
+            .map(|mailbox| ((*mailbox).to_owned(), Value::Bool(true)))
+            .collect::<serde_json::Map<_, _>>();
+        let keywords = if flagged {
+            json!({"$flagged": true})
+        } else {
+            json!({})
+        };
+        json!({"id": id, "threadId": thread, "mailboxIds": mailbox_ids, "keywords": keywords})
+    };
+    let mut list = (0..250)
+        .map(|index| {
+            let id = format!("inbox-{index}");
+            email(&id, &format!("t-{id}"), &["mb-inbox"], false)
+        })
+        .collect::<Vec<_>>();
+    list.push(email("both", "t-both", &["mb-inbox", "mb-bulk"], false));
+    list.push(email("flag-a", "t-flag", &["mb-archive"], true));
+    list.push(email("flag-b", "t-flag", &["mb-archive"], false));
+    for index in 0..3 {
+        let id = format!("archive-{index}");
+        list.push(email(&id, &format!("t-{id}"), &["mb-archive"], false));
+    }
+    list.push(email("bulk-0", "t-bulk-0", &["mb-bulk"], false));
+    list
+}
+
+/// A replay of [`narrowing_mail`] that refuses `refused`.
+fn narrowing_replay(refused: Option<RefusedFilters>) -> Replay {
+    let replay = Replay::start("shapes");
+    replay.with_state(|state| {
+        state.refused_filters = refused;
+        state.full["list"] = Value::Array(narrowing_mail());
+    });
+    replay
+}
+
+/// Runs one search against `replay` and returns the ids of its hits and
+/// the `Email/query` filters it sent.
+async fn narrowing_search(
+    replay: &Replay,
+    text: &str,
+    folder: SearchFolder<'_>,
+    max_hits: usize,
+    memory: &SearchFilterMemory,
+) -> (Vec<String>, Vec<Value>) {
+    let start = replay.with_state(|state| state.calls.len());
+    let now = zmail_core::time::clock_at("2026-11-10T12:00:00Z").expect("a time");
+    let query = zmail_core::search::SearchQuery::parse(text);
+    let hits = search_emails(
+        &replay.target(None),
+        "pw",
+        &query,
+        folder,
+        &now,
+        max_hits,
+        memory,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("the search {text:?} runs: {error:#}"));
+    let sent = replay.with_state(|state| {
+        state.calls[start..]
+            .iter()
+            .filter(|call| call[0] == "Email/query")
+            .map(|call| call[1]["filter"].clone())
+            .collect()
+    });
+    (hits.into_iter().map(|hit| hit.remote_id).collect(), sent)
+}
+
+/// Whether `email` is in the Archive.
+fn in_archive(email: &Value) -> bool {
+    email["mailboxIds"]["mb-archive"] == true
+}
+
+/// Whether `email` is in a mailbox other than `mailbox`.
+fn elsewhere_than(email: &Value, mailbox: &str) -> bool {
+    email["mailboxIds"]
+        .as_object()
+        .is_some_and(|mailboxes| mailboxes.keys().any(|key| key != mailbox))
+}
+
+fn not_only_in_inbox(email: &Value) -> bool {
+    elsewhere_than(email, "mb-inbox")
+}
+
+fn not_only_in_bulk(email: &Value) -> bool {
+    elsewhere_than(email, "mb-bulk")
+}
+
+/// Whether an email of `email`'s thread is flagged.
+fn in_flagged_thread(email: &Value) -> bool {
+    narrowing_mail().iter().any(|other| {
+        other["threadId"] == email["threadId"] && other["keywords"]["$flagged"] == true
+    })
+}
+
+fn in_flagged_thread_not_only_in_bulk(email: &Value) -> bool {
+    in_flagged_thread(email) && not_only_in_bulk(email)
+}
+
+/// A narrowing test's search: its text, its scope and which of the
+/// server's hits the store keeps (those in the scope, as the store checks
+/// it).
+type NarrowingCase = (&'static str, SearchFolder<'static>, fn(&Value) -> bool);
+
+/// The searches the narrowing tests run across the account. Flagged
+/// keeps conversations with a flagged email, wherever the hit is in it.
+fn narrowing_cases() -> Vec<NarrowingCase> {
+    vec![
+        (
+            "report budget in:archive",
+            SearchFolder::Account,
+            in_archive,
+        ),
+        (
+            "report -is:unread in:archive",
+            SearchFolder::Account,
+            in_archive,
+        ),
+        ("report -in:inbox", SearchFolder::Account, not_only_in_inbox),
+        (
+            "report budget -in:bulk",
+            SearchFolder::Account,
+            not_only_in_bulk,
+        ),
+        ("report", SearchFolder::Flagged, in_flagged_thread),
+        ("report budget", SearchFolder::Flagged, in_flagged_thread),
+        (
+            "report -in:bulk",
+            SearchFolder::Flagged,
+            in_flagged_thread_not_only_in_bulk,
+        ),
+    ]
+}
+
+/// Narrowing changes the queries, never what is kept (#642): against a
+/// server that takes every filter, one that refuses what Apache James
+/// refuses, a stricter one and one that cannot filter by mailbox, every
+/// search keeps the same hits once the store re-checks them. Only the
+/// server that takes them is sent the narrowed filters alone, so its
+/// hits are exactly the ones kept.
+#[tokio::test]
+async fn narrowed_searches_keep_what_an_account_search_kept() {
+    let mail = narrowing_mail();
+    let folder = vec!["Archive".to_owned()];
+    let mut cases: Vec<(&str, SearchFolder<'_>, fn(&Value) -> bool)> = narrowing_cases();
+    cases.push((
+        "report budget",
+        SearchFolder::Mailboxes(&folder),
+        in_archive,
+    ));
+    cases.push((
+        "report -is:unread",
+        SearchFolder::Mailboxes(&folder),
+        in_archive,
+    ));
+    for refused in [
+        None,
+        Some(RefusedFilters::James),
+        Some(RefusedFilters::MailboxInOperator),
+        Some(RefusedFilters::InMailbox),
+    ] {
+        let replay = narrowing_replay(refused);
+        for (text, scope, kept) in &cases {
+            let expected = mail
+                .iter()
+                .filter(|email| kept(email))
+                .map(|email| email["id"].as_str().unwrap_or_default().to_owned())
+                .collect::<Vec<_>>();
+            let (hits, _) =
+                narrowing_search(&replay, text, *scope, 1000, &SearchFilterMemory::default()).await;
+            let found = mail
+                .iter()
+                .filter(|email| kept(email))
+                .filter(|email| hits.iter().any(|hit| email["id"] == **hit))
+                .map(|email| email["id"].as_str().unwrap_or_default().to_owned())
+                .collect::<Vec<_>>();
+            let server = refused.map_or("compliant", RefusedFilters::name);
+            assert_eq!(found, expected, "{server}: {text:?} in {scope:?}");
+            if refused.is_none() {
+                let mut hits = hits;
+                hits.sort();
+                let mut expected = expected;
+                expected.sort();
+                assert_eq!(
+                    hits, expected,
+                    "{server}: {text:?} is narrowed on the server"
+                );
+            }
+        }
+    }
+}
+
+/// The point of narrowing: with the server's cap on hits, the newest
+/// mail elsewhere in the account no longer uses the hits up. On a server
+/// that takes the narrowed filters, and on James for what it takes, the
+/// older hits in scope are found; searching the account found none.
+#[tokio::test]
+async fn narrowed_searches_find_older_hits_under_the_cap() {
+    for refused in [None, Some(RefusedFilters::James)] {
+        let replay = narrowing_replay(refused);
+        for (text, scope, expected) in [
+            (
+                "report budget in:archive",
+                SearchFolder::Account,
+                &["flag-a", "flag-b", "archive-0", "archive-1", "archive-2"][..],
+            ),
+            (
+                "report -in:inbox",
+                SearchFolder::Account,
+                &[
+                    "both",
+                    "flag-a",
+                    "flag-b",
+                    "archive-0",
+                    "archive-1",
+                    "archive-2",
+                    "bulk-0",
+                ],
+            ),
+        ] {
+            let (hits, _) =
+                narrowing_search(&replay, text, scope, 200, &SearchFilterMemory::default()).await;
+            assert_eq!(hits, expected, "{text:?}");
+        }
+    }
+    // Flagged, on a server that takes `someInThreadHaveKeyword`.
+    let replay = narrowing_replay(None);
+    let (hits, sent) = narrowing_search(
+        &replay,
+        "report",
+        SearchFolder::Flagged,
+        200,
+        &SearchFilterMemory::default(),
+    )
+    .await;
+    assert_eq!(hits, ["flag-a", "flag-b"]);
+    assert_eq!(
+        sent,
+        [json!({"someInThreadHaveKeyword": "$flagged", "text": "report"})]
+    );
+}
+
+/// A filter the server refuses costs one wasted request per account and
+/// session, not one per search (#642): the caller keeps one
+/// [`SearchFilterMemory`] for the session, which learns per server and
+/// account, and later searches send only what the server takes. A server
+/// that takes everything is sent one query per search from the start.
+#[tokio::test]
+async fn a_refused_filter_is_asked_for_once() {
+    let and = |conditions: Value| json!({"operator": "AND", "conditions": conditions});
+    let account = and(json!([{"text": "report"}]));
+    let archive = ["Archive".to_owned()];
+
+    // James refuses the thread keyword Flagged narrows with: the first
+    // Flagged search asks, then searches the account.
+    let replay = narrowing_replay(Some(RefusedFilters::James));
+    let memory = SearchFilterMemory::default();
+    let (_, sent) = narrowing_search(&replay, "report", SearchFolder::Flagged, 200, &memory).await;
+    assert_eq!(
+        sent,
+        [
+            json!({"someInThreadHaveKeyword": "$flagged", "text": "report"}),
+            account.clone(),
+        ]
+    );
+    let (_, sent) = narrowing_search(&replay, "report", SearchFolder::Flagged, 200, &memory).await;
+    assert_eq!(sent, [account.clone()], "James is not asked again");
+    // What it takes, it is still sent: a negated `in:` in Flagged.
+    let (hits, sent) = narrowing_search(
+        &replay,
+        "report budget -in:bulk",
+        SearchFolder::Flagged,
+        1000,
+        &memory,
+    )
+    .await;
+    assert_eq!(
+        sent,
+        [and(json!([
+            {"inMailboxOtherThan": ["mb-bulk"]},
+            {"text": "report"},
+            {"text": "budget"},
+        ]))]
+    );
+    assert!(hits.contains(&"flag-b".to_owned()) && !hits.contains(&"bulk-0".to_owned()));
+
+    // Learning which one of two filters James refused costs one request.
+    let fresh = SearchFilterMemory::default();
+    let (_, sent) = narrowing_search(
+        &replay,
+        "report budget -in:bulk",
+        SearchFolder::Flagged,
+        1000,
+        &fresh,
+    )
+    .await;
+    let narrowed = and(json!([
+        {"inMailboxOtherThan": ["mb-bulk"]},
+        {"text": "report"},
+        {"text": "budget"},
+    ]));
+    assert_eq!(
+        sent,
+        [
+            and(json!([
+                {"inMailboxOtherThan": ["mb-bulk"], "someInThreadHaveKeyword": "$flagged"},
+                {"text": "report"},
+                {"text": "budget"},
+            ])),
+            narrowed.clone(),
+        ]
+    );
+    let (_, sent) = narrowing_search(
+        &replay,
+        "report budget -in:bulk",
+        SearchFolder::Flagged,
+        1000,
+        &fresh,
+    )
+    .await;
+    assert_eq!(sent, [narrowed]);
+
+    // A server stricter than James refuses a mailbox condition under
+    // `AND`: once. One condition with `inMailbox` it still takes.
+    let replay = narrowing_replay(Some(RefusedFilters::MailboxInOperator));
+
+    let folder = SearchFolder::Mailboxes(&archive);
+    let two_words = and(json!([{"text": "report"}, {"text": "budget"}]));
+    let (_, sent) = narrowing_search(&replay, "report budget", folder, 200, &memory).await;
+    assert_eq!(
+        sent,
+        [
+            and(json!([{"inMailbox": "mb-archive"}, {"text": "report"}, {"text": "budget"}])),
+            two_words.clone(),
+        ]
+    );
+    let (_, sent) = narrowing_search(&replay, "report budget", folder, 200, &memory).await;
+    assert_eq!(sent, [two_words.clone()], "not asked again");
+    let (_, sent) = narrowing_search(&replay, "report", folder, 200, &memory).await;
+    assert_eq!(sent, [json!({"inMailbox": "mb-archive", "text": "report"})]);
+    let (_, sent) = narrowing_search(
+        &replay,
+        "report -in:inbox",
+        SearchFolder::Account,
+        200,
+        &memory,
+    )
+    .await;
+    assert_eq!(
+        sent,
+        [json!({"inMailboxOtherThan": ["mb-inbox"], "text": "report"})]
+    );
+    let (_, sent) = narrowing_search(
+        &replay,
+        "report budget -in:inbox",
+        SearchFolder::Account,
+        200,
+        &memory,
+    )
+    .await;
+    assert_eq!(sent, [two_words], "the refused nesting is not sent");
+
+    // A server that takes everything: one query a search, every time.
+    let replay = narrowing_replay(None);
+
+    for _ in 0..2 {
+        for (text, scope, _) in narrowing_cases() {
+            let (_, sent) = narrowing_search(&replay, text, scope, 200, &memory).await;
+            assert_eq!(sent.len(), 1, "{text:?} in {scope:?}: {sent:?}");
+        }
+    }
+    assert_eq!(
+        narrowing_search(
+            &replay,
+            "report",
+            SearchFolder::Mailboxes(&archive),
+            200,
+            &memory
+        )
+        .await
+        .1,
+        [json!({"inMailbox": "mb-archive", "text": "report"})]
+    );
+    // What James and the stricter server refused is theirs alone: the
+    // same memory still narrows on this one.
+    assert_eq!(
+        narrowing_search(
+            &replay,
+            "report budget",
+            SearchFolder::Mailboxes(&archive),
+            200,
+            &memory
+        )
+        .await
+        .1,
+        [and(
+            json!([{"inMailbox": "mb-archive"}, {"text": "report"}, {"text": "budget"}])
+        )]
+    );
+    assert_eq!(
+        narrowing_search(&replay, "report", SearchFolder::Flagged, 200, &memory)
+            .await
+            .1,
+        [json!({"someInThreadHaveKeyword": "$flagged", "text": "report"})]
     );
 }
 
@@ -997,7 +1546,16 @@ async fn refused_reads_say_what_they_said_before() {
         let sync = replay.sync(None, &[]).await;
         let now = zmail_core::time::clock_at("2026-11-10T12:00:00Z").expect("a time");
         let query = zmail_core::search::SearchQuery::parse("report");
-        let search = search_emails(&target, "pw", &query, None, &now, 3).await;
+        let search = search_emails(
+            &target,
+            "pw",
+            &query,
+            SearchFolder::Account,
+            &now,
+            3,
+            &SearchFilterMemory::default(),
+        )
+        .await;
         let headers = fetch_message_headers(&target, "pw", &["e1".to_owned()]).await;
         let shown = |error: Option<anyhow::Error>| {
             error.map_or("ok".to_owned(), |error| {

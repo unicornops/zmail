@@ -698,8 +698,9 @@ fn a_folder_scoped_server_search_asks_jmap_for_the_folders_mail() -> Result<()> 
         .handle()
         .block_on(sync_service.search_server_and_wait(account_id, "sandpiperx"))?;
     assert_eq!(report.hits, 2, "{report:?}");
-    // A query one filter condition cannot hold searches the account, and
-    // James is never sent `inMailbox` inside an operator, which it refuses.
+    // A query one filter condition cannot hold asks for the folder's mail
+    // too, with `inMailbox` alone under the top-level `AND`, which James
+    // takes (#642).
     let report = runtime
         .handle()
         .block_on(sync_service.search_server_in_and_wait(
@@ -708,15 +709,18 @@ fn a_folder_scoped_server_search_asks_jmap_for_the_folders_mail() -> Result<()> 
             "sandpiperx -is:flagged",
         ))?;
     assert!(report.searched, "{report:?}");
-    assert_eq!(report.hits, 2, "{report:?}");
+    assert_eq!(report.hits, 1, "{report:?}");
     Ok(())
 }
 
 /// An `in:` server search asks James for the mail of the mailbox it
-/// names, with `inMailbox` in one filter condition: James refuses
-/// `inMailbox` inside an operator (`unsupportedFilter`), which `in:` used
-/// to send (#594). A query one condition cannot hold searches the
-/// account without `inMailbox`, and the store keeps the mailbox's hits.
+/// names, with `inMailbox` in one filter condition, or alone under the
+/// top-level `AND` for a query one condition cannot hold: James refuses
+/// `inMailbox` deeper in an operator (`unsupportedFilter`), which `in:`
+/// used to send (#594). Only a negated `in:` is sent as
+/// `inMailboxOtherThan`. Flagged asks for flagged conversations
+/// (`someInThreadHaveKeyword`), which James refuses: the account is
+/// searched instead, and the store keeps the flagged hits (#642).
 #[test]
 #[ignore = "requires docker compose and the Phase 2b live mail harness"]
 fn an_in_server_search_asks_jmap_for_the_mailboxs_mail() -> Result<()> {
@@ -737,9 +741,10 @@ fn an_in_server_search_asks_jmap_for_the_mailboxs_mail() -> Result<()> {
     );
     submit_harness_message("In search JMAP kept", &body)?;
     submit_harness_message("In search JMAP archived", &body)?;
-    sync_until_subject(&sync_service, &store, account_id, "In search JMAP kept")?;
+    let kept = sync_until_subject(&sync_service, &store, account_id, "In search JMAP kept")?;
     let archived =
         sync_until_subject(&sync_service, &store, account_id, "In search JMAP archived")?;
+    store.set_thread_flagged(kept, true)?;
     let archive = store
         .list_mailboxes(account_id)?
         .into_iter()
@@ -782,24 +787,43 @@ fn an_in_server_search_asks_jmap_for_the_mailboxs_mail() -> Result<()> {
             thread::sleep(Duration::from_secs(1));
         }
     }
-    // Queries one filter condition cannot hold, or with only a negated
-    // `in:`, search the account without an error; the store keeps the
-    // mailbox's hits.
+    // A query one filter condition cannot hold, and one with only a
+    // negated `in:`, ask James for the mailbox's mail alone (#642).
     for (query, subject) in [
         (
             "kittiwakex -is:flagged in:archive",
             "In search JMAP archived",
         ),
         ("kittiwakex -in:archive", "In search JMAP kept"),
+        ("kittiwakex -is:read -in:archive", "In search JMAP kept"),
     ] {
         let report = runtime
             .handle()
             .block_on(sync_service.search_server_and_wait(account_id, query))?;
         assert!(report.searched, "{query}: {report:?}");
-        assert_eq!(report.hits, 2, "{query}: {report:?}");
+        assert_eq!(report.hits, 1, "{query}: {report:?}");
         let hits = store.search_threads(account_id, query, 10)?;
         assert_eq!(hits.len(), 1, "{query}: {hits:?}");
         assert_eq!(hits[0].subject, subject, "{query}");
+    }
+    // Flagged: James refuses the thread keyword, so the account is
+    // searched, the first time and after; the store keeps the flagged
+    // conversation.
+    let flagged = zmail_core::MailboxSelection::Virtual(zmail_core::VirtualMailbox::Flagged);
+    for _ in 0..2 {
+        let report = runtime
+            .handle()
+            .block_on(sync_service.search_server_in_and_wait(
+                account_id,
+                Some(flagged),
+                "kittiwakex",
+            ))?;
+        assert!(report.searched, "{report:?}");
+        assert_eq!(report.hits, 2, "{report:?}");
+        let hits =
+            store.search_threads_in(&zmail_core::SearchScope::Folder(flagged), "kittiwakex", 10)?;
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].subject, "In search JMAP kept");
     }
     Ok(())
 }

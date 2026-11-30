@@ -213,8 +213,10 @@ fn every_request_is_the_json_it_was() {
         );
     }
     // A search scoped to a folder, or to the mailboxes an `in:` names,
-    // asks about each of its mailboxes with one condition, as Apache
-    // James refuses `inMailbox` inside an operator (#187, #594).
+    // asks about each of its mailboxes: with one condition when the query
+    // fits one, as Apache James refuses `inMailbox` deeper in an operator
+    // (#187, #594), and otherwise with `inMailbox` alone under the
+    // top-level `AND`, which James takes (#642).
     let folder = |names: &[&str]| {
         names
             .iter()
@@ -222,64 +224,120 @@ fn every_request_is_the_json_it_was() {
             .collect::<Vec<_>>()
     };
     let inbox = folder(&["Inbox"]);
-    for (search, names) in [
-        ("budget", Some(folder(&["Inbox"]))),
+    let both = folder(&["Inbox", "Bulk"]);
+    let gone = folder(&["Gone"]);
+    let plan = |search: &str, scope: crate::SearchFolder<'_>, allowed: crate::Features| {
+        let query = zmail_core::search::SearchQuery::parse(search);
+        crate::mailbox_search(&query, &mailboxes, scope, &now, allowed)
+    };
+    let account = |search: &str| {
+        let query = zmail_core::search::SearchQuery::parse(search);
+        crate::MailboxSearch::Queries(
+            vec![crate::search_filter(&query, &now)],
+            crate::Features::NONE,
+        )
+    };
+    let in_folder = crate::SearchFolder::Mailboxes;
+    let across = crate::SearchFolder::Account;
+    let flagged = crate::SearchFolder::Flagged;
+    for (search, scope) in [
+        ("budget", in_folder(&inbox)),
         (
             "from:alice is:read has:attachment after:2026-06-01",
-            Some(folder(&["Inbox"])),
+            in_folder(&inbox),
         ),
-        ("budget is:unread", Some(folder(&["Inbox", "Bulk"]))),
-        ("budget -in:spam", Some(folder(&["Inbox", "Bulk"]))),
-        ("budget in:spam", None),
-        ("budget in:spam", Some(inbox.clone())),
-        ("budget is:read in:inbox -in:spam", None),
+        ("budget is:unread", in_folder(&both)),
+        ("budget -in:spam", in_folder(&both)),
+        ("budget in:spam", across),
+        ("budget in:spam", in_folder(&inbox)),
+        ("budget is:read in:inbox -in:spam", across),
+        ("budget report", in_folder(&inbox)),
+        ("budget -is:read", in_folder(&inbox)),
+        ("is:read is:flagged", in_folder(&inbox)),
+        ("budget report in:spam", across),
+        ("budget -is:read in:spam", across),
+        // Across the account, a negated `in:` leaves its mailboxes out
+        // with `inMailboxOtherThan`, and Flagged asks for conversations
+        // with a flagged email (`someInThreadHaveKeyword`).
+        ("budget -in:spam", across),
+        ("budget report -in:spam", across),
+        ("budget", flagged),
+        ("budget report", flagged),
+        ("budget -in:spam", flagged),
+        ("budget -is:read -in:spam", flagged),
     ] {
-        let query = zmail_core::search::SearchQuery::parse(search);
-        let crate::MailboxSearch::PerMailbox(filters) =
-            crate::mailbox_search(&query, &mailboxes, names.as_deref(), &now)
+        let crate::MailboxSearch::Queries(filters, _) = plan(search, scope, crate::Features::ALL)
         else {
-            panic!("{search:?} in {names:?} is asked about per mailbox");
+            panic!("{search:?} in {scope:?} asks the server");
         };
-        let scope = match &names {
-            Some(names) => format!(" in the folder {names:?}"),
-            None => String::new(),
+        let scope = match scope {
+            crate::SearchFolder::Mailboxes(names) => format!(" in the folder {names:?}"),
+            crate::SearchFolder::Flagged => " in Flagged".to_owned(),
+            crate::SearchFolder::Account => String::new(),
         };
         for (index, filter) in filters.into_iter().enumerate() {
             pin(
-                &format!("Email/query, the search {search:?}{scope}, mailbox {index}"),
+                &format!("Email/query, the search {search:?}{scope}, query {index}"),
                 &wire(crate::search_query(ACCOUNT, filter, 40)),
             );
         }
     }
-    // A query one condition cannot hold searches the account instead
-    // (the store keeps the mailboxes' hits), and mailboxes the server
-    // does not have are not asked about.
-    for (search, names) in [
-        ("budget report", Some(inbox.clone())),
-        ("budget -is:read", Some(inbox.clone())),
-        ("is:read is:flagged", Some(inbox.clone())),
-        ("budget report in:spam", None),
-        ("budget -is:read in:spam", None),
-        ("budget -in:spam", None),
+    // A filter the server refused is not sent again: the search narrows
+    // less, down to the account's query (the store keeps the scope's
+    // hits).
+    let without = |feature: crate::Features| crate::Features::ALL.without(feature);
+    for (search, scope, refused) in [
+        (
+            "budget report",
+            in_folder(&inbox),
+            crate::Features::NESTED_MAILBOX,
+        ),
+        ("budget", in_folder(&inbox), crate::Features::MAILBOX),
+        ("budget report", in_folder(&inbox), crate::Features::MAILBOX),
+        (
+            "budget report in:spam",
+            across,
+            crate::Features::NESTED_MAILBOX,
+        ),
+        ("budget -in:spam", across, crate::Features::OTHER_THAN),
+        (
+            "budget report -in:spam",
+            across,
+            crate::Features::NESTED_MAILBOX,
+        ),
+        ("budget", flagged, crate::Features::THREAD_KEYWORD),
+        ("budget report", flagged, crate::Features::THREAD_KEYWORD),
+        // Nothing to narrow with.
+        ("budget -in:nowhere", across, crate::Features::NONE),
+        ("budget report", across, crate::Features::NONE),
     ] {
-        let query = zmail_core::search::SearchQuery::parse(search);
         assert_eq!(
-            crate::mailbox_search(&query, &mailboxes, names.as_deref(), &now),
-            crate::MailboxSearch::Account,
-            "{search:?} in {names:?}"
+            plan(search, scope, without(refused)),
+            account(search),
+            "{search:?} in {scope:?} without {refused:?}"
         );
     }
-    for (search, names) in [
-        ("budget", Some(folder(&["Gone"]))),
-        ("budget in:nowhere", None),
-        ("budget in:nowhere", Some(inbox.clone())),
-        ("budget in:inbox in:spam", None),
+    assert_eq!(
+        plan(
+            "budget -in:spam",
+            flagged,
+            without(crate::Features::THREAD_KEYWORD)
+        ),
+        plan("budget -in:spam", across, crate::Features::ALL),
+        "Flagged without the thread keyword still leaves Bulk out"
+    );
+    // Mailboxes the server does not have are not asked about.
+    for (search, scope) in [
+        ("budget", in_folder(&gone)),
+        ("budget in:nowhere", across),
+        ("budget in:nowhere", in_folder(&inbox)),
+        ("budget in:inbox in:spam", across),
+        ("budget in:nowhere", flagged),
     ] {
-        let query = zmail_core::search::SearchQuery::parse(search);
         assert_eq!(
-            crate::mailbox_search(&query, &mailboxes, names.as_deref(), &now),
+            plan(search, scope, crate::Features::ALL),
             crate::MailboxSearch::Nothing,
-            "{search:?} in {names:?}"
+            "{search:?} in {scope:?}"
         );
     }
 

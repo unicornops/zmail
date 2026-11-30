@@ -352,13 +352,21 @@ mod tests {
         ];
         let folder =
             |selection: Option<MailboxSelection>| jmap_folder(selection.as_ref(), &mailboxes);
-        let names = |names: &[&str]| Some(names.iter().map(|name| (*name).to_owned()).collect());
+        let names = |names: &[&str]| {
+            JmapFolder::Mailboxes(names.iter().map(|name| (*name).to_owned()).collect())
+        };
 
         // The whole account: no mailbox filter.
-        assert_eq!(folder(None), None);
+        assert_eq!(folder(None), JmapFolder::Account);
+        assert_eq!(
+            folder(Some(MailboxSelection::Virtual(VirtualMailbox::Reminders))),
+            JmapFolder::Account
+        );
+        // Flagged spans every mailbox; the server is asked for flagged
+        // conversations (#642).
         assert_eq!(
             folder(Some(MailboxSelection::Virtual(VirtualMailbox::Flagged))),
-            None
+            JmapFolder::Flagged
         );
         // One mailbox, by the name the mirror stores it under.
         assert_eq!(
@@ -381,6 +389,10 @@ mod tests {
                 MailboxRole::Sent
             )))),
             names(&[])
+        );
+        assert_eq!(
+            names(&["Inbox"]).search_folder(),
+            zmail_jmap::SearchFolder::Mailboxes(&["Inbox".to_owned()])
         );
     }
 
