@@ -69,11 +69,22 @@ The screens work like Pine and Alpine: a title bar, the screen, a status line, a
 | `S` | save to a folder of the same account: Tab completes the name and then goes through the matches, `Ctrl-T` lists the folders to pick from |
 | `*` | flag, or unflag |
 | `K` | mark read, or unread |
+| `B` | snooze: the conversation leaves the list and comes back to the Inbox, unread, at the time you pick ([Snoozing](#snoozing)) |
 | `U` or `Z` | undo the last of these, whichever screen it was done on |
 | `;` | select the message under the cursor, or not (an `X` in the first column) |
-| `A` | apply the next command (`D`, `E`, `S`, `*` or `K`) to every selected message; `;` there unselects them all |
+| `A` | apply the next command (`D`, `E`, `S`, `B`, `*` or `K`) to every selected message; `;` there unselects them all |
 
 Opening a message in Message Text marks it read once it has been open for 1.5 seconds, as the desktop app's reader does. The changes go through the same mail actions as the desktop app (`zmail-actions`): each is written to the store at once and sent to the server by whichever Zmail syncs.
+
+## Snoozing
+
+<p>
+  <img src="./images/tui-snooze-picker.png" alt="The snooze picker over the Message Index, 100 columns wide: SNOOZE UNTIL, the sentence that the conversation comes back to the Inbox unread, then Later today at Today, 15:00 (highlighted), Tomorrow morning at Tomorrow, 08:00, This weekend at Sat, 09:00 and Next week at Mon, 08:00, and below them Or type a date and time, in your time zone; the Snooze until field on the status line" width="80%">
+</p>
+
+**Snooze** (`B`, in the Message Index and Message Text, also with `A` for the selected messages, and in the `:` palette) asks when the conversation comes back, as the desktop app's Snooze… dialog does and from the same code (`zmail_core::snooze`, `zmail-actions`): a list of Later today (the next whole hour at least three hours ahead, while it is still today), Tomorrow morning (08:00), This weekend (Saturday 09:00, Monday to Friday) and Next week (Monday 08:00), each with its time in your time zone, and a date and time to type on the status line (`2026-12-05 09:00`, or a date alone for 08:00). Up and Down choose, Enter (or a click) snoozes, Esc cancels. A typed time that has passed, or that the clocks skip, is refused with the desktop app's reason and the list stays open. The status line says what it did with its undo key ("Conversation snoozed. U Undo").
+
+The conversation waits in its account's Snoozed folder on the server ([ADR 0011](./adr/0011-snooze.md)); an account's first snooze makes one there, which needs a connection. The Snoozed folder, and Snoozed under All accounts once an account has one, say when each conversation comes back where the date usually is ("Tomorrow, 08:00"), or "Other device" for one snoozed in another Zmail, which brings it back itself. There, Unsnooze in the `:` palette brings the conversation under the cursor back to the Inbox now (it has no key of its own, as in the desktop app; bind one in your keymap file as `Unsnooze`), and `B` gives it another time. Whichever Zmail syncs on this computer, the terminal UI or the window, brings snoozed conversations back when their time comes, or at its next start if it wasn't running. Proton Mail accounts say "Snooze isn't available for Proton Mail accounts yet."
 
 ## Sender-safety warnings
 
@@ -146,7 +157,7 @@ In the forms, Up, Down and Tab move between fields, Enter goes to the next one o
 
 - Screens (`context`): `MainMenu`, `FolderList`, `MessageIndex`, `MessageText`, `AttachmentIndex`, `Setup`, `Help`, `Postponed`, `Outbox` and `Accounts`. A section without one applies on all of them, and a section for the screen wins over it. Compose and the account forms aren't keymapped: their keys are text.
 - Keys as Zed writes them: `x`, `ctrl-x`, `alt-x`, `shift-tab`, `enter`, `space`, `tab`, `backspace`, `up`, `pageup`, `home`, `f1` to `f12`, or a character such as `<` or `*`. Letters work in either case. Esc and `ctrl-l` (redraw) are the terminal's own and can't be bound.
-- Commands: `Help`, `Back`, `Select`, `Prev`, `Next`, `PageUp`, `PageDown`, `Home`, `End`, `WhereIs`, `Threads`, `Preview`, `MainMenu`, `FolderList`, `Index`, `Setup`, `Compose`, `Reply`, `Forward`, `Outbox`, `Retry`, `CancelSend`, `DeleteDraft`, `AddressBook`, `Quit`, `OtherCmds`, `NextLink`, `PrevLink`, `Mark`, `Copy`, `Delete`, `Undo`, `Archive`, `Save`, `Flag`, `ReadState`, `ToggleSelected`, `Apply`, `Accounts`, `AddAccount`, `ChangeAccount`, `DeleteAccount`, `Attachments`, `SaveAttachment`, `SaveAllAttachments`, `LooksSafe`, `Unsubscribe`, `Palette` and `Privacy`. `null` makes the key do nothing on that screen.
+- Commands: `Help`, `Back`, `Select`, `Prev`, `Next`, `PageUp`, `PageDown`, `Home`, `End`, `WhereIs`, `Threads`, `Preview`, `MainMenu`, `FolderList`, `Index`, `Setup`, `Compose`, `Reply`, `Forward`, `Outbox`, `Retry`, `CancelSend`, `DeleteDraft`, `AddressBook`, `Quit`, `OtherCmds`, `NextLink`, `PrevLink`, `Mark`, `Copy`, `Delete`, `Undo`, `Archive`, `Save`, `Flag`, `ReadState`, `Snooze`, `Unsnooze`, `ToggleSelected`, `Apply`, `Accounts`, `AddAccount`, `ChangeAccount`, `DeleteAccount`, `Attachments`, `SaveAttachment`, `SaveAllAttachments`, `LooksSafe`, `Unsubscribe`, `Palette` and `Privacy`. `null` makes the key do nothing on that screen.
 - A key you bind replaces what Zmail had on it there; Zmail's other keys keep working. The command bar, the Main Menu, Help and the palette show your key for a command, and a command whose only key you took is left off the bar but stays in the palette (`:`). A command that doesn't work on a screen says so when its key is pressed.
 - A file that isn't valid JSON, or names an unknown screen, key or command, is ignored as a whole (nothing of it applies), and the status line and Help say why; the terminal UI always starts.
 

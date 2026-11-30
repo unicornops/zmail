@@ -37,6 +37,7 @@ use crate::{
     message::{Conversation, DocLine},
     palette::Palette,
     pane::{DrawnPane, PaneId, PaneLine},
+    snooze::{SnoozePrompt, wake_label},
     text::{self, column_of, fit, fit_right, wrap},
     triage::SavePrompt,
 };
@@ -48,6 +49,10 @@ pub(crate) const MARKER_WIDTH: usize = 2;
 /// The Message Index's date column: room for an earlier year's
 /// `12 Oct 2024`, the longest [`format_list_date`] gives.
 const DATE_WIDTH: usize = 11;
+
+/// The widest the date column grows in the Snoozed folder or view, for a
+/// wake time such as `Thu 3 Dec 2027, 12:00 PM`.
+const WAKE_WIDTH: usize = 24;
 
 /// Styles and characters for this terminal: colours unless `NO_COLOR`,
 /// box drawing unless ASCII.
@@ -263,6 +268,9 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     if let Some(Prompt::Save(save)) = app.prompt.clone() {
         draw_save(app, frame, theme, body, &save);
     }
+    if let Some(Prompt::Snooze(snooze)) = app.prompt.clone() {
+        draw_snooze(app, frame, theme, body, &snooze);
+    }
     if let Some(Prompt::Palette(palette)) = app.prompt.clone() {
         clear(frame, body);
         let lines = palette_lines(&palette, theme, width);
@@ -355,6 +363,55 @@ fn draw_save(app: &mut App, frame: &mut Frame, theme: Theme, body: Rect, save: &
     frame
         .buffer_mut()
         .set_line(row.x, row.y, &Line::from(spans), row.width);
+}
+
+/// The snooze picker over the body: the presets with their times, the
+/// preset under the cursor highlighted, then what to type or why the
+/// typed time was not taken. The field is on the status line.
+fn draw_snooze(app: &mut App, frame: &mut Frame, theme: Theme, body: Rect, snooze: &SnoozePrompt) {
+    let width = usize::from(body.width);
+    clear(frame, body);
+    let mut lines = vec![PaneLine::new(Span::styled(
+        fit(&format!("  {}", snooze.title()), width, theme.ellipsis()),
+        theme.bold().add_modifier(Modifier::UNDERLINED),
+    ))];
+    for row in wrap(snooze.description(), width.saturating_sub(4).max(10)) {
+        lines.push(PaneLine {
+            joiner: row.joiner,
+            ..PaneLine::new(Span::styled(format!("  {}", row.text), theme.faint()))
+        });
+    }
+    lines.push(PaneLine::default());
+    let first = lines.len();
+    let now = app.now();
+    for (index, &(preset, wake)) in snooze.presets.iter().enumerate() {
+        let style = if snooze.cursor == Some(index) {
+            theme.reversed()
+        } else {
+            Style::new()
+        };
+        let row = SnoozePrompt::preset_row(preset, wake, &now, app.hour_cycle);
+        lines.push(PaneLine {
+            target: Some(index),
+            ..PaneLine::new(Span::styled(
+                fit(&format!("    {row}"), width, theme.ellipsis()),
+                style,
+            ))
+        });
+    }
+    lines.push(PaneLine::default());
+    let (note, style) = match snooze.error {
+        Some(error) => (error, theme.bold()),
+        None => ("Or type a date and time, in your time zone.", theme.faint()),
+    };
+    for row in wrap(note, width.saturating_sub(4).max(10)) {
+        lines.push(PaneLine {
+            joiner: row.joiner,
+            ..PaneLine::new(Span::styled(format!("  {}", row.text), style))
+        });
+    }
+    let cursor = snooze.cursor.map(|index| first + index);
+    draw_pane(app, frame, PaneId::Picker, body, lines, cursor);
 }
 
 /// The command palette over the body: each command that matches, best
@@ -591,6 +648,7 @@ fn status_line(app: &App, theme: Theme, width: usize, room: usize) -> StatusLine
             Some(
                 Prompt::Text { .. }
                     | Prompt::Save(SavePrompt { picker: None, .. })
+                    | Prompt::Snooze(_)
                     | Prompt::Path(_)
                     | Prompt::Palette(_)
             )
@@ -855,9 +913,17 @@ fn draw_index(app: &mut App, frame: &mut Frame, theme: Theme, area: Rect) {
 fn index_lines(app: &App, theme: Theme, width: u16) -> Vec<PaneLine> {
     let width = usize::from(width);
     if app.index.entries.is_empty() {
+        let snooze_key = app.key_label(Screen::Index, Cmd::Snooze, "B");
+        let nothing_snoozed = if snooze_key.is_empty() {
+            "  Nothing snoozed. Snooze a conversation to have it come back to the Inbox later."
+                .to_owned()
+        } else {
+            format!("  Nothing snoozed. {snooze_key} snoozes a conversation until a time you pick.")
+        };
         let note = match (&app.folder, &app.index.search) {
             (None, _) => "  Choose a folder in the Folder List (L).",
             (_, Some(_)) => "  Nothing matches. Esc or < shows the whole folder.",
+            _ if app.shows_snoozed() => nothing_snoozed.as_str(),
             _ => "  There are no messages in this folder.",
         };
         return vec![
@@ -866,8 +932,30 @@ fn index_lines(app: &App, theme: Theme, width: u16) -> Vec<PaneLine> {
         ];
     }
     let now = app.now();
+    // In the Snoozed folder or view the date says when each comes back,
+    // as the desktop app's rows do: "Tomorrow, 08:00", or "Other device".
+    let wakes: Option<Vec<String>> = app.shows_snoozed().then(|| {
+        app.index
+            .entries
+            .iter()
+            .map(|entry| {
+                wake_label(
+                    app.index
+                        .wake_times
+                        .as_ref()
+                        .and_then(|times| times.get(&entry.thread_id)),
+                    &now,
+                    app.hour_cycle,
+                )
+            })
+            .collect()
+    });
+    let date_width = wakes
+        .as_ref()
+        .and_then(|wakes| wakes.iter().map(|wake| text::width(wake)).max())
+        .map_or(DATE_WIDTH, |widest| widest.clamp(DATE_WIDTH, WAKE_WIDTH));
     let sender_width = (width / 4).clamp(8, 24);
-    let fixed = MARKER_WIDTH + 3 + 1 + DATE_WIDTH + 2 + sender_width + 1;
+    let fixed = MARKER_WIDTH + 3 + 1 + date_width + 2 + sender_width + 1;
     let subject_width = width.saturating_sub(fixed);
     app.index
         .entries
@@ -885,7 +973,10 @@ fn index_lines(app: &App, theme: Theme, width: u16) -> Vec<PaneLine> {
                 if entry.flagged { '*' } else { ' ' },
                 if entry.attachments { '@' } else { ' ' },
             );
-            let date = format_list_date(&entry.date, &now, app.hour_cycle);
+            let date = match &wakes {
+                Some(wakes) => wakes[index].clone(),
+                None => format_list_date(&entry.date, &now, app.hour_cycle),
+            };
             // Privacy mode: only the row under the cursor shows who and
             // what; the others keep their marks and date.
             let (sender, subject) = if app.privacy.on && index != app.index.cursor {
@@ -904,7 +995,7 @@ fn index_lines(app: &App, theme: Theme, width: u16) -> Vec<PaneLine> {
             };
             let rest = format!(
                 " {}  {} {}",
-                fit_right(&date, DATE_WIDTH, theme.ellipsis()),
+                fit_right(&date, date_width, theme.ellipsis()),
                 fit(&sender, sender_width, theme.ellipsis()),
                 fit(&subject, subject_width, theme.ellipsis())
             );
@@ -1406,11 +1497,19 @@ in the Zmail window, also when the index lists single messages.
 through the matches; Ctrl-T lists the folders to pick from.
   *          flag, or unflag
   K          mark read, or unread
+  B          snooze: the conversation leaves the list and comes back to \
+the Inbox, unread, at the time you pick: Later today, Tomorrow morning, This \
+weekend or Next week, each with its time, or a date and time you type in \
+your time zone (2026-12-05 09:00, or a date alone for 08:00). It waits in \
+the account's Snoozed folder on the server; the first snooze makes one. \
+The Snoozed folder (and Snoozed under All accounts) says when each comes \
+back, or Other device for one snoozed in another Zmail, and Unsnooze in the \
+: palette brings it back now. Not for Proton Mail accounts yet.
   U or Z     undo the last of these, wherever it was done; the status line \
 says what each did
   ;          select the message under the cursor, or not (X in the first \
 column; a click there does it too)
-  A          apply the next command (D, E, S, * or K) to every selected \
+  A          apply the next command (D, E, S, B, * or K) to every selected \
 message; ; there unselects them all
   A message stays unread in Message Text until it has been open for a moment.
 
@@ -1510,7 +1609,9 @@ Zmail window that does.
 
 Sync
   One Zmail syncs your mail at a time. When another Zmail window already \
-does, this one shows the mail it syncs, and the status line says so.";
+does, this one shows the mail it syncs, and the status line says so. \
+Snoozed conversations come back while Zmail runs on the computer they \
+were snoozed on, in the terminal or the window, or when it next starts.";
 
 /// Help's text: [`HELP`], with the user's keymap after its first
 /// paragraph: where the file is, whether it is used, and what it binds.

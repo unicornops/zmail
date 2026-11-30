@@ -1131,7 +1131,7 @@ fn a_question_longer_than_the_line_wraps() {
         lines[lines.len() - 4..lines.len() - 2],
         [
             "Apply to 3 conversations: D delete, E archive, S save, *",
-            "flag, K read/unread"
+            "flag, K read/unread, B snooze"
         ],
         "{screen}"
     );

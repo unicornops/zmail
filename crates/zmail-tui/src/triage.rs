@@ -1,6 +1,7 @@
-//! Triage: delete, archive, save (move) to a folder, flag, and mark read
-//! or unread, on the message under the cursor or, with Alpine's Apply, on
-//! the messages selected with `;`; and Undo.
+//! Triage: delete, archive, save (move) to a folder, snooze
+//! (`snooze.rs`), flag, and mark read or unread, on the message under the
+//! cursor or, with Alpine's Apply, on the messages selected with `;`; and
+//! Undo.
 //!
 //! Every change goes through [`zmail_actions::MailActions`], the GUI's own
 //! service: a store write with its server write-back queued, so it works
@@ -40,6 +41,10 @@ pub enum Triage {
     Flag,
     /// Mark read, or unread when everything is read.
     ReadState,
+    /// Snooze, after asking until when (#138).
+    Snooze,
+    /// Unsnooze: back in the Inbox now.
+    Unsnooze,
 }
 
 /// A folder the save prompt offers.
@@ -273,6 +278,8 @@ impl App {
                 });
             }
             Triage::Save => self.open_save(thread_ids, &states),
+            Triage::Snooze => self.open_snooze(thread_ids),
+            Triage::Unsnooze => self.unsnooze(&thread_ids),
         }
     }
 
@@ -295,7 +302,7 @@ impl App {
 
     /// Runs a change, reads the store again, and says what it did with
     /// its undo hint, as the GUI's toast does.
-    fn change(
+    pub(crate) fn change(
         &mut self,
         thread_ids: &[i64],
         run: impl FnOnce(&mut MailActions, &[i64], &mut Vec<MailEvent>) -> anyhow::Result<()>,

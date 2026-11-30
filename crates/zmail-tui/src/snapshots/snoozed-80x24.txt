@@ -1,0 +1,24 @@
+  ZMAIL 0.0.0-test               MESSAGE INDEX     Folder: Snoozed  Conv 1 of 2
+  N*  Tomorrow, 08:00  Grace Hopper         (2) Launch plan for the terminal UI
+         Other device  Edsger Dijkstra      Quarterly numbers
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                 [Folder "Snoozed" opened with 2 conversations]
+? Help       > [ViewMsg]  N NextMsg    Spc NextPage U Undo       F Forward
+< FldrList   P PrevMsg    - PrevPage   D Delete     R Reply      O OTHER CMDS

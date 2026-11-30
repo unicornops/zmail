@@ -18,7 +18,7 @@
     W      WhereIs    Search: WhereIs
     *      Unflag     Flag or unflag
     K      MarkRead   Mark read or unread
-    ;      Select     Select the message, or not
+    B      Snooze     Snooze: back in the Inbox, unread, at a time you pick
 :
 Ret Run      Down Next
 Up Prev      Esc Cancel

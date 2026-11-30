@@ -95,6 +95,8 @@ pub const ACTIONS: &[(&str, Cmd)] = &[
     ("Save", Cmd::Save),
     ("Flag", Cmd::Flag),
     ("ReadState", Cmd::ReadState),
+    ("Snooze", Cmd::Snooze),
+    ("Unsnooze", Cmd::Unsnooze),
     ("ToggleSelected", Cmd::ToggleSelected),
     ("Apply", Cmd::Apply),
     ("Accounts", Cmd::Accounts),

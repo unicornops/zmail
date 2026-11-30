@@ -34,6 +34,7 @@ STATES="$(cat <<'EOF'
 tui-message-index
 tui-message-text
 tui-compose-reply
+tui-snooze-picker
 # tui-states: end
 EOF
 )"

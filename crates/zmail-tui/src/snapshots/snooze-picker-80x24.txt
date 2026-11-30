@@ -1,0 +1,24 @@
+  ZMAIL 0.0.0-test               MESSAGE INDEX       Folder: INBOX  Conv 1 of 4
+  SNOOZE UNTIL
+  It leaves the list and comes back to the Inbox, unread, at the time you
+  pick.
+
+    Later today        Today, 15:00
+    Tomorrow morning   Tomorrow, 08:00
+    This weekend       Sat, 09:00
+    Next week          Mon, 08:00
+
+  Or type a date and time, in your time zone.
+
+
+
+
+
+
+
+
+
+
+Snooze until:
+Ret Snooze   Down Next
+Up Prev      Esc Cancel

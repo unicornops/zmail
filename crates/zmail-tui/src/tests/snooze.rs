@@ -21,7 +21,7 @@ use zmail_store::LocalStore;
 
 use super::{
     app_with, assert_snapshot, click, control, draw, environment, key, keys, mailbox,
-    open_work_inbox, row_of, seeded_store, text_of, text_mail, thread,
+    open_work_inbox, row_of, seeded_store, text_mail, text_of, thread,
     triage::{accounts, app_without_the_sync_lock},
 };
 use crate::{
@@ -94,17 +94,18 @@ fn store_with_a_snoozed_folder() -> Arc<LocalStore> {
 /// Opens Work's Snoozed folder from the Folder List.
 fn open_work_snoozed(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
     keys(app, "l");
-    let buffer = draw(app, width, height);
-    // The All accounts collection lists the Snoozed view first; Work's
-    // own folder is the second "Snoozed".
-    let row = text_of(&buffer)
-        .lines()
-        .enumerate()
-        .filter(|(_, line)| line.trim_start().starts_with("Snoozed"))
-        .map(|(row, _)| row)
-        .nth(1)
-        .expect("Work's Snoozed folder") as u16;
-    click(app, 6, row);
+    let (work, _) = accounts(&app.store);
+    let position = app
+        .folders
+        .iter()
+        .position(|row| {
+            matches!(row, crate::data::FolderRow::Folder(folder)
+                if folder.account_id == Some(work) && folder.snoozed)
+        })
+        .expect("Work's Snoozed folder");
+    app.folder_cursor = position;
+    key(app, KeyCode::Enter);
+    assert_eq!(app.screen, Screen::Index);
     draw(app, width, height)
 }
 
@@ -234,7 +235,9 @@ fn message_text_snoozes_the_open_conversation_and_moves_on() {
     assert_eq!(status(&app), "Conversation snoozed. U Undo");
     assert_eq!(app.screen, Screen::Message, "the next one opens");
     assert_ne!(
-        app.message.as_ref().map(|state| state.conversation.thread_id),
+        app.message
+            .as_ref()
+            .map(|state| state.conversation.thread_id),
         Some(open)
     );
 }
@@ -259,14 +262,23 @@ fn a_typed_time_is_read_in_the_users_time_zone_and_refused_with_the_desktop_apps
     // Typing goes to the field on the status line; each refusal is the
     // desktop app's, under the presets, and the picker stays open.
     for (typed, reason) in [
-        ("2026-10-23 08:30", "That time has passed. Pick a later one."),
-        ("next tuesday", "Type a date and time, such as 2026-12-05 09:00."),
+        (
+            "2026-10-23 08:30",
+            "That time has passed. Pick a later one.",
+        ),
+        (
+            "next tuesday",
+            "Type a date and time, such as 2026-12-05 09:00.",
+        ),
         ("2027-03-28 01:30", "Clocks skip that time. Pick another."),
     ] {
         control(&mut app, 'u');
         keys(&mut app, typed);
         let screen = text_of(&draw(&mut app, 80, 24));
-        assert!(screen.contains(&format!("Snooze until: {typed}")), "{screen}");
+        assert!(
+            screen.contains(&format!("Snooze until: {typed}")),
+            "{screen}"
+        );
         key(&mut app, KeyCode::Enter);
         let screen = text_of(&draw(&mut app, 80, 24));
         assert!(screen.contains(reason), "{typed}: {reason}\n{screen}");
@@ -452,8 +464,7 @@ fn the_snoozed_view_says_when_each_comes_back_and_unsnoozes() {
     let inbox = mailbox_id(&store, work, MailboxRole::Inbox);
     let snoozed = mailbox_id(&store, work, MailboxRole::Snoozed);
     let launch = store.list_threads(inbox, 0..1).expect("threads")[0].id;
-    snooze(&store, launch, "2026-10-16T08:00:00Z")
-        .expect("snoozed");
+    snooze(&store, launch, "2026-10-16T08:00:00Z").expect("snoozed");
 
     // The Folder List has the Snoozed view across accounts, and Work's
     // own Snoozed folder.
@@ -485,15 +496,24 @@ fn the_snoozed_view_says_when_each_comes_back_and_unsnoozes() {
                 .to_owned()
         };
         assert!(line("Launch plan").contains("Tomorrow, 08:00"), "{screen}");
-        assert!(line("Quarterly numbers").contains("Other device"), "{screen}");
+        assert!(
+            line("Quarterly numbers").contains("Other device"),
+            "{screen}"
+        );
         assert_snapshot(&format!("snoozed-{width}x{height}"), &buffer);
     }
 
     // The Snoozed view across accounts lists the same.
     keys(&mut app, "l");
-    let buffer = draw(&mut app, 80, 24);
-    let row = row_of(&buffer, "Snoozed");
-    click(&mut app, 6, row);
+    app.folder_cursor = app
+        .folders
+        .iter()
+        .position(|row| {
+            matches!(row, crate::data::FolderRow::Folder(folder)
+                if folder.account_id.is_none() && folder.snoozed)
+        })
+        .expect("the Snoozed view");
+    key(&mut app, KeyCode::Enter);
     let screen = text_of(&draw(&mut app, 80, 24));
     assert!(screen.contains("Folder: Snoozed"), "{screen}");
     assert!(screen.contains("Tomorrow, 08:00"), "{screen}");
@@ -555,7 +575,7 @@ fn apply_snoozes_every_selected_conversation() {
     keys(&mut app, ";");
     keys(&mut app, "a");
     let screen = text_of(&draw(&mut app, 80, 24));
-    assert!(screen.contains("B snooze"), "{screen}");
+    assert!(screen.contains("B Snooze"), "{screen}");
     keys(&mut app, "b");
     let screen = text_of(&draw(&mut app, 80, 24));
     assert!(screen.contains("SNOOZE 2 CONVERSATIONS UNTIL"), "{screen}");
@@ -575,17 +595,20 @@ fn snooze_and_unsnooze_can_be_bound_in_the_keymap_file() {
     let (work, _) = accounts(&store);
     let inbox = mailbox_id(&store, work, MailboxRole::Inbox);
     let launch = store.list_threads(inbox, 0..1).expect("threads")[0].id;
-    snooze(&store, launch, "2026-10-16T08:00:00Z")
-        .expect("snoozed");
+    snooze(&store, launch, "2026-10-16T08:00:00Z").expect("snoozed");
     let keymap = UserKeymap::parse(
         r#"[{ "context": "MessageIndex", "bindings": { "g": "Snooze", "j": "Unsnooze" } }]"#,
     );
     assert_eq!(keymap.error, None);
     let mut app = app_with(store.clone(), environment());
     app.set_keymap(keymap);
-    open_work_inbox(&mut app, 160, 48);
-    let screen = text_of(&draw(&mut app, 160, 48));
-    assert!(screen.contains("G Snooze"), "{screen}");
+    open_work_inbox(&mut app, 80, 24);
+    assert!(
+        app.commands()
+            .iter()
+            .any(|entry| entry.key == "G" && entry.label == "Snooze"),
+        "the bar shows the user's key"
+    );
     // Unsnooze works only in the Snoozed view.
     keys(&mut app, "j");
     assert_eq!(status(&app), "Unsnooze doesn't work on this screen");

@@ -26,6 +26,10 @@ pub struct Folder {
     pub unread: usize,
     /// Conversations.
     pub total: usize,
+    /// It lists snoozed conversations (an account's Snoozed folder, or
+    /// the Snoozed view across accounts): its rows say when each comes
+    /// back, and Unsnooze works there.
+    pub snoozed: bool,
 }
 
 /// A row of the Folder List: accounts are collections, as Alpine shows
@@ -74,10 +78,21 @@ pub fn folder_rows(store: &LocalStore, accounts: &[AccountSummary]) -> Result<Ve
     let mut rows = Vec::new();
     if accounts.len() > 1 {
         rows.push(FolderRow::Collection("All accounts".to_owned()));
-        for mailbox in [
+        let mut views = vec![
             VirtualMailbox::Unified(MailboxRole::Inbox),
             VirtualMailbox::Flagged,
-        ] {
+        ];
+        // Snoozed conversations in every account, once an account has a
+        // Snoozed folder (its first snooze makes one), as the desktop
+        // app's sidebar lists them.
+        let snoozed = VirtualMailbox::Unified(MailboxRole::Snoozed);
+        for account in accounts {
+            if store.snoozed_mailbox_id(account.id)?.is_some() {
+                views.push(snoozed);
+                break;
+            }
+        }
+        for mailbox in views {
             let selection = MailboxSelection::Virtual(mailbox);
             let counts = store.selection_counts(&selection)?;
             rows.push(FolderRow::Folder(Folder {
@@ -87,6 +102,7 @@ pub fn folder_rows(store: &LocalStore, accounts: &[AccountSummary]) -> Result<Ve
                 depth: 0,
                 unread: counts.unread_threads,
                 total: counts.total_threads,
+                snoozed: mailbox == snoozed,
             }));
         }
     }
@@ -111,6 +127,7 @@ pub fn folder_rows(store: &LocalStore, accounts: &[AccountSummary]) -> Result<Ve
                 depth: depth(mailbox, &parents),
                 unread: mailbox.unread_threads,
                 total: mailbox.total_threads,
+                snoozed: mailbox.role == Some(MailboxRole::Snoozed),
             }));
         }
     }

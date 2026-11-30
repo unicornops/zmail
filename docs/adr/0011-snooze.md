@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed on November 29, 2026 (#138). The first slice is built: snooze, wake and unsnooze for IMAP and JMAP accounts in the desktop app. The terminal UI and Proton accounts are follow-ups. Where #138 left a choice open the conservative one was taken; those choices are listed under "Questions for Rob".
+Proposed on November 29, 2026 (#138). The first slice is built: snooze, wake and unsnooze for IMAP and JMAP accounts in the desktop app, then in the terminal UI (`B`, with the same presets, parser and actions). Proton accounts are a follow-up. Where #138 left a choice open the conservative one was taken; those choices are listed under "Questions for Rob".
 
 ## Context
 
@@ -66,7 +66,7 @@ Proton Mail has a snooze of its own, which Proton Mail Bridge and go-proton-api 
 - Should a server's own snooze (Cyrus's `snoozed`, Fastmail) be used where it is offered, so the server wakes mail with Zmail closed?
 - Should Zmail set `$new` on waking, and clear it when the conversation is opened?
 - The presets: "Later today" is the next whole hour at least three hours on, while it is still today; "Tomorrow morning" and "Next week" are 08:00; "This weekend" is Saturday 09:00, offered Monday to Friday. Are those the right times?
-- The keys: Secondary+Shift+H for Snooze in the default keymap and `b` in the Gmail keymap; Unsnooze has none.
+- The keys: Secondary+Shift+H for Snooze in the default keymap, `b` in the Gmail keymap and `B` in the terminal UI (Alpine's Bounce key, which Zmail does not have); Unsnooze has none in either frontend.
 - The Snoozed view in the sidebar shows only once an account has a Snoozed folder. Should it always show?
 
 ## Tests
@@ -76,5 +76,6 @@ Proton Mail has a snooze of its own, which Proton Mail Bridge and go-proton-api 
 - `zmail-actions`: snooze and unsnooze with their events and undo, snoozing again, and when an account cannot snooze (`tests.rs`).
 - `zmail-imap` and `zmail-jmap`: finding the folder by attribute, role or name, where a new one goes, and the `Mailbox/set` that makes it (pinned in `request_shapes/requests.txt`).
 - `zmail-sync`: the timer's delay, a stored folder found without the server, Proton refused (`snooze.rs`).
+- `zmail-tui`: the picker's presets and typed times in the user's time zone (the terminal UI's clock is the system time zone, not today's offset), the refusals, Undo, Apply, the Snoozed folder and view with their wake times and Unsnooze, the keymap commands, and the snooze timer running in a terminal UI that holds the sync lock (`tests/snooze.rs`).
 - `zmail-ui`: the dialog, the Snoozed view's rows, Unsnooze and Undo (`view_tests/snooze.rs`, `message_list/row.rs`).
 - The live harness (CI): snooze into a folder Zmail makes and wake back to the Inbox unread on Dovecot (`live_mail_harness.rs`) and James (`live_jmap_harness.rs`).

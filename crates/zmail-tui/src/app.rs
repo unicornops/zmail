@@ -224,6 +224,10 @@ pub enum Cmd {
     Flag,
     /// Mark read or unread.
     ReadState,
+    /// Snooze: back in the Inbox, unread, at a time picked (#138).
+    Snooze,
+    /// Unsnooze: back in the Inbox now (the Snoozed folder or view).
+    Unsnooze,
     /// Select the message under the cursor, or not.
     ToggleSelected,
     /// Apply the next command to the selected messages.
@@ -299,6 +303,8 @@ impl Cmd {
             Self::Save => "Save (move) to a folder",
             Self::Flag => "Flag or unflag",
             Self::ReadState => "Mark read or unread",
+            Self::Snooze => "Snooze: back in the Inbox, unread, at a time you pick",
+            Self::Unsnooze => "Unsnooze: back in the Inbox now",
             Self::ToggleSelected => "Select the message, or not",
             Self::Apply => "Apply the next command to the selected messages",
             Self::Complete => "Complete the name",
@@ -356,6 +362,8 @@ pub enum Prompt {
     Apply,
     /// The folder to save to.
     Save(SavePrompt),
+    /// When snoozed conversations come back (#138).
+    Snooze(crate::snooze::SnoozePrompt),
     /// "Reply to all recipients?"
     ReplyAll {
         /// The conversation.
@@ -540,6 +548,10 @@ pub struct IndexState {
     pub cursor: usize,
     /// The search the index shows, instead of the folder.
     pub search: Option<String>,
+    /// In the Snoozed folder or view: when each conversation listed comes
+    /// back, by thread, as stored (UTC); one missing was snoozed on
+    /// another device. `None` elsewhere.
+    pub wake_times: Option<HashMap<i64, String>>,
 }
 
 /// Message Text's state.
@@ -706,6 +718,16 @@ pub enum Notice {
     },
     /// Background work for Setup → Accounts.
     Setup(Box<SetupEvent>),
+    /// An account's Snoozed folder was made on the server, or couldn't
+    /// be, for a snooze waiting on it.
+    SnoozedFolder {
+        /// The conversations to snooze.
+        thread_ids: Vec<i64>,
+        /// Until when.
+        wake: zmail_core::time::Stamp,
+        /// What went wrong, if it was not made.
+        result: Result<(), String>,
+    },
 }
 
 /// What [`App::new`] needs.
@@ -933,6 +955,10 @@ impl App {
             Ok(()) => {}
             Err(error) => self.report(error),
         }
+        self.index.wake_times = None;
+        if folder.snoozed {
+            self.read_wake_times(0);
+        }
         self.index.cursor = keep
             .and_then(|(thread_id, message_id)| {
                 self.index
@@ -965,6 +991,22 @@ impl App {
         self.index.entries = index_entries(&self.store, &threads, self.prefs.group_threads)?;
         self.index.threads = threads;
         Ok(())
+    }
+
+    /// Reads when the index's conversations from row `from` on come back.
+    fn read_wake_times(&mut self, from: usize) {
+        let ids: Vec<i64> = self.index.entries[from.min(self.index.entries.len())..]
+            .iter()
+            .map(|entry| entry.thread_id)
+            .collect();
+        match self.store.snooze_wake_times(&ids) {
+            Ok(times) => self
+                .index
+                .wake_times
+                .get_or_insert_with(HashMap::new)
+                .extend(times),
+            Err(error) => self.report(error),
+        }
     }
 
     fn search_entries(&mut self, folder: &Folder, query: &str) -> anyhow::Result<()> {
@@ -1004,8 +1046,12 @@ impl App {
                 Ok((more, entries))
             }) {
             Ok((more, entries)) => {
+                let from = self.index.entries.len();
                 self.index.threads.extend(more);
                 self.index.entries.extend(entries);
+                if folder.snoozed {
+                    self.read_wake_times(from);
+                }
             }
             Err(error) => self.report(error),
         }
@@ -1182,6 +1228,11 @@ impl App {
                         .extend([PaneId::AddAccount, PaneId::EditAccount]);
                     self.setup_event(*event);
                 }
+                Notice::SnoozedFolder {
+                    thread_ids,
+                    wake,
+                    result,
+                } => self.snoozed_folder_made(thread_ids, wake, result),
                 Notice::ServerSearchDone { query, result } => {
                     if self.index.search.as_deref() == Some(query.as_str()) {
                         self.load_index(None);
@@ -1268,6 +1319,7 @@ impl App {
                 path.field.edited();
             }
             Some(Prompt::Palette(_)) => self.palette_paste(pasted),
+            Some(Prompt::Snooze(_)) => self.snooze_paste(pasted),
             None if self.screen == Screen::Compose => self.compose_paste(pasted),
             None if self.screen == Screen::AddAccount => self.add_paste(pasted),
             None if self.screen == Screen::EditAccount => self.edit_paste(pasted),
@@ -1438,6 +1490,7 @@ impl App {
                 's' if triage => Cmd::Save,
                 '*' if triage => Cmd::Flag,
                 'k' if triage => Cmd::ReadState,
+                'b' if triage => Cmd::Snooze,
                 ';' if self.screen == Screen::Index => Cmd::ToggleSelected,
                 'a' if self.screen == Screen::Index => Cmd::Apply,
                 's' if self.screen == Screen::Attachments => Cmd::SaveAttachment,
@@ -1502,6 +1555,7 @@ impl App {
                     entry("S", "Save", Save),
                     entry("*", "Flag", Flag),
                     entry("K", "Read/Unrd", ReadState),
+                    entry("B", "Snooze", Snooze),
                     entry(";", "UnselAll", ToggleSelected),
                     entry("^C", "Cancel", Back),
                 ];
@@ -1559,6 +1613,14 @@ impl App {
                 return vec![
                     entry("Ret", "Save", Select),
                     entry("Tab", "Complete", Complete),
+                    entry("Esc", "Cancel", Back),
+                ];
+            }
+            Some(Prompt::Snooze(_)) => {
+                return vec![
+                    entry("Ret", "Snooze", Select),
+                    entry("Up", "Prev", Prev),
+                    entry("Down", "Next", Next),
                     entry("Esc", "Cancel", Back),
                 ];
             }
@@ -1666,6 +1728,7 @@ impl App {
                 entry("W", "WhereIs", WhereIs),
                 entry("*", flag, Flag),
                 entry("K", read, ReadState),
+                entry("B", "Snooze", Snooze),
                 entry(";", "Select", ToggleSelected),
                 entry("A", "Apply", Apply),
                 entry(
@@ -1684,7 +1747,10 @@ impl App {
                 entry("H", "Privacy", Privacy),
                 entry(":", "Commands", Palette),
                 entry("Q", "Quit", Quit),
-            ],
+            ]
+            .into_iter()
+            .chain(self.unsnooze_entry())
+            .collect(),
             Screen::Message => {
                 let mut entries = vec![
                     entry("?", "Help", Help),
@@ -1701,6 +1767,7 @@ impl App {
                     entry("S", "Save", Save),
                     entry("*", flag, Flag),
                     entry("K", read, ReadState),
+                    entry("B", "Snooze", Snooze),
                     entry("W", "WhereIs", WhereIs),
                     entry("Tab", "NextLink", NextLink),
                     entry("Ret", "OpenLink", Select),
@@ -1725,6 +1792,7 @@ impl App {
                 if self.can_unsubscribe() {
                     entries.push(entry("", "Unsubscribe", Unsubscribe));
                 }
+                entries.extend(self.unsnooze_entry());
                 entries
             }
             Screen::Setup => vec![
@@ -1901,6 +1969,9 @@ impl App {
             Cmd::Save => self.triage(Triage::Save),
             Cmd::Flag => self.triage(Triage::Flag),
             Cmd::ReadState => self.triage(Triage::ReadState),
+            Cmd::Snooze => self.triage(Triage::Snooze),
+            Cmd::Unsnooze if self.shows_snoozed() => self.triage(Triage::Unsnooze),
+            Cmd::Unsnooze => {}
             Cmd::Undo => self.undo(),
             Cmd::ToggleSelected => {
                 let row = self.index.cursor;
@@ -2392,6 +2463,7 @@ impl App {
                         's' => Triage::Save,
                         '*' => Triage::Flag,
                         'k' => Triage::ReadState,
+                        'b' => Triage::Snooze,
                         ';' => return self.unselect_all(),
                         _ => return,
                     },
@@ -2401,6 +2473,7 @@ impl App {
                 self.triage_threads(command, thread_ids);
             }
             Prompt::Save(save) => self.save_key(save, key),
+            Prompt::Snooze(snooze) => self.snooze_key(snooze, key),
             Prompt::Path(path) => self.path_key(path, key),
             Prompt::Palette(palette) => self.palette_key(palette, key),
             Prompt::DeleteForGood { thread_ids, .. } => {
@@ -2770,7 +2843,7 @@ impl App {
         // While a question is asked, only its answers on the command bar
         // can be clicked.
         if self.prompt.is_some() {
-            if self.picker_mouse(mouse) || self.palette_mouse(mouse) {
+            if self.picker_mouse(mouse) || self.snooze_mouse(mouse) || self.palette_mouse(mouse) {
                 return;
             }
             if let MouseEventKind::Down(MouseButton::Left) = mouse.kind
@@ -2781,7 +2854,9 @@ impl App {
                 }
                 let field = matches!(
                     self.prompt,
-                    Some(Prompt::Text { .. } | Prompt::Save(_) | Prompt::Path(_))
+                    Some(
+                        Prompt::Text { .. } | Prompt::Save(_) | Prompt::Path(_) | Prompt::Snooze(_)
+                    )
                 );
                 let answer = match cmd {
                     Cmd::Select if field => KeyCode::Enter,
@@ -2799,6 +2874,7 @@ impl App {
                     Cmd::Save => KeyCode::Char('s'),
                     Cmd::Flag => KeyCode::Char('*'),
                     Cmd::ReadState => KeyCode::Char('k'),
+                    Cmd::Snooze => KeyCode::Char('b'),
                     Cmd::ToggleSelected => KeyCode::Char(';'),
                     _ if field || self.prompt == Some(Prompt::Apply) => KeyCode::Esc,
                     _ => KeyCode::Char('n'),
@@ -3109,10 +3185,11 @@ impl App {
             }
             Prompt::Text { purpose, input } => format!("{}: {input}", purpose.label()),
             Prompt::Apply => format!(
-                "Apply to {}: D delete, E archive, S save, * flag, K read/unread",
+                "Apply to {}: D delete, E archive, S save, * flag, K read/unread, B snooze",
                 count_noun(self.selected.len(), "conversation", "conversations")
             ),
             Prompt::Save(save) => save.label(),
+            Prompt::Snooze(snooze) => snooze.label(),
             Prompt::ReplyAll { .. } => "Reply to all recipients? (y/n, ^C cancels)".to_owned(),
             Prompt::Postponed => "Continue postponed composition? (y/n, ^C cancels)".to_owned(),
             Prompt::Confirm(Confirm::Send) => "Send message? (y/n, l later)".to_owned(),

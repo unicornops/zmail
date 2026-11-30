@@ -64,6 +64,18 @@ const SCREENSHOTS: &[Shot] = &[
             keys(app, "Thanks, Grace. Triage is next on the list.");
         },
     },
+    // B on the launch plan: when it comes back, the presets with their
+    // times.
+    Shot {
+        name: "tui-snooze-picker",
+        width: 100,
+        height: 24,
+        open: |app, width, height| {
+            open_work_inbox(app, width, height);
+            keys(app, "b");
+            assert!(matches!(app.prompt, Some(crate::app::Prompt::Snooze(_))));
+        },
+    },
 ];
 
 /// The font size, in pixels per em: twice a usual terminal's, so the

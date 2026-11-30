@@ -31,18 +31,18 @@
     S          save to a folder. Tab completes the folder's name, again to go through the matches; Ctrl-T lists the folders to pick from.
     *          flag, or unflag
     K          mark read, or unread
+    B          snooze: the conversation leaves the list and comes back to the Inbox, unread, at the time you pick: Later today, Tomorrow morning, This weekend
+               or Next week, each with its time, or a date and time you type in your time zone (2026-12-05 09:00, or a date alone for 08:00). It waits in the
+               account's Snoozed folder on the server; the first snooze makes one. The Snoozed folder (and Snoozed under All accounts) says when each comes
+               back, or Other device for one snoozed in another Zmail, and Unsnooze in the : palette brings it back now. Not for Proton Mail accounts yet.
     U or Z     undo the last of these, wherever it was done; the status line says what each did
     ;          select the message under the cursor, or not (X in the first column; a click there does it too)
-    A          apply the next command (D, E, S, * or K) to every selected message; ; there unselects them all
+    A          apply the next command (D, E, S, B, * or K) to every selected message; ; there unselects them all
     A message stays unread in Message Text until it has been open for a moment.
 
   Reading
     Message Text shows the text of each message. Links are numbered, like [3]; Tab and Shift-Tab move between them, and Enter (or a click) shows the real
   address before anything opens it. Remote images and HTML formatting are not shown in the terminal.
-    A message whose sender looks suspicious gets the Zmail window's warning above its text: a sender's domain that imitates a well-known one, or replies that go
-  to another domain than the sender's, with the addresses it is based on. Settings in the Zmail window can leave out the mildest (a related domain).
-    X          Looks safe: hide the warning in view, for that message only (the Zmail window hides it too)
-    V          the Attachment Index: the conversation's attachments, with their names, types and sizes
 
 < Back              Spc NextPage        : Commands
 - PrevPage          M Main Menu         Q Quit
