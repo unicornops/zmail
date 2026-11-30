@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.59.0](https://github.com/unicornops/zmail/compare/v0.58.0...v0.59.0) (2026-11-30)
+
+
+### Features
+
+* **reminders:** remind me if no reply, kept on this device ([#618](https://github.com/unicornops/zmail/issues/618)) ([750e7bc](https://github.com/unicornops/zmail/commit/750e7bc52965d2c4a41c8848b36a57c409319b5c))
+
 ## [0.58.0](https://github.com/unicornops/zmail/compare/v0.57.0...v0.58.0) (2026-11-30)
 
 
