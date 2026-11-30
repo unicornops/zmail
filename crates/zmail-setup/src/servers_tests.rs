@@ -6,10 +6,10 @@ use zmail_core::{
     AuthKind, CachePolicySummary, NewAccount, NewDraft, NewIdentity, OutgoingConfig, ProtocolKind,
     SubmissionSecurity,
 };
-use zmail_security::{InMemorySecretStore, SecretStore};
+use zmail_security::{InMemorySecretStore, SecretSlot, SecretStore};
 use zmail_store::LocalStore;
 
-use super::{PASSWORD_NEEDED, ServerEdit, edit_blocker, save, sign_in_secret};
+use super::{PASSWORD_NEEDED, ServerEdit, edit_blocker, oauth_sign_in, save, sign_in_secret};
 use crate::form::AccountField;
 
 fn account(protocol: ProtocolKind, auth: AuthKind, endpoint: &str) -> NewAccount {
@@ -273,7 +273,7 @@ fn a_jmap_account_edits_its_session_url_and_keeps_its_login() {
 }
 
 #[test]
-fn proton_and_oauth_accounts_keep_their_servers() {
+fn proton_and_oauth_preset_accounts_keep_their_servers() {
     let store = LocalStore::open_ephemeral().expect("store");
     let proton = store
         .create_demo_account(ProtocolKind::Proton)
@@ -306,7 +306,9 @@ fn proton_and_oauth_accounts_keep_their_servers() {
         "{}",
         blocker(gmail)
     );
-    assert!(blocker(custom).contains("custom OAuth service"));
+    // A custom OAuth service's servers are the user's own: they can be
+    // changed, signing in through that service for the test.
+    assert_eq!(edit_blocker(&store, custom), None);
     assert!(ServerEdit::open(&store, proton).is_err());
     assert_eq!(edit_blocker(&store, imap(&store)), None);
 }
@@ -462,4 +464,124 @@ fn a_new_server_waits_until_the_outbox_has_settled_an_unconfirmed_send() {
         super::UNSETTLED_SEND,
         "A message from this account may have been sent but Zmail hasn't confirmed it yet. Try again once the Outbox has settled it."
     );
+}
+
+/// A token endpoint on this machine that answers one refresh with a new
+/// grant, and hands back the request it got.
+fn token_endpoint() -> (String, std::thread::JoinHandle<String>) {
+    use std::io::{Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!(
+        "http://127.0.0.1:{}/token",
+        listener.local_addr().expect("address").port()
+    );
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("the refresh");
+        let mut request = [0_u8; 8192];
+        let read = stream.read(&mut request).expect("read");
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n\
+                  {\"access_token\":\"fresh-token\",\"refresh_token\":\"refresh-2\",\"expires_in\":3600}",
+            )
+            .expect("write");
+        String::from_utf8_lossy(&request[..read]).into_owned()
+    });
+    (url, server)
+}
+
+/// A JMAP account signing in through a custom OAuth service at
+/// `token_endpoint`, with a saved grant.
+fn custom_oauth(store: &LocalStore, secrets: &dyn SecretStore, token_endpoint: &str) -> i64 {
+    let account_id = store
+        .insert_account(&account(
+            ProtocolKind::Jmap,
+            AuthKind::OAuth2,
+            "https://jmap.example.test/.well-known/jmap",
+        ))
+        .expect("custom OAuth");
+    store
+        .save_account_oauth2_client(account_id, token_endpoint, "client-1")
+        .expect("client");
+    for (slot, value) in [
+        (SecretSlot::AccessToken, "stale-token"),
+        (SecretSlot::RefreshToken, "refresh-1"),
+        (SecretSlot::ClientSecret, "client-secret"),
+    ] {
+        secrets
+            .set_account_secret_in_slot(account_id, slot, value)
+            .expect("kept");
+    }
+    account_id
+}
+
+#[test]
+fn a_custom_oauth_account_signs_in_through_its_service_for_the_test() {
+    let store = LocalStore::open_ephemeral().expect("store");
+    let secrets = InMemorySecretStore::default();
+    let (url, server) = token_endpoint();
+    let account_id = custom_oauth(&store, &secrets, &url);
+    let edit = ServerEdit::open(&store, account_id).expect("editable");
+    assert!(edit.uses_oauth());
+
+    // No password is asked for, even for a new server: the test signs in
+    // through the account's OAuth service instead.
+    let mut form = edit.form();
+    form.jmap_url = "https://jmap.elsewhere.test/.well-known/jmap".to_owned();
+    assert!(edit.resets_mail(&form));
+    assert!(!edit.needs_password(&form));
+    assert_eq!(edit.validate(&form), Vec::new());
+
+    let token = oauth_sign_in(&store, &secrets, account_id).expect("signed in");
+    assert_eq!(token.as_str(), "fresh-token");
+    let request = server.join().expect("the token endpoint");
+    assert!(request.contains("grant_type=refresh_token"), "{request}");
+    assert!(request.contains("refresh_token=refresh-1"), "{request}");
+    assert!(request.contains("client_id=client-1"), "{request}");
+    assert!(request.contains("client_secret=client-secret"), "{request}");
+    // The renewed grant is kept at once: a service that rotates refresh
+    // tokens has spent the old one.
+    let slot = |slot| {
+        secrets
+            .get_account_secret_from_slot(account_id, slot)
+            .expect("kept")
+            .as_str()
+            .to_owned()
+    };
+    assert_eq!(slot(SecretSlot::AccessToken), "fresh-token");
+    assert_eq!(slot(SecretSlot::RefreshToken), "refresh-2");
+
+    let message = save(&store, &secrets, None, &edit, &form).expect("saved");
+    assert!(
+        message.contains("downloading Jane at work's mail again"),
+        "{message}"
+    );
+    let stored = store
+        .account_servers(account_id)
+        .expect("read")
+        .expect("there");
+    assert_eq!(
+        stored.settings.endpoint,
+        "https://jmap.elsewhere.test/.well-known/jmap"
+    );
+    assert_eq!(stored.auth, AuthKind::OAuth2);
+    assert_eq!(
+        slot(SecretSlot::RefreshToken),
+        "refresh-2",
+        "the grant stays"
+    );
+}
+
+#[test]
+fn a_custom_oauth_account_without_a_saved_grant_says_so() {
+    let store = LocalStore::open_ephemeral().expect("store");
+    let secrets = InMemorySecretStore::default();
+    let account_id = custom_oauth(&store, &secrets, "https://auth.example.test/token");
+    secrets
+        .delete_account_secret_in_slot(account_id, SecretSlot::RefreshToken)
+        .expect("forgotten");
+    let error = oauth_sign_in(&store, &secrets, account_id).expect_err("no grant");
+    let message = format!("{error:#}");
+    assert!(message.contains("sign in again"), "{message}");
 }

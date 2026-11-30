@@ -166,6 +166,27 @@ pub fn confirmation(settings: &MailSettings, domain: &str) -> Option<String> {
     ))
 }
 
+/// The servers in `found` that need confirming ([`needs_confirmation`])
+/// and that `form` still signs in to: after "Edit settings" (the desktop
+/// app) or `E` (the terminal UI), a server typed over is the user's own,
+/// one left as found still came from DNS.
+pub fn unconfirmed_in_form(found: &MailSettings, form: &AccountFormValues) -> Vec<String> {
+    let _ = (found, form);
+    Vec::new()
+}
+
+/// [`confirmation`] for the form: what to ask before signing in to the
+/// servers of [`unconfirmed_in_form`], naming only those; `None` when
+/// there are none.
+pub fn form_confirmation(
+    found: &MailSettings,
+    form: &AccountFormValues,
+    domain: &str,
+) -> Option<String> {
+    let _ = (found, form, domain);
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -177,8 +198,8 @@ mod tests {
     };
 
     use super::{
-        Next, Outcome, confirmation, describe_source, finish, is_guess, needs_confirmation, next,
-        short_error,
+        Next, Outcome, confirmation, describe_source, finish, form_confirmation, is_guess,
+        needs_confirmation, next, short_error, unconfirmed_in_form,
     };
     use crate::form::AccountFormValues;
 
@@ -411,6 +432,53 @@ mod tests {
         assert!(
             source.contains("outside example.test") && source.contains("your provider's"),
             "{source}"
+        );
+    }
+
+    /// After Edit settings or `E`, the question stays for any server the
+    /// form still takes from the DNS answer, and goes for one typed over.
+    #[test]
+    fn servers_left_as_found_outside_the_domain_still_need_confirming() {
+        let network = Network {
+            fetch: Arc::new(FakeWeb(None)),
+            dns: Some(Arc::new(HostedSrv)),
+            probe: Arc::new(Ports(Vec::new())),
+        };
+        let (discovery, _, _) = drive(&network, false);
+        let mut form = AccountFormValues::default();
+        let Outcome::Found(settings) = finish(&discovery, &mut form) else {
+            panic!("the hosting provider's servers are offered");
+        };
+        assert_eq!(
+            unconfirmed_in_form(&settings, &form),
+            ["mail.provider.test"]
+        );
+        assert_eq!(
+            form_confirmation(&settings, &form, "example.test"),
+            confirmation(&settings, "example.test")
+        );
+        // Case and a trailing dot don't make it another server.
+        form.imap_host = "MAIL.provider.test.".to_owned();
+        assert_eq!(
+            unconfirmed_in_form(&settings, &form),
+            ["mail.provider.test"]
+        );
+        // The incoming server typed over, the outgoing one still found.
+        form.imap_host = "imap.example.test".to_owned();
+        assert_eq!(
+            unconfirmed_in_form(&settings, &form),
+            ["mail.provider.test"]
+        );
+        // Both typed over: nothing to ask.
+        form.smtp_host = "smtp.example.test".to_owned();
+        assert!(unconfirmed_in_form(&settings, &form).is_empty());
+        assert_eq!(form_confirmation(&settings, &form, "example.test"), None);
+        // A JMAP form signs in to its session URL's host only.
+        form.protocol = zmail_core::ProtocolKind::Jmap;
+        form.jmap_url = "https://mail.provider.test/.well-known/jmap".to_owned();
+        assert!(
+            unconfirmed_in_form(&settings, &form).is_empty(),
+            "the IMAP servers found are not where a JMAP form signs in"
         );
     }
 

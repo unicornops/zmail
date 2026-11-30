@@ -824,7 +824,7 @@ fn form_lines(out: &mut Lines, add: &AddAccount) -> Option<(usize, Option<usize>
             Row::ImapSecurity => add.errors.get(&AccountField::ImapSecurity),
             Row::SmtpSecurity => add.errors.get(&AccountField::SmtpSecurity),
             Row::Cleartext => add.errors.get(&AccountField::AllowCleartext),
-            Row::Protocol => None,
+            Row::Protocol | Row::UseServers => None,
         };
         if let Some(error) = error {
             out.para(error, theme.flag(), label_width + 3);
@@ -846,6 +846,10 @@ fn row_value(add: &AddAccount, row: Row) -> (String, bool) {
         Row::SmtpSecurity => choice(security_label(form.smtp_security)),
         Row::Cleartext => (
             if form.allow_cleartext { "[X]" } else { "[ ]" }.to_owned(),
+            false,
+        ),
+        Row::UseServers => (
+            if add.servers_confirmed { "[X]" } else { "[ ]" }.to_owned(),
             false,
         ),
         Row::Field(field) => {

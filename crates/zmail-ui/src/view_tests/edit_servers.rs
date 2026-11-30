@@ -46,6 +46,8 @@ fn edit_servers(
     cx: &mut VisualTestContext,
 ) -> (Entity<AccountSetupView>, VisualTestContext) {
     let (_root, mut settings_cx) = settings_window(cx);
+    // Tall enough for a second account's card.
+    settings_cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(1600.)));
     super::click_on(format!("edit-servers-{account_id}"), &mut settings_cx);
     let handle = settings_cx
         .update(|_, cx| crate::account_setup::open_window(cx))
@@ -374,4 +376,113 @@ fn a_new_server_waits_for_the_outbox_to_settle_an_unconfirmed_send(cx: &mut Test
     assert!(window_cx.debug_bounds("account-setup-blocked").is_some());
     assert_eq!(store.account_servers(account_id).expect("read"), before);
     assert_eq!(secret(account_id, cx).as_deref(), Some(SAVED_PASSWORD));
+}
+
+/// A token endpoint on this machine that answers one refresh with a new
+/// grant, and hands back the request it got.
+fn token_endpoint() -> (String, std::thread::JoinHandle<String>) {
+    use std::io::{Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!(
+        "http://127.0.0.1:{}/token",
+        listener.local_addr().expect("address").port()
+    );
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("the refresh");
+        let mut request = [0_u8; 8192];
+        let read = stream.read(&mut request).expect("read");
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n\
+                  {\"access_token\":\"fresh-token\",\"refresh_token\":\"refresh-2\",\"expires_in\":3600}",
+            )
+            .expect("write");
+        String::from_utf8_lossy(&request[..read]).into_owned()
+    });
+    (url, server)
+}
+
+/// A custom OAuth service's account (#648): Server Settings… is open to
+/// it, asks for no password, and the test signs in through the account's
+/// own OAuth service with its saved grant, then saves.
+#[gpui::test]
+fn a_custom_oauth_account_signs_in_through_its_service_then_saves(cx: &mut TestAppContext) {
+    let (url, server) = token_endpoint();
+    let account_id = std::cell::Cell::new(0);
+    let (_view, cx, harness) = open_workspace_with(
+        cx,
+        Setup::Mail,
+        |_| InitialView::Settings(SettingsSection::Accounts),
+        |store| {
+            let mut outgoing = zmail_core::OutgoingConfig::smtp_default("smtp.oauth.test");
+            outgoing.username = Some("jane@oauth.test".to_owned());
+            let id = store
+                .insert_account(&zmail_core::NewAccount {
+                    display_name: "Custom".to_owned(),
+                    protocol: zmail_core::ProtocolKind::Imap,
+                    auth: zmail_core::AuthKind::OAuth2,
+                    endpoint: "imaps://imap.oauth.test:993".to_owned(),
+                    username: "jane@oauth.test".to_owned(),
+                    cache_policy: zmail_core::CachePolicySummary::performance_first(),
+                    outgoing: Some(outgoing),
+                    identities: vec![zmail_core::NewIdentity {
+                        display_name: "Jane".to_owned(),
+                        email_address: "jane@oauth.test".to_owned(),
+                        signature: String::new(),
+                        is_primary: true,
+                    }],
+                })
+                .expect("the account");
+            store
+                .save_account_oauth2_client(id, &url, "client-1")
+                .expect("its client");
+            account_id.set(id);
+        },
+    );
+    let account_id = account_id.get();
+    cx.update(|_, cx| {
+        let secrets = &settings::SettingsHost::get(cx).secrets;
+        secrets.set_account_secret_in_slot(
+            account_id,
+            zmail_security::SecretSlot::RefreshToken,
+            "refresh-1",
+        )
+    })
+    .expect("the grant is kept");
+    let check = fake_sign_in_check(cx);
+
+    let (setup, mut window_cx) = edit_servers(account_id, cx);
+    setup.read_with(&window_cx, |setup, _| {
+        assert!(setup.editing_servers().is_some(), "it can be edited");
+        assert!(!setup.password_with_servers, "no password to ask for");
+    });
+    fill(
+        &setup,
+        AccountField::ImapHost,
+        "imap.elsewhere.test",
+        &mut window_cx,
+    );
+    click("account-setup-save-servers", &mut window_cx);
+    window_cx.run_until_parked();
+    let request = server.join().expect("the token endpoint");
+    assert!(request.contains("refresh_token=refresh-1"), "{request}");
+
+    // Both servers were tested with the new access token, then saved.
+    assert_eq!(check.parts(), [CheckPart::Incoming, CheckPart::Outgoing]);
+    assert!(
+        check
+            .tested
+            .lock()
+            .expect("lock")
+            .iter()
+            .all(|(_, secret)| secret == "fresh-token")
+    );
+    let servers = harness
+        .store
+        .account_servers(account_id)
+        .expect("read")
+        .expect("the account");
+    assert_eq!(servers.settings.endpoint, "imaps://imap.elsewhere.test:993");
+    assert!(!window_open(cx), "the window closed");
 }

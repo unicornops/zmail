@@ -758,6 +758,60 @@ fn servers_dns_points_outside_the_domain_are_used_only_once_confirmed(cx: &mut T
     );
 }
 
+/// Edit settings takes the servers into the form, and the question with
+/// them: Add account waits for it there too, until the servers from DNS
+/// are confirmed or typed over.
+#[gpui::test]
+fn edit_settings_still_asks_about_servers_outside_the_domain(cx: &mut TestAppContext) {
+    let (view, cx, harness) = open_workspace(cx, Setup::NoAccount);
+    let check = fake_sign_in_check(cx);
+    let setup = discover_with_srv(SrvTo("mail.provider.test"), &view, cx);
+    click("account-setup-edit", cx);
+    assert_eq!(stage(&setup, cx), Stage::Manual);
+    assert!(
+        drawn("account-setup-outside-domain".into(), cx),
+        "the question follows the servers into the form"
+    );
+    click("account-setup-add", cx);
+    keys("secondary-enter", cx);
+    assert_eq!(stage(&setup, cx), Stage::Manual);
+    assert!(check.parts().is_empty(), "nothing was signed in to");
+    assert!(harness.store.list_accounts().expect("accounts").is_empty());
+
+    // The incoming server typed over: the outgoing one is still DNS's.
+    fill(&setup, AccountField::ImapHost, "imap.example.test", cx);
+    assert!(drawn("account-setup-outside-domain".into(), cx));
+    // Both typed over: nothing left to ask, and Add account goes on.
+    fill(&setup, AccountField::SmtpHost, "smtp.example.test", cx);
+    assert!(!drawn("account-setup-outside-domain".into(), cx));
+    click("account-setup-add", cx);
+    assert_eq!(check.parts(), [CheckPart::Incoming, CheckPart::Outgoing]);
+    assert_eq!(
+        only_account(&harness).endpoint,
+        "imaps://imap.example.test:993"
+    );
+}
+
+/// Use these servers in the form, after Edit settings, as on the result
+/// step.
+#[gpui::test]
+fn servers_outside_the_domain_can_be_confirmed_in_the_form(cx: &mut TestAppContext) {
+    let (view, cx, harness) = open_workspace(cx, Setup::NoAccount);
+    let check = fake_sign_in_check(cx);
+    let setup = discover_with_srv(SrvTo("mail.provider.test"), &view, cx);
+    click("account-setup-edit", cx);
+    fill(&setup, AccountField::ImapPort, "1993", cx);
+    click("account-setup-add", cx);
+    assert!(check.parts().is_empty(), "nothing was signed in to");
+    click("account-setup-use-servers", cx);
+    click("account-setup-add", cx);
+    assert_eq!(check.parts(), [CheckPart::Incoming, CheckPart::Outgoing]);
+    assert_eq!(
+        only_account(&harness).endpoint,
+        "imaps://mail.provider.test:1993"
+    );
+}
+
 #[gpui::test]
 fn servers_dns_points_inside_the_domain_need_no_confirming(cx: &mut TestAppContext) {
     let (view, cx, harness) = open_workspace(cx, Setup::NoAccount);

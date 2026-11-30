@@ -1057,6 +1057,96 @@ fn servers_dns_points_outside_the_domain_can_be_typed_instead() {
     assert!(text.contains("mail.provider.test"), "editable:\n{text}");
 }
 
+/// `E` takes the servers into the form, and the question with them: the
+/// servers step asks it too, and tests nothing until the servers from DNS
+/// are confirmed (Use these servers) or typed over.
+#[test]
+fn e_still_asks_about_servers_left_as_found_outside_the_domain() {
+    let mut app = discovered_by_srv("mail.provider.test");
+    let tested = fake_check(&mut app, None);
+    keys(&mut app, "e");
+    key(&mut app, KeyCode::Enter);
+    keys(&mut app, "Jane Doe");
+    key(&mut app, KeyCode::Tab);
+    keys(&mut app, PASSWORD);
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(add(&app).step, Step::Servers);
+    let text = screen(&mut app, 80, 24);
+    assert!(
+        text.contains("The DNS records for example.test point to mail.provider.test"),
+        "the question shows:\n{text}"
+    );
+    assert!(text.contains("Use these servers"), "{text}");
+    submit(&mut app);
+    assert_eq!(add(&app).step, Step::Servers, "nothing tested yet");
+    assert!(tested.lock().expect("lock").is_empty());
+    assert!(
+        add(&app)
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("Use these servers")),
+        "{:?}",
+        add(&app).error
+    );
+
+    // Use these servers, then Enter on the last row tests them.
+    let row = add(&app)
+        .rows()
+        .iter()
+        .position(|row| *row == crate::accounts::Row::UseServers)
+        .expect("the row is on the form");
+    add_mut(&mut app).focus = row;
+    keys(&mut app, " ");
+    submit(&mut app);
+    wait_for(&mut app, "the connection test", |_| {
+        tested.lock().expect("lock").len() == 2
+    });
+    assert_eq!(
+        tested.lock().expect("lock")[0].1,
+        "imaps://mail.provider.test:993"
+    );
+}
+
+/// Servers typed over in the form after `E` are the user's own: no
+/// question.
+#[test]
+fn e_asks_nothing_once_the_servers_are_typed_over() {
+    let mut app = discovered_by_srv("mail.provider.test");
+    let tested = fake_check(&mut app, None);
+    keys(&mut app, "e");
+    key(&mut app, KeyCode::Enter);
+    keys(&mut app, "Jane Doe");
+    key(&mut app, KeyCode::Tab);
+    keys(&mut app, PASSWORD);
+    key(&mut app, KeyCode::Enter);
+    retype(
+        &mut app,
+        zmail_setup::AccountField::ImapHost,
+        "imap.example.test",
+    );
+    let text = screen(&mut app, 80, 24);
+    assert!(
+        text.contains("The DNS records"),
+        "SMTP is still DNS's:\n{text}"
+    );
+    retype(
+        &mut app,
+        zmail_setup::AccountField::SmtpHost,
+        "smtp.example.test",
+    );
+    let text = screen(&mut app, 80, 24);
+    assert!(!text.contains("The DNS records"), "{text}");
+    assert!(!add(&app).rows().contains(&crate::accounts::Row::UseServers));
+    submit(&mut app);
+    wait_for(&mut app, "the connection test", |_| {
+        tested.lock().expect("lock").len() == 2
+    });
+    assert_eq!(
+        tested.lock().expect("lock")[0].1,
+        "imaps://imap.example.test:993"
+    );
+}
+
 #[test]
 fn servers_dns_points_inside_the_domain_need_no_confirming() {
     let mut app = discovered_by_srv("mail.example.test");
@@ -2071,4 +2161,101 @@ fn change_shows_automatic_replies_and_their_form_checks_them() {
     key(&mut app, KeyCode::Esc);
     let text = screen(&mut app, 80, 24);
     assert!(text.contains("Automatic replies on until 31 Oct"), "{text}");
+}
+
+/// A token endpoint on this machine that answers one refresh with a new
+/// grant, and hands back the request it got.
+fn token_endpoint() -> (String, std::thread::JoinHandle<String>) {
+    use std::io::{Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!(
+        "http://127.0.0.1:{}/token",
+        listener.local_addr().expect("address").port()
+    );
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("the refresh");
+        let mut request = [0_u8; 8192];
+        let read = stream.read(&mut request).expect("read");
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n\
+                  {\"access_token\":\"fresh-token\",\"refresh_token\":\"refresh-2\",\"expires_in\":3600}",
+            )
+            .expect("write");
+        String::from_utf8_lossy(&request[..read]).into_owned()
+    });
+    (url, server)
+}
+
+/// A custom OAuth service's account (#648): Edit server settings is open
+/// to it, asks for no password, and the test signs in through the
+/// account's own OAuth service with its saved grant, then saves.
+#[test]
+fn server_settings_of_a_custom_oauth_account_sign_in_through_its_service() {
+    let store = Arc::new(LocalStore::open_ephemeral().expect("a store"));
+    let mut outgoing = zmail_core::OutgoingConfig::smtp_default("smtp.oauth.test");
+    outgoing.username = Some("jane@oauth.test".to_owned());
+    let work = store
+        .insert_account(&zmail_core::NewAccount {
+            display_name: "Custom".to_owned(),
+            protocol: zmail_core::ProtocolKind::Imap,
+            auth: zmail_core::AuthKind::OAuth2,
+            endpoint: "imaps://imap.oauth.test:993".to_owned(),
+            username: "jane@oauth.test".to_owned(),
+            cache_policy: zmail_core::CachePolicySummary::performance_first(),
+            outgoing: Some(outgoing),
+            identities: vec![zmail_core::NewIdentity {
+                display_name: "Jane".to_owned(),
+                email_address: "jane@oauth.test".to_owned(),
+                signature: String::new(),
+                is_primary: true,
+            }],
+        })
+        .expect("the account");
+    let (url, server) = token_endpoint();
+    store
+        .save_account_oauth2_client(work, &url, "client-1")
+        .expect("its client");
+    let (mut app, secrets) = setup_app(store.clone(), environment(), true);
+    secrets
+        .set_account_secret_in_slot(work, zmail_security::SecretSlot::RefreshToken, "refresh-1")
+        .expect("kept");
+    let tested = fake_check(&mut app, None);
+
+    open_work_servers(&mut app);
+    assert!(
+        !add(&app).rows().contains(&crate::accounts::Row::Field(
+            zmail_setup::AccountField::Password
+        )),
+        "no password to ask for"
+    );
+    retype(
+        &mut app,
+        zmail_setup::AccountField::ImapHost,
+        "imap.elsewhere.test",
+    );
+    submit(&mut app);
+    wait_for(&mut app, "the connection test", |app| app.add.is_none());
+    let request = server.join().expect("the token endpoint");
+    assert!(request.contains("refresh_token=refresh-1"), "{request}");
+    assert!(
+        tested
+            .lock()
+            .expect("lock")
+            .iter()
+            .all(|(_, _, secret)| secret == "fresh-token"),
+        "{:?}",
+        tested.lock().expect("lock")
+    );
+    assert_eq!(tested.lock().expect("lock").len(), 2);
+    assert_eq!(
+        store
+            .account_servers(work)
+            .expect("read")
+            .expect("there")
+            .settings
+            .endpoint,
+        "imaps://imap.elsewhere.test:993"
+    );
 }

@@ -187,6 +187,9 @@ pub enum Row {
     SmtpSecurity,
     /// The opt-in to an unencrypted connection.
     Cleartext,
+    /// "Use these servers", for servers a DNS record outside the mail
+    /// domain points to, still in the form after `E`.
+    UseServers,
 }
 
 impl Row {
@@ -201,6 +204,7 @@ impl Row {
             Row::Protocol => "Protocol",
             Row::ImapSecurity | Row::SmtpSecurity => "Security",
             Row::Cleartext => "Connect without encryption",
+            Row::UseServers => "Use these servers",
         }
     }
 }
@@ -2668,7 +2672,7 @@ fn change_choice(add: &mut AddAccount, row: Row, by: isize) {
             add.form.allow_cleartext = !add.form.allow_cleartext;
             add.errors.remove(&AccountField::AllowCleartext);
         }
-        Row::Field(_) => {}
+        Row::Field(_) | Row::UseServers => {}
     }
     // The cleartext row comes and goes with the choices.
     add.focus = add.focus.min(add.rows().len().saturating_sub(1));

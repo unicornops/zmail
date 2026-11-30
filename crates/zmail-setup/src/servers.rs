@@ -210,6 +210,14 @@ impl ServerEdit {
         })
     }
 
+    /// Whether the account signs in with OAuth2 (through a custom OAuth
+    /// service; the presets' accounts can't be edited): the connection
+    /// test signs in through that service ([`oauth_sign_in`]) instead of
+    /// with a password, and the form asks for none.
+    pub fn uses_oauth(&self) -> bool {
+        false
+    }
+
     /// Whether saving the form downloads the account's mail again: the
     /// server or the user name is new ([`same_mailbox`]). `false` while
     /// the form doesn't describe settings yet.
@@ -323,6 +331,18 @@ pub fn sign_in_secret(
     secrets
         .get_account_secret(account_id)
         .context("Zmail could not read the saved password from the keychain. Enter the password.")
+}
+
+/// The access token the connection test signs in with for an OAuth2
+/// account ([`ServerEdit::uses_oauth`]): a new one from the account's own
+/// OAuth service, for its saved grant.
+pub fn oauth_sign_in(
+    store: &LocalStore,
+    secrets: &dyn SecretStore,
+    account_id: i64,
+) -> Result<Zeroizing<String>> {
+    let _ = (store, secrets, account_id);
+    anyhow::bail!("not yet")
 }
 
 /// Saves the edited settings, after the connection test passed: a new
