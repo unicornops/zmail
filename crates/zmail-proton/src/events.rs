@@ -426,6 +426,131 @@ mod tests {
         assert!(applied.delta.is_none(), "no event changed anything");
     }
 
+    // Issue #641 (row 32): an added label whose message list stays stale
+    // after the retries, or holds more than Zmail lists, no longer fails
+    // the events. Its mailbox is added without the mail already in it, one
+    // warning names both labels, and the rest of the events are applied.
+    #[tokio::test]
+    async fn a_label_that_cannot_be_listed_is_added_with_one_warning() {
+        let meta = |id: &str, labels: &[&str]| {
+            serde_json::json!({
+                "ID": id, "AddressID": "a1", "ConversationID": format!("c-{id}"),
+                "LabelIDs": labels, "Subject": format!("S {id}"),
+                "Sender": {"Name": "", "Address": "x@example.com"}, "Flags": 1,
+                "Time": 1_700_000_000, "Unread": 0,
+            })
+        };
+        let ok = |mut body: serde_json::Value| {
+            body["Code"] = serde_json::json!(1000);
+            Reply::json(200, body)
+        };
+        let server = MockServer::start(move |request, _| {
+            let path = request.path.split('?').next().unwrap_or_default();
+            match (request.method.as_str(), path) {
+                ("GET", "/core/v4/events/e0") => ok(serde_json::json!({
+                    "EventID": "e1", "More": 0,
+                    "Labels": [
+                        {"ID": "l-stale", "Action": 1},
+                        {"ID": "l-huge", "Action": 1},
+                        {"ID": "l-fine", "Action": 1},
+                    ],
+                    "Messages": [{"ID": "m1", "Action": 1, "Message": meta("m1", &["0", "5"])}],
+                })),
+                ("GET", "/core/v4/labels") => {
+                    let labels = if request.path.contains("Type=4") {
+                        serde_json::json!([
+                            {"ID": "0", "Name": "Inbox", "Path": "Inbox", "Type": 4},
+                            {"ID": "5", "Name": "All Mail", "Path": "All Mail", "Type": 4},
+                        ])
+                    } else if request.path.contains("Type=1") {
+                        serde_json::json!([
+                            {"ID": "l-stale", "Name": "Stale", "Path": "Stale", "Type": 1},
+                            {"ID": "l-huge", "Name": "Huge", "Path": "Huge", "Type": 1},
+                            {"ID": "l-fine", "Name": "Fine", "Path": "Fine", "Type": 1},
+                        ])
+                    } else {
+                        serde_json::json!([])
+                    };
+                    ok(serde_json::json!({"Labels": labels}))
+                }
+                ("GET", "/core/v4/addresses") => ok(serde_json::json!({"Addresses": [{
+                    "ID": "a1", "Email": "me@proton.local", "Status": 1, "Type": 1,
+                    "Order": 1, "DisplayName": "Me",
+                }]})),
+                ("POST", "/mail/v4/messages") => {
+                    let filter = request.json();
+                    let end_id = filter["EndID"].as_str().unwrap_or_default().to_owned();
+                    match filter["LabelID"].as_str() {
+                        Some("l-stale") => ok(serde_json::json!({"Messages": [], "Stale": 1})),
+                        // Pages that never run out: the cursor, then a new
+                        // message.
+                        Some("l-huge") => {
+                            let next: usize = end_id
+                                .strip_prefix('h')
+                                .and_then(|number| number.parse().ok())
+                                .unwrap_or(0)
+                                + 1;
+                            let mut page = Vec::new();
+                            if !end_id.is_empty() {
+                                page.push(meta(&end_id, &["5", "l-huge"]));
+                            }
+                            page.push(meta(&format!("h{next}"), &["5", "l-huge"]));
+                            ok(serde_json::json!({"Messages": page}))
+                        }
+                        Some("l-fine") if end_id.is_empty() => {
+                            ok(serde_json::json!({"Messages": [meta("m2", &["5", "l-fine"])]}))
+                        }
+                        Some("l-fine") => ok(serde_json::json!({"Messages": []})),
+                        other => panic!("unexpected listing {other:?}"),
+                    }
+                }
+                other => panic!("unexpected request {other:?}"),
+            }
+        })
+        .await;
+        let manager =
+            Manager::new(zmail_proton_api::mock::config(&server.url, None)).expect("manager");
+        let client = manager.new_client("uid", "access", "refresh");
+        let checkpoint = ProtonCheckpoint {
+            event_id: "e0".to_owned(),
+            labels: names(&[("0", "INBOX"), ("5", "All Mail")]),
+            ..ProtonCheckpoint::default()
+        };
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(60),
+            apply_events_within(&client, &checkpoint, &stored(&["INBOX", "All Mail"]), 4, 10),
+        )
+        .await
+        .expect("bounded: finished in time")
+        .expect("the events are applied");
+        let EventsOutcome::Applied(applied) = outcome else {
+            panic!("no refresh was asked for");
+        };
+        assert_eq!(
+            applied.event_id, "e1",
+            "the next sync carries on after them"
+        );
+        let delta = applied.delta.expect("changes");
+        assert_eq!(
+            delta.message_ids,
+            ["m1", "m2"],
+            "the event and the listed label"
+        );
+        for name in ["Labels/Stale", "Labels/Huge", "Labels/Fine"] {
+            assert!(
+                delta.mailboxes.iter().any(|mailbox| mailbox.name == name),
+                "{name} is added"
+            );
+        }
+        assert_eq!(applied.summary.added, 3);
+        let warning = applied.warning.expect("one warning");
+        assert!(warning.contains("Labels/Stale"), "{warning}");
+        assert!(warning.contains("Labels/Huge"), "{warning}");
+        assert!(!warning.contains("Labels/Fine"), "{warning}");
+        assert!(!warning.contains('\u{2014}'), "no em dashes: {warning}");
+    }
+
     fn event(json: serde_json::Value) -> Event {
         serde_json::from_value(json).expect("event")
     }

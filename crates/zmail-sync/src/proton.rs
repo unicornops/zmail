@@ -1378,4 +1378,222 @@ mod tests {
             "nothing but the session was asked of Proton: {asked:?}"
         );
     }
+
+    // Issue #641: what the Proton tests below share.
+
+    fn ok(mut body: serde_json::Value) -> Reply {
+        body["Code"] = serde_json::json!(1000);
+        Reply::json(200, body)
+    }
+
+    /// Proton's answers for a sync that reads events: the session
+    /// refresh, the address and the labels (Inbox, All Mail and
+    /// `user_labels`); `None` for anything else.
+    fn account_reply(request: &Recorded, user_labels: &serde_json::Value) -> Option<Reply> {
+        let path = request.path.split('?').next().unwrap_or_default();
+        Some(match (request.method.as_str(), path) {
+            ("POST", "/auth/v4/refresh") => tokens("uid-1", "access-1", "refresh-2"),
+            ("GET", "/core/v4/addresses") => ok(serde_json::json!({"Addresses": [{
+                "ID": "addr-1", "Email": "rob@proton.test", "Status": 1,
+                "Type": 1, "Order": 1, "DisplayName": "Rob"
+            }]})),
+            ("GET", "/core/v4/labels") => {
+                let labels = if request.path.contains("Type=4") {
+                    serde_json::json!([
+                        {"ID": "0", "Name": "Inbox", "Path": "Inbox", "Type": 4},
+                        {"ID": "5", "Name": "All Mail", "Path": "All Mail", "Type": 4}
+                    ])
+                } else if request.path.contains("Type=1") {
+                    user_labels.clone()
+                } else {
+                    serde_json::json!([])
+                };
+                ok(serde_json::json!({"Labels": labels}))
+            }
+            _ => return None,
+        })
+    }
+
+    /// A Proton account whose mirror holds the Inbox and All Mail, with
+    /// its checkpoint at event `e0` and all of its history listed.
+    fn synced_proton_account(
+        runtime: &tokio::runtime::Runtime,
+        server: &MockServer,
+    ) -> (Arc<LocalStore>, SyncService, i64) {
+        use zmail_core::ProtocolKind;
+
+        let keychain = Arc::new(Keychain::default());
+        let store = Arc::new(LocalStore::open_ephemeral().expect("store"));
+        let account_id = store
+            .create_demo_account(ProtocolKind::Proton)
+            .expect("account");
+        for (slot, secret) in [
+            (SecretSlot::ProtonUid, "uid-1"),
+            (SecretSlot::ProtonRefreshToken, "refresh-1"),
+            (SecretSlot::ProtonKeyPass, "key-pass"),
+        ] {
+            keychain
+                .inner
+                .set_account_secret_in_slot(account_id, slot, secret)
+                .expect("stored");
+        }
+        let service = SyncService::new(runtime.handle().clone(), store.clone(), keychain);
+        service
+            .configure_proton(zmail_proton_api::mock::config(&server.url, None))
+            .expect("Proton");
+        let mailbox = |name: &str, role: &str| zmail_core::MailboxSnapshot {
+            name: name.to_owned(),
+            role: Some(role.to_owned()),
+            ..zmail_core::MailboxSnapshot::default()
+        };
+        store
+            .merge_account_snapshot(
+                account_id,
+                &zmail_core::AccountSyncSnapshot {
+                    checkpoint: String::new(),
+                    detail: String::new(),
+                    identities: None,
+                    mailboxes: vec![mailbox("INBOX", "inbox"), mailbox("All Mail", "all")],
+                },
+            )
+            .expect("mirror");
+        let checkpoint = zmail_proton::ProtonCheckpoint {
+            event_id: "e0".to_owned(),
+            labels: [("0", "INBOX"), ("5", "All Mail")]
+                .into_iter()
+                .map(|(id, name)| (id.to_owned(), name.to_owned()))
+                .collect(),
+            ..zmail_proton::ProtonCheckpoint::default()
+        };
+        store
+            .record_sync_checkpoint(account_id, checkpoint.to_json())
+            .expect("checkpoint");
+        (store, service, account_id)
+    }
+
+    fn sync_status(store: &LocalStore, account_id: i64) -> zmail_core::SyncStatusSummary {
+        store
+            .list_accounts()
+            .expect("accounts")
+            .into_iter()
+            .find(|account| account.id == account_id)
+            .expect("the account")
+            .sync_status
+    }
+
+    /// Issue #641 (row 31): a sync that stops at its event limit with more
+    /// events waiting starts the next straight away, rather than leaving
+    /// the rest to the next event poll 20 to 40 seconds later. One
+    /// requested sync reads the whole backlog.
+    #[test]
+    fn a_sync_that_stops_at_its_event_limit_carries_on_straight_away() {
+        const BACKLOG: usize = 1_050;
+
+        let runtime = runtime();
+        let server = runtime.block_on(MockServer::start(|request, _| {
+            if let Some(reply) = account_reply(request, &serde_json::json!([])) {
+                return reply;
+            }
+            let from: usize = request
+                .path
+                .strip_prefix("/core/v4/events/e")
+                .and_then(|number| number.parse().ok())
+                .unwrap_or_else(|| panic!("unexpected request {:?}", request.path));
+            let next = from + 1;
+            ok(serde_json::json!({
+                "EventID": format!("e{next}"),
+                "More": i64::from(next < BACKLOG),
+            }))
+        }));
+        let (store, service, account_id) = synced_proton_account(&runtime, &server);
+
+        service
+            .sync_account_and_wait(account_id)
+            .expect("the sync worked");
+
+        let status = sync_status(&store, account_id);
+        let checkpoint = zmail_proton::ProtonCheckpoint::parse(
+            status.checkpoint.as_deref().expect("a checkpoint"),
+        )
+        .expect("a Proton checkpoint");
+        assert_eq!(
+            checkpoint.event_id,
+            format!("e{BACKLOG}"),
+            "the whole backlog was read"
+        );
+        let events_read = server
+            .requests()
+            .iter()
+            .filter(|request| request.path.starts_with("/core/v4/events/"))
+            .count();
+        assert_eq!(events_read, BACKLOG, "each event read once, and no more");
+        drop(server);
+    }
+
+    /// Issue #641 (row 32): a label added on Proton whose message list
+    /// stays stale after the retries no longer fails every sync. Its
+    /// mailbox is added, the account's report warns once, and the next
+    /// sync carries on from after the event.
+    #[test]
+    fn a_label_whose_list_stays_stale_warns_once_and_the_sync_carries_on() {
+        let runtime = runtime();
+        let server = runtime.block_on(MockServer::start(|request, _| {
+            let labels = serde_json::json!([
+                {"ID": "l-stale", "Name": "Receipts", "Path": "Receipts", "Type": 1}
+            ]);
+            if let Some(reply) = account_reply(request, &labels) {
+                return reply;
+            }
+            match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/core/v4/events/e0") => ok(serde_json::json!({
+                    "EventID": "e1", "More": 0,
+                    "Labels": [{"ID": "l-stale", "Action": 1, "Label": labels[0]}],
+                })),
+                ("GET", "/core/v4/events/e1") => {
+                    ok(serde_json::json!({"EventID": "e1", "More": 0}))
+                }
+                ("POST", "/mail/v4/messages") => {
+                    assert_eq!(request.json()["LabelID"], "l-stale");
+                    ok(serde_json::json!({"Messages": [], "Stale": 1}))
+                }
+                other => panic!("unexpected request {other:?}"),
+            }
+        }));
+        let (store, service, account_id) = synced_proton_account(&runtime, &server);
+
+        service
+            .sync_account_and_wait(account_id)
+            .expect("the sync carries on past the label");
+        let status = sync_status(&store, account_id);
+        assert!(
+            status.detail.contains("Labels/Receipts"),
+            "the report names the label: {:?}",
+            status.detail
+        );
+        assert!(
+            store
+                .list_mailboxes(account_id)
+                .expect("mailboxes")
+                .iter()
+                .any(|mailbox| mailbox.name == "Labels/Receipts"),
+            "the label's mailbox is added"
+        );
+        let checkpoint = zmail_proton::ProtonCheckpoint::parse(
+            status.checkpoint.as_deref().expect("a checkpoint"),
+        )
+        .expect("a Proton checkpoint");
+        assert_eq!(checkpoint.event_id, "e1", "the event is not read again");
+
+        service
+            .sync_account_and_wait(account_id)
+            .expect("the next sync works");
+        let status = sync_status(&store, account_id);
+        assert!(
+            !status.detail.contains("Labels/Receipts"),
+            "warned once: {:?}",
+            status.detail
+        );
+        assert_eq!(status.failure_count, 0);
+        drop(server);
+    }
 }
