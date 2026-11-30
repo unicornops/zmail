@@ -1130,6 +1130,49 @@ mod tests {
         );
     }
 
+    /// Issue #649: the caller binds the listener and hands it over, so a
+    /// redirect sent before the wait starts (a fast browser, a test that
+    /// connects at once) is already queued for it, never refused.
+    #[test]
+    fn a_prebound_listener_takes_a_redirect_sent_before_the_wait_starts() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a listener binds");
+        let port = listener.local_addr().expect("its address").port();
+        let client = client(port);
+        let real = queue_request(
+            port,
+            "GET /callback?code=auth-code-5&state=expected HTTP/1.1\r\n\r\n",
+        );
+        let code = client
+            .listen_for_redirect_on(listener, "expected", WAIT, || false)
+            .expect("the queued redirect signs in");
+        assert_eq!(code, "auth-code-5");
+        let answer = read_answer(real);
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    }
+
+    /// The listener for a client is bound to its redirect port, on the
+    /// loopback interface only; a port already taken is an error before
+    /// any browser is opened.
+    #[test]
+    fn the_redirect_listener_binds_the_loopback_redirect_port() {
+        let taken = TcpListener::bind(("127.0.0.1", 0)).expect("a listener binds");
+        let port = taken.local_addr().expect("its address").port();
+        let error = client(port)
+            .bind_redirect_listener()
+            .expect_err("the port is taken");
+        assert!(
+            format!("{error:#}").contains(&format!("redirect port {port}")),
+            "{error:#}"
+        );
+        drop(taken);
+        let listener = client(port)
+            .bind_redirect_listener()
+            .expect("the port is free");
+        let address = listener.local_addr().expect("its address");
+        assert!(address.ip().is_loopback());
+        assert_eq!(address.port(), port);
+    }
+
     /// Issue #649: once the deadline has passed, the listener answers a
     /// few more connections already waiting (a redirect that arrived in
     /// time among them) and then stops, so a stream of connections cannot

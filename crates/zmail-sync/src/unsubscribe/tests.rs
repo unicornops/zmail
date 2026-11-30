@@ -328,6 +328,101 @@ async fn a_name_that_does_not_resolve_is_reported() {
     }
 }
 
+/// A one-request HTTP proxy on the loopback interface: takes one
+/// `CONNECT`, connects to its target, then relays both ways until either
+/// side closes. Returns its port and, when done, the `CONNECT` request.
+fn connect_proxy_once() -> (u16, thread::JoinHandle<io::Result<String>>) {
+    use std::io::Write as _;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("the proxy binds");
+    let port = listener.local_addr().expect("its address").port();
+    let proxy = thread::spawn(move || -> io::Result<String> {
+        let (mut client, _) = listener.accept()?;
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if client.read(&mut byte)? == 0 {
+                return Err(io::Error::other(
+                    "the client closed before its request ended",
+                ));
+            }
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8_lossy(&head).into_owned();
+        let target = head
+            .strip_prefix("CONNECT ")
+            .and_then(|rest| rest.split_whitespace().next())
+            .ok_or_else(|| io::Error::other(format!("not a CONNECT: {head}")))?
+            .to_owned();
+        let mut upstream = std::net::TcpStream::connect(target)?;
+        client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")?;
+        let (mut from_client, mut to_upstream) = (client.try_clone()?, upstream.try_clone()?);
+        let up = thread::spawn(move || {
+            let _ = io::copy(&mut from_client, &mut to_upstream);
+            let _ = to_upstream.shutdown(std::net::Shutdown::Write);
+        });
+        let _ = io::copy(&mut upstream, &mut client);
+        let _ = client.shutdown(std::net::Shutdown::Write);
+        let _ = up.join();
+        Ok(head)
+    });
+    (port, proxy)
+}
+
+/// Issue #649: behind a proxy, as a company network may require, the
+/// request goes through it, even when this computer cannot look the
+/// list's name up itself (the proxy does).
+#[tokio::test]
+async fn the_request_goes_through_a_configured_proxy() {
+    let (port, server) = test_ca::serve_https_once(
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+    );
+    let (proxy_port, proxy) = connect_proxy_once();
+    test_ca::trust();
+    let resolver = FixedResolver::failing();
+    let options = OneClickOptions::for_test(resolver.clone(), is_public_address)
+        .through_proxy(url(&format!("http://127.0.0.1:{proxy_port}")));
+    let outcome = send_one_click(&url(&format!("https://localhost:{port}/u/abc")), &options).await;
+    assert_eq!(
+        outcome,
+        OneClickOutcome::Accepted {
+            host: "localhost".to_owned()
+        }
+    );
+    assert_eq!(resolver.asked(), ["localhost"]);
+    let connect = served(proxy).expect("the proxy relayed the request");
+    assert!(
+        connect.starts_with(&format!("CONNECT localhost:{port} HTTP/1.1\r\n")),
+        "{connect}"
+    );
+    let request = served(server).expect("the list read the request");
+    assert!(request.ends_with("List-Unsubscribe=One-Click"), "{request}");
+}
+
+/// Through a proxy the address check still applies to what this computer
+/// looks up: a name it finds on the local network is never sent, and the
+/// proxy is never asked.
+#[tokio::test]
+async fn through_a_proxy_a_name_found_on_the_local_network_is_still_refused() {
+    let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("the proxy binds");
+    proxy.set_nonblocking(true).expect("non-blocking");
+    let proxy_port = proxy.local_addr().expect("its address").port();
+    let options =
+        OneClickOptions::for_test(FixedResolver::new(&["192.168.1.10"]), is_public_address)
+            .through_proxy(url(&format!("http://127.0.0.1:{proxy_port}")));
+    let outcome = send_one_click(&url("https://list.example.test/u/abc"), &options).await;
+    assert_eq!(
+        outcome,
+        OneClickOutcome::LocalAddress {
+            host: "list.example.test".to_owned()
+        }
+    );
+    assert!(
+        matches!(proxy.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+        "the proxy was never asked"
+    );
+}
+
 #[test]
 fn the_app_checks_every_address_it_connects_to() {
     let options = OneClickOptions::default();
@@ -339,4 +434,10 @@ fn the_app_checks_every_address_it_connects_to() {
         93, 184, 215, 14
     ))));
     assert_eq!(options.timeout, ONE_CLICK_TIMEOUT);
+    // The proxy the environment names, as for Zmail's other connections.
+    assert!(
+        matches!(options.proxy, Proxy::System),
+        "{:?}",
+        options.proxy
+    );
 }

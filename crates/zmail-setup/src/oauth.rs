@@ -126,7 +126,7 @@ pub fn over_ssh() -> bool {
 mod tests {
     use std::io::{Read as _, Write as _};
     use std::net::{TcpListener, TcpStream};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use zmail_auth::OAuth2Client;
 
@@ -165,23 +165,16 @@ mod tests {
 
     #[test]
     fn a_redirect_with_the_wrong_state_is_refused() {
-        let port = free_port();
-        let sign_in = BrowserSignIn::new(client(port));
+        // Bound before the sign-in starts (#649), so the forged redirect
+        // below connects at once, whenever the wait gets going.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a listener binds");
+        let port = listener.local_addr().expect("its address").port();
+        let sign_in = BrowserSignIn::with_listener(client(port), listener);
         let cancel = sign_in.canceller();
         // A forged state is answered with a 400 and the wait goes on; the
         // test ends it by cancelling, so the deadline never matters.
         let waiting = std::thread::spawn(move || sign_in.wait(Duration::from_secs(30)));
-        // The listener binds when waiting starts; retry until it does.
-        let started = Instant::now();
-        let mut stream = loop {
-            match TcpStream::connect(("127.0.0.1", port)) {
-                Ok(connected) => break connected,
-                Err(_) if started.elapsed() < Duration::from_secs(10) => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Err(error) => panic!("the listener never came up: {error}"),
-            }
-        };
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the listener is bound");
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .expect("the read timeout is set");
@@ -204,6 +197,24 @@ mod tests {
             .expect("the wait ends")
             .expect_err("a forged state never signs in");
         assert!(format!("{error:#}").contains("cancelled"), "{error:#}");
+    }
+
+    /// The sign-in binds its listener when it starts, before the URL is
+    /// shown or the browser opened, so the browser's redirect can never
+    /// arrive before Zmail listens (#649).
+    #[test]
+    fn a_sign_in_listens_from_the_start() {
+        let port = free_port();
+        let sign_in = BrowserSignIn::new(client(port));
+        assert!(
+            TcpListener::bind(("127.0.0.1", port)).is_err(),
+            "the redirect port is taken as soon as the sign-in starts"
+        );
+        drop(sign_in);
+        assert!(
+            TcpListener::bind(("127.0.0.1", port)).is_ok(),
+            "and freed with it"
+        );
     }
 
     #[test]
