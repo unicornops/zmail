@@ -1048,6 +1048,96 @@ mod tests {
                     assert!(!text.value.is_empty(), "{input:?}");
                 }
             }
+            // The live query is the typed text, less at most its last
+            // clause, and only a short prefix is ever held back.
+            let live = live_query(&input);
+            assert!(input.trim().starts_with(live), "{input:?}");
+            let kept = SearchQuery::parse(live).clauses;
+            if kept.len() == query.clauses.len() {
+                assert_eq!(kept, query.clauses, "{input:?}");
+            } else {
+                assert_eq!(kept.len() + 1, query.clauses.len(), "{input:?}");
+                assert_eq!(kept, query.clauses[..kept.len()], "{input:?}");
+                assert!(
+                    query.clauses.last().is_some_and(SearchClause::is_short_prefix),
+                    "{input:?}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn typing_holds_back_a_trailing_short_prefix() {
+        // A trailing word of one or two characters waits; the completed
+        // words run.
+        assert_eq!(live_query("budget r"), "budget");
+        assert_eq!(live_query("budget re"), "budget");
+        assert_eq!(live_query("budget rev"), "budget rev");
+        assert_eq!(live_query("budget"), "budget");
+        // A space after it does not complete it.
+        assert_eq!(live_query("budget r "), "budget");
+        // Only a short word: nothing runs yet.
+        assert_eq!(live_query("b"), "");
+        assert_eq!(live_query("  re  "), "");
+        // Only the last word waits: an earlier one was finished.
+        assert_eq!(live_query("re budget"), "re budget");
+        assert_eq!(live_query("a b"), "a");
+        // Letters outside ASCII count as characters, not bytes.
+        assert_eq!(live_query("budget \u{e9}t"), "budget");
+        assert_eq!(live_query("budget \u{65e5}\u{672c}"), "budget");
+        assert_eq!(live_query("budget \u{e9}t\u{e9}"), "budget \u{e9}t\u{e9}");
+    }
+
+    #[test]
+    fn typing_holds_back_short_prefixes_of_every_text_kind() {
+        // A negated word and the text operators expand a prefix the same
+        // way, so they wait the same way.
+        assert_eq!(live_query("budget -r"), "budget");
+        assert_eq!(live_query("budget from:a"), "budget");
+        assert_eq!(live_query("budget to:al"), "budget");
+        assert_eq!(live_query("budget SUBJECT:q"), "budget");
+        assert_eq!(live_query("budget from:ali"), "budget from:ali");
+        // The index matches the last token of a word as the prefix.
+        assert_eq!(live_query("budget from:bob@ex"), "budget");
+        assert_eq!(live_query("budget o'n"), "budget");
+        assert_eq!(live_query("budget q3-r"), "budget");
+        assert_eq!(live_query("budget x-ray"), "budget x-ray");
+        // An operator still being typed is text until it parses.
+        assert_eq!(live_query("budget is:u"), "budget");
+        assert_eq!(live_query("budget before:2"), "budget");
+    }
+
+    #[test]
+    fn typing_runs_what_is_not_a_short_prefix_at_once() {
+        for query in [
+            // A phrase matches whole words, not a prefix.
+            "budget \"r",
+            "budget \"budget r\"",
+            "budget from:\"a\"",
+            // Not text: no index lookup at all.
+            "budget in:ab",
+            "budget is:read",
+            "budget has:attachment",
+            "budget after:7d",
+            // Nothing searchable, or not a clause.
+            "budget .",
+            "budget -",
+            "budget from:",
+        ] {
+            assert_eq!(live_query(query), query, "{query}");
+        }
+        let short = |query: &str| {
+            SearchQuery::parse(query)
+                .clauses
+                .last()
+                .is_some_and(SearchClause::is_short_prefix)
+        };
+        assert!(short("r"));
+        assert!(short("-re"));
+        assert!(short("to:x"));
+        assert!(!short("rev"));
+        assert!(!short("\"r\""));
+        assert!(!short("in:x"));
+        assert!(!short("is:read"));
     }
 }

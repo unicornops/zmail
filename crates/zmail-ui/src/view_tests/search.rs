@@ -1,10 +1,11 @@
 //! Live search (UI plan Phase 7 item 3): the debounce, stale results,
-//! when the servers are asked, and the keys and button that enter and
-//! leave the search.
+//! a short last word waiting for a pause (#670), when the servers are
+//! asked, and the keys and button that enter and leave the search.
 
 use std::time::Duration;
 
 use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+use zmail_core::search::SHORT_PREFIX_SETTLE;
 
 use super::{
     Setup, click, focus, focused_pane, keys, open_workspace, search_input, search_is_focused,
@@ -62,7 +63,7 @@ fn typing_searches_once_the_debounce_passes(cx: &mut TestAppContext) {
     let before = generation(&view, cx);
 
     // Typing faster than the debounce runs nothing yet.
-    type_slowly("report 1", Duration::from_millis(50), cx);
+    type_slowly("report 1st", Duration::from_millis(50), cx);
     assert_eq!(list_mode(&view, cx), ListMode::Mail);
     assert_eq!(generation(&view, cx), before, "no search ran mid-word");
 
@@ -70,20 +71,20 @@ fn typing_searches_once_the_debounce_passes(cx: &mut TestAppContext) {
     wait(SEARCH_DEBOUNCE, cx);
     assert_eq!(list_mode(&view, cx), ListMode::Search);
     assert_eq!(generation(&view, cx), before + 1);
-    assert_eq!(
-        results(&view, cx),
-        ("report 1".to_owned(), vec!["Quarterly report 1".to_owned()])
-    );
+    assert_eq!(results(&view, cx), ("report 1st".to_owned(), Vec::new()));
     assert!(search_is_focused(&view, cx), "focus stays in the field");
 
     // Typing on refines the results live.
-    cx.simulate_input("x");
+    keys("backspace backspace backspace", cx);
+    cx.simulate_input("quarterly");
     wait(SEARCH_DEBOUNCE, cx);
-    assert_eq!(results(&view, cx), ("report 1x".to_owned(), Vec::new()));
+    assert_eq!(results(&view, cx).0, "report quarterly");
+    assert_eq!(results(&view, cx).1.len(), 3);
 
     // Deleting everything goes back to the mailbox at once.
-    keys("backspace backspace backspace backspace backspace", cx);
-    keys("backspace backspace backspace backspace", cx);
+    for _ in 0.."report quarterly".len() {
+        keys("backspace", cx);
+    }
     assert_eq!(text(&search, cx), "");
     assert_eq!(list_mode(&view, cx), ListMode::Mail);
     wait(SERVER_SEARCH_SETTLE, cx);
@@ -182,6 +183,146 @@ fn the_servers_are_asked_once_typing_settles_or_on_enter(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn a_short_last_word_waits_for_a_pause(cx: &mut TestAppContext) {
+    let (view, cx, _harness) = open_workspace(cx, Setup::Mail);
+    let search = search_input(&view, cx);
+    focus(&search, cx);
+    let before = generation(&view, cx);
+    cx.simulate_input("report");
+    wait(SEARCH_DEBOUNCE, cx);
+    assert_eq!(results(&view, cx).0, "report");
+    assert_eq!(results(&view, cx).1.len(), 3);
+    assert_eq!(generation(&view, cx), before + 1);
+
+    // A word of one or two characters after it is left out while typing:
+    // the completed words are already showing, so nothing is read.
+    for typed in [" ", "1"] {
+        cx.simulate_input(typed);
+        wait(SEARCH_DEBOUNCE, cx);
+        assert_eq!(results(&view, cx).0, "report", "after {typed:?}");
+        assert_eq!(generation(&view, cx), before + 1, "after {typed:?}");
+    }
+
+    // A longer pause runs the whole query, the short word included.
+    wait(SHORT_PREFIX_SETTLE - SEARCH_DEBOUNCE * 2, cx);
+    assert_eq!(results(&view, cx).0, "report", "not yet");
+    wait(SEARCH_DEBOUNCE, cx);
+    assert_eq!(
+        results(&view, cx),
+        ("report 1".to_owned(), vec!["Quarterly report 1".to_owned()])
+    );
+    assert_eq!(generation(&view, cx), before + 2);
+    assert!(!servers_asked(&view, cx), "the servers wait for typing to settle");
+    wait(SERVER_SEARCH_SETTLE - SHORT_PREFIX_SETTLE, cx);
+    assert!(servers_asked(&view, cx));
+    assert_eq!(generation(&view, cx), before + 2);
+
+    // A third character makes a word: it runs at the debounce again.
+    cx.simulate_input("st");
+    wait(SEARCH_DEBOUNCE, cx);
+    assert_eq!(results(&view, cx), ("report 1st".to_owned(), Vec::new()));
+}
+
+#[gpui::test]
+fn a_short_word_on_its_own_waits_for_a_pause(cx: &mut TestAppContext) {
+    let (view, cx, _harness) = open_workspace(cx, Setup::Mail);
+    let search = search_input(&view, cx);
+    focus(&search, cx);
+    let before = generation(&view, cx);
+
+    // With only a short word typed, nothing changes yet.
+    cx.simulate_input("qu");
+    wait(SEARCH_DEBOUNCE, cx);
+    assert_eq!(list_mode(&view, cx), ListMode::Mail);
+    assert_eq!(generation(&view, cx), before);
+
+    // A pause searches for it.
+    wait(SHORT_PREFIX_SETTLE - SEARCH_DEBOUNCE, cx);
+    assert_eq!(list_mode(&view, cx), ListMode::Search);
+    assert_eq!(results(&view, cx).0, "qu");
+    assert_eq!(results(&view, cx).1.len(), 3);
+    assert_eq!(generation(&view, cx), before + 1);
+
+    // A third character makes a word, which runs at the debounce.
+    cx.simulate_input("a");
+    wait(SEARCH_DEBOUNCE, cx);
+    assert_eq!(results(&view, cx).0, "qua");
+    assert_eq!(generation(&view, cx), before + 2);
+
+    // Back to a short word: the results stay as they are, and typing on
+    // before the pause starts the wait again.
+    keys("backspace backspace", cx);
+    wait(SEARCH_DEBOUNCE, cx);
+    assert_eq!(results(&view, cx).0, "qua", "the results stay");
+    cx.simulate_input("u");
+    wait(SHORT_PREFIX_SETTLE - SEARCH_DEBOUNCE, cx);
+    assert_eq!(results(&view, cx).0, "qua", "still typing");
+    assert_eq!(generation(&view, cx), before + 2);
+    wait(SEARCH_DEBOUNCE, cx);
+    assert_eq!(results(&view, cx).0, "qu");
+    assert_eq!(generation(&view, cx), before + 3);
+}
+
+#[gpui::test]
+fn enter_runs_a_short_last_word_at_once(cx: &mut TestAppContext) {
+    let (view, cx, _harness) = open_workspace(cx, Setup::Mail);
+    let search = search_input(&view, cx);
+    focus(&search, cx);
+    cx.simulate_input("report 2");
+    keys("enter", cx);
+    assert_eq!(
+        results(&view, cx),
+        ("report 2".to_owned(), vec!["Quarterly report 2".to_owned()])
+    );
+    assert!(servers_asked(&view, cx));
+    // Nothing runs again when the pause passes.
+    let after = generation(&view, cx);
+    wait(SERVER_SEARCH_SETTLE, cx);
+    assert_eq!(generation(&view, cx), after);
+}
+
+#[gpui::test]
+fn results_for_text_since_changed_are_dropped(cx: &mut TestAppContext) {
+    let (view, cx, _harness) = open_workspace(cx, Setup::Mail);
+    // A read starts for "report 1", and the text changes before it
+    // finishes: its results never show.
+    view.update(cx, |view, cx| {
+        view.search_query
+            .update(cx, |input, cx| input.set_text("report 1", cx));
+        view.submit_search(cx);
+        // As typing does: the field changes, and says so.
+        view.search_query
+            .update(cx, |input, cx| input.set_text("report 2", cx));
+        view.search_edited(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(results(&view, cx).0, "", "the read for older text is dropped");
+    // The new text's own search follows the pause.
+    wait(SHORT_PREFIX_SETTLE, cx);
+    assert_eq!(
+        results(&view, cx),
+        ("report 2".to_owned(), vec!["Quarterly report 2".to_owned()])
+    );
+}
+
+#[gpui::test]
+fn down_never_reads_on_the_ui_thread(cx: &mut TestAppContext) {
+    let (view, cx, harness) = open_workspace(cx, Setup::Mail);
+    keys("secondary-f", cx);
+    cx.simulate_input("report 2");
+    // Down returns before the read, and the first result is selected
+    // when it arrives.
+    view.update_in(cx, |view, window, cx| {
+        view.search_into_results(window, cx);
+        assert!(view.search_results_query.is_empty(), "nothing read yet");
+    });
+    assert_eq!(focused_pane(&view, cx), Some(Pane::MessageList));
+    cx.run_until_parked();
+    assert_eq!(results(&view, cx).0, "report 2");
+    assert_eq!(selected_thread(&view, cx), Some(harness.threads[2]));
+}
+
+#[gpui::test]
 fn refining_the_query_keeps_the_scope(cx: &mut TestAppContext) {
     let (view, cx, _harness) = open_workspace(cx, Setup::Accounts);
     let search = search_input(&view, cx);
@@ -275,7 +416,7 @@ fn slash_and_secondary_f_focus_the_search_field(cx: &mut TestAppContext) {
     cx.simulate_input("quarterly");
     keys("secondary-f", cx);
     cx.simulate_input("report 0");
-    wait(SEARCH_DEBOUNCE, cx);
+    wait(SHORT_PREFIX_SETTLE, cx);
     assert_eq!(
         results(&view, cx),
         ("report 0".to_owned(), vec!["Quarterly report 0".to_owned()])
