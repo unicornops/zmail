@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.60.5](https://github.com/unicornops/zmail/compare/v0.60.4...v0.60.5) (2026-12-01)
+
+
+### Bug Fixes
+
+* **security:** wipe jmap-wire credentials and OAuth2 tokens after use ([#652](https://github.com/unicornops/zmail/issues/652)) ([6d0efb3](https://github.com/unicornops/zmail/commit/6d0efb3de0945218e7eecec79ce53c940d53cbb1))
+
 ## [0.60.4](https://github.com/unicornops/zmail/compare/v0.60.3...v0.60.4) (2026-11-30)
 
 
