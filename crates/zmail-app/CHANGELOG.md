@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.60.9](https://github.com/unicornops/zmail/compare/v0.60.8...v0.60.9) (2026-12-01)
+
+
+### Bug Fixes
+
+* **jmap:** download an evicted body again when its message is opened ([#663](https://github.com/unicornops/zmail/issues/663)) ([616b72d](https://github.com/unicornops/zmail/commit/616b72d2a529e960c6aec294b2c86d1667d6b334))
+
 ## [0.60.8](https://github.com/unicornops/zmail/compare/v0.60.7...v0.60.8) (2026-12-01)
 
 
