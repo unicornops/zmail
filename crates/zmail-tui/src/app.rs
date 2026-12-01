@@ -18,9 +18,10 @@ use crossterm::event::{
 use zmail_actions::MailActions;
 use zmail_autodiscover::Network;
 use zmail_core::{
-    AccountSummary, MailboxRole, MailboxSelection, SearchScope, SyncPhase, ThreadSummary,
-    VirtualMailbox,
+    AccountSummary, MailboxRole, MailboxSelection, SearchHit, SearchScope, SyncPhase,
+    ThreadSummary, VirtualMailbox,
     preferences::{CopyClipboard, PrivacyPreferences, TerminalPreferences},
+    search::{SHORT_PREFIX_SETTLE, live_query},
     text::count_noun,
     time::HourCycle,
 };
@@ -546,8 +547,16 @@ pub struct IndexState {
     pub entries: Vec<IndexEntry>,
     /// The row the cursor is on.
     pub cursor: usize,
-    /// The search the index shows, instead of the folder.
+    /// The search the index shows, instead of the folder: the WhereIs
+    /// field as it is typed, then the query Enter ran.
     pub search: Option<String>,
+    /// The query the rows are the results of (trimmed), or `None` for
+    /// the folder. While typing it can be `search` without a short last
+    /// word ([`live_query`]), or the results of earlier text.
+    pub shown: Option<String>,
+    /// While typing a search with a short last word: when the whole
+    /// query runs, unless typing goes on ([`SHORT_PREFIX_SETTLE`]).
+    pub settle_at: Option<Instant>,
     /// In the Snoozed folder or view: when each conversation listed comes
     /// back, by thread, as stored (UTC); one missing was snoozed on
     /// another device. `None` elsewhere.
@@ -638,6 +647,11 @@ pub struct App {
     /// Messages from work running elsewhere (a copy command, the server
     /// search).
     pub(crate) notices: (mpsc::Sender<Notice>, mpsc::Receiver<Notice>),
+    /// The search read running off the UI thread: its query and thread.
+    search_reading: Option<(String, std::thread::JoinHandle<()>)>,
+    /// The query whose results, when they arrive, the status line counts
+    /// (Enter on a query read off the UI thread).
+    search_announce: Option<String>,
     /// Threads whose bodies have been asked for.
     hydrating: HashSet<i64>,
     quit: bool,
@@ -709,6 +723,16 @@ pub struct App {
 pub enum Notice {
     /// Show this on the status line.
     Status(String),
+    /// A search read off the UI thread finished (a query with a short
+    /// last word, see [`live_query`]).
+    SearchRead {
+        /// The query.
+        query: String,
+        /// The folder it searched.
+        selection: MailboxSelection,
+        /// Its results, or what went wrong.
+        hits: Result<Vec<SearchHit>, String>,
+    },
     /// The server search for this query finished.
     ServerSearchDone {
         /// The query.
@@ -805,6 +829,8 @@ impl App {
             last_refresh: Instant::now(),
             arrivals: options.arrivals,
             notices: mpsc::channel(),
+            search_reading: None,
+            search_announce: None,
             hydrating: HashSet::new(),
             quit: false,
             actions,
@@ -875,11 +901,19 @@ impl App {
     /// How long the event loop may wait for input before calling
     /// [`App::tick`].
     pub fn tick_interval(&self) -> Duration {
-        if self.mouse.press.is_some() {
+        let interval = if self.search_reading.is_some() {
+            // A search's results show as soon as they are read.
+            Duration::from_millis(16)
+        } else if self.mouse.press.is_some() {
             // Keep scrolling while a drag rests past a pane's edge.
             Duration::from_millis(50)
         } else {
             Duration::from_millis(250)
+        };
+        match self.index.settle_at {
+            // The whole search runs on time once typing pauses.
+            Some(at) => interval.min(at.saturating_duration_since(Instant::now())),
+            None => interval,
         }
     }
 
@@ -948,13 +982,42 @@ impl App {
                 .map(|entry| (entry.thread_id, entry.message_id))
         });
         let result = match self.index.search.clone() {
-            Some(query) => self.search_entries(&folder, &query),
-            None => self.folder_entries(&folder),
+            Some(text) => {
+                let text = text.trim();
+                let live = live_query(text);
+                if live == text {
+                    self.search_entries(&folder, text)
+                } else if self.index.settle_at.is_some() {
+                    // Still typing: the search without its short last
+                    // word, or the rows as they are while that is all.
+                    if live.is_empty() {
+                        Ok(())
+                    } else {
+                        self.search_entries(&folder, live)
+                    }
+                } else {
+                    // The whole query, off the UI thread: the rows stay
+                    // until its results arrive.
+                    self.search_off_thread(&folder, text.to_owned());
+                    Ok(())
+                }
+            }
+            None => {
+                self.index.shown = None;
+                self.index.settle_at = None;
+                self.folder_entries(&folder)
+            }
         };
         match result {
             Ok(()) => {}
             Err(error) => self.report(error),
         }
+        self.index_loaded(&folder, keep);
+    }
+
+    /// The rows changed: reads when snoozed ones come back, and puts the
+    /// cursor on the row it was on (`keep`), else the first.
+    fn index_loaded(&mut self, folder: &Folder, keep: Option<(i64, Option<i64>)>) {
         self.index.wake_times = None;
         if folder.snoozed {
             self.read_wake_times(0);
@@ -1019,10 +1082,117 @@ impl App {
                 INDEX_PAGE,
             )?
         };
+        self.show_hits(query.trim(), &hits);
+        Ok(())
+    }
+
+    fn show_hits(&mut self, query: &str, hits: &[SearchHit]) {
         self.index.threads.clear();
         self.index.total = hits.len();
         self.index.entries = hits.iter().map(IndexEntry::from_hit).collect();
-        Ok(())
+        self.index.shown = Some(query.to_owned());
+    }
+
+    /// Reads `query`'s results in `folder` on a thread of its own, for a
+    /// query with a short last word (see [`live_query`]), which can take
+    /// a second over a million conversations. They show when they arrive
+    /// ([`Notice::SearchRead`]), unless the search has changed since.
+    fn search_off_thread(&mut self, folder: &Folder, query: String) {
+        if self
+            .search_reading
+            .as_ref()
+            .is_some_and(|(reading, _)| *reading == query)
+        {
+            return;
+        }
+        let store = self.store.clone();
+        let notices = self.notices.0.clone();
+        let selection = folder.selection;
+        let read = query.clone();
+        let spawned = std::thread::Builder::new()
+            .name("zmail-tui-search".to_owned())
+            .spawn(move || {
+                let hits = store
+                    .search_threads_in(&SearchScope::Folder(selection), &read, INDEX_PAGE)
+                    .map_err(|error| format!("{error:#}"));
+                let _ = notices.send(Notice::SearchRead {
+                    query: read,
+                    selection,
+                    hits,
+                });
+            });
+        match spawned {
+            Ok(thread) => self.search_reading = Some((query, thread)),
+            Err(error) => self.report(error.into()),
+        }
+    }
+
+    /// A search read off the UI thread finished: its results show if the
+    /// search is still the one in this folder.
+    fn search_read(
+        &mut self,
+        query: String,
+        selection: MailboxSelection,
+        hits: Result<Vec<SearchHit>, String>,
+    ) {
+        if self
+            .search_reading
+            .as_ref()
+            .is_some_and(|(reading, _)| *reading == query)
+        {
+            self.search_reading = None;
+        }
+        let Some(folder) = self.folder.clone() else {
+            return;
+        };
+        if folder.selection != selection
+            || self.index.search.as_deref().map(str::trim) != Some(query.as_str())
+        {
+            return;
+        }
+        match hits {
+            Ok(hits) => {
+                let keep = self
+                    .index
+                    .entries
+                    .get(self.index.cursor)
+                    .map(|entry| (entry.thread_id, entry.message_id));
+                self.show_hits(&query, &hits);
+                self.index_loaded(&folder, keep);
+                if self.search_announce.as_deref() == Some(query.as_str()) {
+                    self.search_announce = None;
+                    self.announce_search(&query);
+                }
+            }
+            Err(error) => self.report(anyhow::anyhow!(error)),
+        }
+    }
+
+    /// Says on the status line how many conversations the search found.
+    fn announce_search(&mut self, query: &str) {
+        self.status = Some(format!(
+            "{} for \"{query}\". Esc shows the whole folder",
+            count_noun(self.index.entries.len(), "match", "matches")
+        ));
+    }
+
+    /// Runs the whole search once typing has paused for
+    /// [`SHORT_PREFIX_SETTLE`] (the event loop passes the time).
+    pub(crate) fn search_if_settled(&mut self, now: Instant) {
+        if self.index.settle_at.is_some_and(|at| now >= at) {
+            self.index.settle_at = None;
+            self.load_index(None);
+        }
+    }
+
+    /// Waits for the search read off the UI thread, then takes its
+    /// results as the event loop would.
+    #[cfg(test)]
+    pub(crate) fn wait_for_search(&mut self) {
+        if let Some((_, thread)) = self.search_reading.take() {
+            thread.join().expect("the search thread finishes");
+        }
+        self.tick();
     }
 
     /// Reads more of the folder when the cursor nears the end of what is
@@ -1235,6 +1405,11 @@ impl App {
         while let Ok(notice) = self.notices.1.try_recv() {
             match notice {
                 Notice::Status(status) => self.status = Some(status),
+                Notice::SearchRead {
+                    query,
+                    selection,
+                    hits,
+                } => self.search_read(query, selection, hits),
                 Notice::Setup(event) => {
                     // A step that moved on shows its field.
                     self.reveal
@@ -1261,6 +1436,16 @@ impl App {
                 }
             }
         }
+        // A search thread that ended without a word (it cannot, short of
+        // a panic) stops the quick ticks.
+        if self
+            .search_reading
+            .as_ref()
+            .is_some_and(|(_, thread)| thread.is_finished())
+        {
+            self.search_reading = None;
+        }
+        self.search_if_settled(Instant::now());
         if refresh {
             self.refresh();
             self.refresh_add_progress();
@@ -2608,7 +2793,17 @@ impl App {
             return;
         };
         let query = input.clone();
-        self.index.search = (!query.trim().is_empty()).then_some(query);
+        let text = query.trim();
+        let live = live_query(text);
+        // A short last word waits for typing to pause.
+        self.index.settle_at = (live != text).then(|| Instant::now() + SHORT_PREFIX_SETTLE);
+        // Nothing to read when that already shows, or is only a short word.
+        let unchanged =
+            !text.is_empty() && (live.is_empty() || self.index.shown.as_deref() == Some(live));
+        self.index.search = (!text.is_empty()).then_some(query);
+        if unchanged {
+            return;
+        }
         self.load_index(None);
         self.index.cursor = 0;
         self.reveal.insert(PaneId::Index);
@@ -2632,11 +2827,15 @@ impl App {
                     return;
                 }
                 self.index.search = Some(query.clone());
+                self.index.settle_at = None;
                 self.load_index(None);
-                self.status = Some(format!(
-                    "{} for \"{query}\". Esc shows the whole folder",
-                    count_noun(self.index.entries.len(), "match", "matches")
-                ));
+                if live_query(&query) == query {
+                    self.announce_search(&query);
+                } else {
+                    // Read off the UI thread: counted when it arrives.
+                    self.search_announce = Some(query.clone());
+                    self.status = Some(format!("Searching for \"{query}\"\u{2026}"));
+                }
                 self.search_server(query);
             }
             TextPurpose::FindInMessage => self.find_in_message(query),

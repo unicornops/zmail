@@ -5,9 +5,18 @@
 //! for the next one, then reads the local index on a background thread,
 //! so typing never waits for the store. Every search bumps
 //! [`SearchContext::generation`], and results only show while their
-//! generation is current, so a slow read for an earlier keystroke never
-//! replaces newer results. Clearing the field, Escape, or showing a
-//! mailbox ends the search and empties the field.
+//! generation is current and the field still holds the text it had when
+//! the read began, so a slow read for an earlier keystroke never replaces
+//! newer results. Clearing the field, Escape, or showing a mailbox ends
+//! the search and empties the field.
+//!
+//! A last word of one or two characters is left out while typing
+//! ([`live_query`]): `budget r` searches for `budget`, and a short word on
+//! its own changes nothing yet. Such a prefix makes the index merge every
+//! term that starts with it, about 90 ms over 100,000 conversations and a
+//! second over a million (#670). The whole text runs once typing pauses
+//! for [`SHORT_PREFIX_SETTLE`], or at once on Enter or Down, on a
+//! background thread like every read the field starts.
 //!
 //! A search session starts in the folder the list shows and can widen
 //! from the list header's scope control, its empty state or the Edit
@@ -31,7 +40,10 @@ use std::{collections::HashMap, time::Duration};
 
 use anyhow::Result;
 use gpui::{AppContext as _, Context, Task, Window};
-use zmail_core::{MailboxSelection, SearchHit, SearchScope, search::SearchQuery};
+use zmail_core::{
+    MailboxSelection, SearchHit, SearchScope,
+    search::{SHORT_PREFIX_SETTLE, SearchQuery, live_query},
+};
 use zmail_store::LocalStore;
 
 use super::{DetailMode, ListMode, WorkspaceView};
@@ -180,22 +192,45 @@ enum Read {
 
 impl WorkspaceView {
     /// The search field changed: search again once typing pauses, or end
-    /// the search when the field is empty.
+    /// the search when the field is empty. A short last word waits for a
+    /// longer pause ([`SHORT_PREFIX_SETTLE`]); until then the search runs
+    /// without it.
     pub(crate) fn search_edited(&mut self, cx: &mut Context<Self>) {
-        if self.search_query.read(cx).text().trim().is_empty() {
+        let text = self.search_field_text(cx);
+        if text.is_empty() {
             self.end_search(cx);
             return;
         }
+        let held_back = live_query(&text) != text;
         // Replacing the task cancels the one for the previous edit.
         self.search_typing = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SEARCH_DEBOUNCE).await;
-            let Ok(Some(generation)) = this.update(cx, |view, cx| {
-                view.start_search(ServerSearch::Later, Read::Background, cx)
-            }) else {
+            let Ok(mut generation) = this.update(cx, |view, cx| view.search_while_typing(cx))
+            else {
+                return;
+            };
+            let mut waited = SEARCH_DEBOUNCE;
+            if held_back {
+                cx.background_executor()
+                    .timer(SHORT_PREFIX_SETTLE.saturating_sub(SEARCH_DEBOUNCE))
+                    .await;
+                waited = SHORT_PREFIX_SETTLE;
+                let Ok(whole) = this.update(cx, |view, cx| {
+                    let text = view.search_field_text(cx);
+                    if view.search_showing(&text) {
+                        return Some(view.search_context.generation);
+                    }
+                    view.start_search(text, ServerSearch::Later, Read::Background, cx)
+                }) else {
+                    return;
+                };
+                generation = whole;
+            }
+            let Some(generation) = generation else {
                 return;
             };
             cx.background_executor()
-                .timer(SERVER_SEARCH_SETTLE.saturating_sub(SEARCH_DEBOUNCE))
+                .timer(SERVER_SEARCH_SETTLE.saturating_sub(waited))
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if view.search_context.generation == generation {
@@ -203,6 +238,39 @@ impl WorkspaceView {
                 }
             });
         });
+    }
+
+    /// The search field's text, trimmed.
+    fn search_field_text(&self, cx: &Context<Self>) -> String {
+        self.search_query.read(cx).text().trim().to_owned()
+    }
+
+    /// Whether the list shows `query`'s results, with no read for another
+    /// query still running.
+    fn search_showing(&self, query: &str) -> bool {
+        matches!(self.list_mode, ListMode::Search)
+            && self.search_results_query == query
+            && self.search_pending_query == query
+    }
+
+    /// Typing paused for the debounce: searches for the field's text
+    /// without a short last word ([`live_query`]), unless the list shows
+    /// that, or the whole text, already. Returns the shown search's
+    /// generation, or `None` when there is nothing to search for yet.
+    fn search_while_typing(&mut self, cx: &mut Context<Self>) -> Option<u64> {
+        let text = self.search_field_text(cx);
+        if self.search_showing(&text) {
+            return Some(self.search_context.generation);
+        }
+        let live = live_query(&text);
+        if live.is_empty() {
+            return None;
+        }
+        if self.search_showing(live) {
+            return Some(self.search_context.generation);
+        }
+        let live = live.to_owned();
+        self.start_search(live, ServerSearch::Later, Read::Background, cx)
     }
 
     /// Enter in the search field: search now, servers included, without
@@ -222,28 +290,25 @@ impl WorkspaceView {
     /// it has not yet.
     fn search_now(&mut self, read: Read, cx: &mut Context<Self>) {
         self.search_typing = Task::ready(());
-        let query = self.search_query.read(cx).text().trim().to_owned();
+        let query = self.search_field_text(cx);
         if query.is_empty() {
             self.end_search(cx);
             return;
         }
-        // The list shows this query's results, and no read for another
-        // query is still running.
-        let showing = matches!(self.list_mode, ListMode::Search)
-            && self.search_results_query == query
-            && self.search_pending_query == query;
-        if showing {
+        if self.search_showing(&query) {
             self.search_servers_in_scope(cx);
         } else {
-            self.start_search(ServerSearch::Now, read, cx);
+            self.start_search(query, ServerSearch::Now, read, cx);
         }
     }
 
-    /// Runs the query in the search field. A new search starts in the
-    /// folder the list shows; refining the query of the search the list
-    /// shows keeps its scope. Returns the search's generation.
+    /// Runs `query`: the search field's text, or while typing that text
+    /// without a short last word. A new search starts in the folder the
+    /// list shows; refining the query of the search the list shows keeps
+    /// its scope. Returns the search's generation.
     fn start_search(
         &mut self,
+        query: String,
         servers: ServerSearch,
         read: Read,
         cx: &mut Context<Self>,
@@ -252,7 +317,6 @@ impl WorkspaceView {
             self.show_error("Select or add an account before searching.", cx);
             return None;
         };
-        let query = self.search_query.read(cx).text().trim().to_owned();
         if query.is_empty() {
             self.end_search(cx);
             return None;
@@ -283,13 +347,22 @@ impl WorkspaceView {
     }
 
     /// Runs the field's query straight away and moves focus into the
-    /// results, selecting the first: Down in the search field.
+    /// results, selecting the first: Down in the search field. The read
+    /// runs in the background like any other, so when the list does not
+    /// show the query's results yet, the first is selected when they
+    /// arrive.
     pub(crate) fn search_into_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.search_now(Read::Now, cx);
+        let query = self.search_field_text(cx);
+        let showing = !query.is_empty() && self.search_showing(&query);
+        self.search_now(Read::Background, cx);
         self.focus_pane(Pane::MessageList, window, cx);
-        if matches!(self.list_mode, ListMode::Search)
-            && let Some(hit) = self.search_results.first()
-        {
+        if !showing {
+            if !query.is_empty() {
+                self.search_select_first = Some(self.search_context.generation);
+            }
+            return;
+        }
+        if let Some(hit) = self.search_results.first() {
             let (thread_id, mailbox_id) = (hit.thread_id, hit.mailbox_id);
             self.select_thread(thread_id, mailbox_id, cx);
         }
@@ -332,6 +405,7 @@ impl WorkspaceView {
     pub(crate) fn reset_search(&mut self, cx: &mut Context<Self>) {
         self.search_typing = Task::ready(());
         self.search_read = Task::ready(());
+        self.search_select_first = None;
         self.search_context.next_generation();
         self.search_results.clear();
         self.search_results_query.clear();
@@ -425,6 +499,9 @@ impl WorkspaceView {
             }
             Read::Background => {
                 let store = self.store.clone();
+                // The field's text as the read begins: if it has changed
+                // by the time the read lands, the results are dropped.
+                let typed = self.search_field_text(cx);
                 self.search_read = cx.spawn(async move |this, cx| {
                     let (query, results) = cx
                         .background_spawn(async move {
@@ -435,7 +512,9 @@ impl WorkspaceView {
                         })
                         .await;
                     let _ = this.update(cx, |view, cx| {
-                        view.show_search_results(generation, query, results, cx);
+                        if view.search_field_text(cx) == typed {
+                            view.show_search_results(generation, query, results, cx);
+                        }
                     });
                 });
             }
@@ -471,6 +550,14 @@ impl WorkspaceView {
                 if !matches!(self.list_mode, ListMode::Search) {
                     self.set_list_mode(ListMode::Search, cx);
                     self.detail_mode = DetailMode::Reader;
+                }
+                // Down asked for these results' first.
+                if self.search_select_first == Some(generation) {
+                    self.search_select_first = None;
+                    if let Some(hit) = self.search_results.first() {
+                        let (thread_id, mailbox_id) = (hit.thread_id, hit.mailbox_id);
+                        self.select_thread(thread_id, mailbox_id, cx);
+                    }
                 }
             }
             Err(error) => self.store_error = Some(error.to_string()),

@@ -242,6 +242,7 @@ impl WorkspaceView {
             search_context: Default::default(),
             search_typing: gpui::Task::ready(()),
             search_read: gpui::Task::ready(()),
+            search_select_first: None,
             selected_account_id: None,
             selected_mailbox_id: None,
             virtual_mailbox: None,

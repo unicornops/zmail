@@ -46,7 +46,7 @@ The screens work like Pine and Alpine: a title bar, the screen, a status line, a
 | `<` / `>`, Enter | up a level, open |
 | `P` / `N` | previous and next item (or message, in Message Text) |
 | `-` / Space | previous and next page |
-| `W` | WhereIs: search the index as you type (the [search language](./search.md#the-search-language); Enter also asks the server), find a folder, or find text in a message |
+| `W` | WhereIs: search the index as you type (the [search language](./search.md#the-search-language); a short last word waits for a pause, see [Searching as you type](./search.md#searching-as-you-type); Enter also asks the server), find a folder, or find text in a message |
 | `/` | list conversations or single messages |
 | `V` | preview pane beside the index, in terminals 120 columns or wider |
 | Tab, Enter | in Message Text, move to a numbered link and open it after seeing its real address |

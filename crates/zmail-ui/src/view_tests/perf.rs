@@ -59,7 +59,8 @@
 //!   reported on its own row. The keystroke shows in the field
 //!   in its own frame; the results follow after the deliberate
 //!   `SEARCH_DEBOUNCE` pause, so the results row times only the work after
-//!   the pause.
+//!   the pause. A short last word waits for a longer pause (#670), so
+//!   those keystrokes read nothing at the debounce.
 //! - **Reader open** (budget 100 ms): opening a conversation of 100 unread
 //!   messages (all expanded), one with a 1 MB HTML body, and one with 60
 //!   attachments; then 240 scroll-wheel frames down the 1 MB body

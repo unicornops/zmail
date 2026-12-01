@@ -691,6 +691,9 @@ struct WorkspaceView {
     /// The local search read running in the background. A newer read
     /// replaces it, which cancels it.
     search_read: gpui::Task<()>,
+    /// The search generation whose results Down in the search field is
+    /// waiting for, to select the first when they arrive.
+    search_select_first: Option<u64>,
     /// The account the shell acts on: the selected mailbox's, or in a
     /// virtual mailbox the open thread's.
     selected_account_id: Option<i64>,

@@ -36,6 +36,44 @@ and all accounts). Each new search starts in the folder again. An `in:`
 operator in the query names the folder itself and takes the folder's place
 in the scope control. The `search` command searches one account.
 
+## Searching as you type
+
+The app's search field searches as you type: a pause of 150 ms between
+keystrokes runs the query, and Enter or Down runs it at once. The
+terminal UI's WhereIs searches at every keystroke, and Enter keeps the
+results.
+
+A last word of one or two characters waits for a longer pause, about
+600 ms, or for Enter. Until then the search runs without it, so
+`budget r` shows the results for `budget`, and a short word on its own
+leaves the list as it was. The index finds a word by its beginning, and a
+beginning that short matches the beginning of almost every word, which
+takes up to a second in a very large mailbox, where a longer one takes a
+few milliseconds. Once you pause or press Enter, the whole query runs,
+short word included, and its results are the same as they always were.
+If you have typed something else by the time they are ready, they are
+dropped. The app reads every search you type on a background thread, so
+typing never waits for one; the terminal UI reads a query with a short
+last word that way too.
+
+What counts as a short last word:
+
+| Last clause | Waits for the pause? |
+|---|---|
+| `r`, `re` (a word of one or two letters or digits) | Yes |
+| `-re` (negated) | Yes: leaving out mail with a word starting with `re` is as slow as finding it |
+| `from:a`, `to:al`, `subject:q` | Yes: these search the index too |
+| `o'n`, `q3-r`, `from:bob@ex` | Yes: the index splits text at punctuation, and the last part (`n`, `r`, `ex`) is the beginning it looks for |
+| `is:u`, `before:2` (an operator not finished yet) | Yes: until it is an operator, it is a word |
+| `"r"`, `"budget r"`, `from:"a"` (quoted) | No: quoted text matches whole words, which is quick |
+| `in:ab`, `is:read`, `has:attachment`, `after:7d` | No: these do not search the index's text |
+| `rev`, `x-ray` | No: three characters or more |
+
+Only the last word waits: a short word you typed earlier was finished,
+so `re budget` runs as typed. A space after the short word does not
+finish it (`budget r ` still waits), as the next word is usually on its
+way. The `search` command always runs the whole query.
+
 ## Indexing and server search
 
 The desktop app indexes bodies in the background; `zmail-app index ID` runs

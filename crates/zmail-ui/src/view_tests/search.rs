@@ -212,7 +212,10 @@ fn a_short_last_word_waits_for_a_pause(cx: &mut TestAppContext) {
         ("report 1".to_owned(), vec!["Quarterly report 1".to_owned()])
     );
     assert_eq!(generation(&view, cx), before + 2);
-    assert!(!servers_asked(&view, cx), "the servers wait for typing to settle");
+    assert!(
+        !servers_asked(&view, cx),
+        "the servers wait for typing to settle"
+    );
     wait(SERVER_SEARCH_SETTLE - SHORT_PREFIX_SETTLE, cx);
     assert!(servers_asked(&view, cx));
     assert_eq!(generation(&view, cx), before + 2);
@@ -296,7 +299,11 @@ fn results_for_text_since_changed_are_dropped(cx: &mut TestAppContext) {
         view.search_edited(cx);
     });
     cx.run_until_parked();
-    assert_eq!(results(&view, cx).0, "", "the read for older text is dropped");
+    assert_eq!(
+        results(&view, cx).0,
+        "",
+        "the read for older text is dropped"
+    );
     // The new text's own search follows the pause.
     wait(SHORT_PREFIX_SETTLE, cx);
     assert_eq!(

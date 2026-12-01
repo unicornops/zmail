@@ -351,7 +351,9 @@ From the run above (`main` at dfd386a):
   `budget re` 82 ms), against 100 ms; it is the only search sample over
   budget, and every other keystroke took 25–45 ms. FTS5 expands `r*`
   into every indexed term starting with `r` and merges their doclists
-  before the page limit applies. Tracked in #250.
+  before the page limit applies. Tracked in #250; since #670 a short
+  last word waits for a pause, see
+  [A short last word while typing](#a-short-last-word-while-typing-2026-12-01-670).
 
 Everything else in the tables is within its budget.
 
@@ -1086,3 +1088,79 @@ frame with no sync 112 ms).
   background, would take it away (#660).
 - **Search results at a million conversations** are unchanged: 187 ms
   median, 739 ms p95 (#250).
+
+## A short last word while typing (2026-12-01, #670)
+
+Live search ran the search field's whole text at every pause of 150 ms.
+A last word of one or two characters is a prefix that matches the
+beginning of almost every indexed term, and FTS5 merges all of their
+entries before the page limit applies: `budget r` took 90 ms over
+100,000 conversations and 913 ms over a million, where `budget` took 21
+and 176 ms. A prefix index (#250, PR #584) made those reads fast but
+every later sync write 1.8 to 3.3 times slower, so it was not merged.
+
+Now a trailing short prefix is left out while typing
+(`zmail_core::search::live_query`): `budget r` searches for `budget`,
+which already shows, so nothing is read, and a short word on its own
+changes nothing. The whole text runs after a pause of 600 ms
+(`SHORT_PREFIX_SETTLE`) or at once on Enter or Down, on a background
+thread, and its results are dropped if the field's text has changed by
+then. The rules (negated words, `from:`, quoted phrases, punctuation)
+are in [Searching as you type](./search.md#searching-as-you-type). The
+terminal UI does the same, and reads the whole query on a thread of its
+own. Down in the search field used to read on the UI thread; it now
+reads in the background and selects the first result when it arrives.
+
+`cargo bench -p zmail-store --bench search_index` (`ZMAIL_SEARCH_BENCH_SIZES=100000,1000000`),
+the per-query benchmark from #584's branch without its rebuild code,
+times each read (warm median of 11) and types `budget review` a
+character at a time. Before is how live search ran (the debounce, then
+the whole text); after is how it runs now (the debounce, then the live
+query, or nothing; the whole text after the pause). Both come from the
+same run on the same store. AMD Ryzen 5 3600, release, Rust 1.98.1, the
+container's load average 7.7 (1 min) at the start of the 100,000 run,
+6.2 between the sizes and 1.7 at the end of the million.
+
+Keystroke to results, in ms; "unchanged" means the list keeps what it
+shows and nothing is read; the last column is when the whole text's
+results show if typing stops there.
+
+| Text | 100k before | 100k after | 100k on a pause | 1M before | 1M after | 1M on a pause |
+|---|---|---|---|---|---|---|
+| `b` | 175 | unchanged | 625 | 353 | unchanged | 803 |
+| `bu` | 173 | unchanged | 623 | 336 | unchanged | 786 |
+| `bud` | 173 | 173 | | 337 | 337 | |
+| `budg` | 173 | 173 | | 336 | 337 | |
+| `budge` | 173 | 173 | | 336 | 337 | |
+| `budget` | 172 | 171 | | 327 | 327 | |
+| `budget ` | 171 | unchanged | | 327 | unchanged | |
+| `budget r` | 241 | unchanged | 691 | 1,064 | unchanged | 1,514 |
+| `budget re` | 221 | unchanged | 671 | 880 | unchanged | 1,330 |
+| `budget rev` | 177 | 178 | | 437 | 436 | |
+| `budget revi` | 178 | 178 | | 436 | 435 | |
+| `budget revie` | 178 | 178 | | 436 | 436 | |
+| `budget review` | 177 | 177 | | 427 | 429 | |
+
+The store reads of the whole typing (one per pause between keystrokes)
+took 431 ms before and 201 ms after at 100,000, and 4,082 ms before
+and 1,873 ms after at a million. The slowest read while typing went
+from 91 to 28 ms at 100,000 and from 914 to 286 ms at a million (`budget
+rev`, which a prefix of three letters still costs). Single reads, ms:
+
+| Query | 100,000 | 1,000,000 |
+|---|---|---|
+| `budget` | 21.3 | 175.9 |
+| `budget r` | 90.4 | 913.1 |
+| `budget re` | 71.7 | 731.3 |
+| `budget rev` | 28.2 | 286.9 |
+| `r` | 84.9 | 844.7 |
+| `re` | 66.2 | 660.5 |
+| `b`, `k`, `f` | 24.5 to 26.6 | 200.2 to 222.0 |
+| `from:a` | 11.9 | 180.9 |
+| `subject:re` | 20.2 | 272.7 |
+
+What this costs: a search that really is for a short last word shows
+its results 600 ms after the last keystroke rather than 150 ms, plus the
+same read (Enter skips the wait). At a million conversations every read
+of the Inbox, short prefix or not, is still over 100 ms (`budget` 176
+ms); that is the folder-scoped FTS5 read itself, not this change.
