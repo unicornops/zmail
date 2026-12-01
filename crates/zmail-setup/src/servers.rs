@@ -374,15 +374,11 @@ pub fn oauth_sign_in(
     // A service that rotates refresh tokens has spent the old one: the
     // renewed grant is kept now, whatever the test finds. It is the same
     // service and client, so nothing else changes.
-    let access_token = Zeroizing::new(tokens.access_token);
+    let access_token = tokens.access_token;
     secrets
         .set_account_secret_in_slot(account_id, SecretSlot::AccessToken, &access_token)
         .context("Zmail could not keep the new access token in the keychain")?;
-    if let Some(refresh_token) = tokens
-        .refresh_token
-        .map(Zeroizing::new)
-        .filter(|token| !token.is_empty())
-    {
+    if let Some(refresh_token) = tokens.refresh_token.filter(|token| !token.is_empty()) {
         secrets
             .set_account_secret_in_slot(account_id, SecretSlot::RefreshToken, &refresh_token)
             .context("Zmail could not keep the new refresh token in the keychain")?;
