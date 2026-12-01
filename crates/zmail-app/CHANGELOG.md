@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.62.1](https://github.com/unicornops/zmail/compare/v0.62.0...v0.62.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* **reader:** say when a conversation has more to download ([#664](https://github.com/unicornops/zmail/issues/664)) ([84b6849](https://github.com/unicornops/zmail/commit/84b68499e52d36f537fff3c805232f2474fa0117))
+
 ## [0.62.0](https://github.com/unicornops/zmail/compare/v0.61.0...v0.62.0) (2026-12-01)
 
 
