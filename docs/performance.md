@@ -1030,8 +1030,11 @@ accounts with copies in labels, All Mail, Trash and Junk.
 `view_tests/refresh.rs::a_change_reads_the_sidebar_counts_off_the_ui_thread`
 flags a conversation with Toggle Flag in an Inbox of 1,000 and of 20,000
 conversations: the UI thread ran 15,662 and 195,928 VM steps before,
-6,113 at both sizes after, and the flag shows in the list and the reader
-before any task runs.
+3,285 at both sizes after, and the flag shows in the list and the reader
+before any task runs. (It first measured 6,113: opening the conversation
+asked the sync service for its body, and that download's refresh landed
+inside the change only when the sync thread was quick enough. The test
+now stores every body, as the performance budgets do.)
 
 The count still reads every flagged conversation, so it grows with how
 many there are: 25 ms at a million conversations (51,000 flagged), now

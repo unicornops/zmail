@@ -180,7 +180,13 @@ fn flagging_in(conversations: usize) -> Change {
         messages_per_thread: 1,
         average_body_bytes: 200,
     };
-    let mut snapshot = spec.snapshot(7, 0);
+    // Every body stored, so opening the conversation never asks the
+    // server for it. A body download runs on the sync service's own
+    // thread, outside the test dispatcher, and its failure refreshes the
+    // window when it arrives: inside the measured change or after it, as
+    // the thread's timing fell, which doubled or halved what the change
+    // seemed to run on each side (CI, 2026-12-01).
+    let mut snapshot = spec.snapshot(7, 1);
     snapshot.mailboxes[0].name = "INBOX".to_owned();
     snapshot.mailboxes[0].role = Some("inbox".to_owned());
     let (view, cx, harness) = open_workspace_with(
@@ -209,6 +215,13 @@ fn flagging_in(conversations: usize) -> Change {
         .find(|thread| thread.unread_count > 0 && !thread.is_flagged)
         .expect("an unread conversation that is not flagged")
         .id;
+    assert_eq!(
+        store
+            .messages_missing_bodies(thread)
+            .expect("the bodies read"),
+        Some(Vec::new()),
+        "opening the conversation downloads nothing"
+    );
     view.update(cx, |view, cx| view.select_thread(thread, inbox, cx));
     view.update_in(cx, |view, window, cx| {
         view.focus_pane(Pane::MessageList, window, cx)
