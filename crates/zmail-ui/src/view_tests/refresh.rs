@@ -25,7 +25,7 @@ use zmail_core::{AccountSyncSnapshot, MailboxSelection, MailboxSnapshot, Virtual
 use zmail_test_support::SyntheticMailboxSpec;
 
 use super::{Setup, open_workspace_with, thread_snapshot};
-use crate::actions::ToggleFlag;
+use crate::actions::{ToggleFlag, ToggleRead};
 use crate::pane::Pane;
 use crate::{InitialView, ListMode, WorkspaceView};
 
@@ -312,6 +312,144 @@ fn a_change_reads_the_sidebar_counts_off_the_ui_thread() {
          {} at 20,000",
         small.split.background.steps,
         large.split.background.steps
+    );
+}
+
+/// What marking a conversation read deep in the list ran on each side,
+/// and whether the list showed it at once and kept its page.
+struct DeepChange {
+    split: Split,
+    /// The row shows read in the list before any task ran.
+    shown_at_once: bool,
+    /// The list's cached page after the change: where it starts, its rows,
+    /// and the rows the store has there.
+    page: (usize, Vec<i64>),
+    store_page: Vec<i64>,
+}
+
+/// Opens the window on an Inbox of 20,000 one-message conversations,
+/// scrolls the list to `row`, opens the conversation there, marks it read
+/// (or unread) with Toggle Read, as the window does after the mark-read
+/// delay and as the key binding does, and runs what that set off.
+fn marking_read_at(row: usize) -> DeepChange {
+    let mut cx = TestAppContext::build(TestDispatcher::new(0), None);
+    let spec = SyntheticMailboxSpec {
+        mailbox_count: 1,
+        threads_per_mailbox: 20_000,
+        messages_per_thread: 1,
+        average_body_bytes: 200,
+    };
+    let mut snapshot = spec.snapshot(7, 0);
+    snapshot.mailboxes[0].name = "INBOX".to_owned();
+    snapshot.mailboxes[0].role = Some("inbox".to_owned());
+    let (view, cx, harness) = open_workspace_with(
+        &mut cx,
+        Setup::Account,
+        |_| InitialView::Inbox,
+        |store| {
+            let account_id = store.list_accounts().expect("the accounts load")[0].id;
+            store
+                .replace_account_snapshot(account_id, &snapshot)
+                .expect("the mail is stored");
+        },
+    );
+    let store = harness.store.clone();
+    let account_id = store.list_accounts().expect("the accounts load")[0].id;
+    let inbox = store
+        .mailbox_id_by_role(account_id, "inbox")
+        .expect("the mailbox lookup works")
+        .expect("the Inbox exists");
+    cx.simulate_resize(gpui::size(
+        gpui::px(crate::styles::WINDOW_WIDTH),
+        gpui::px(crate::styles::WINDOW_HEIGHT),
+    ));
+    view.update(cx, |view, cx| view.select_mailbox(inbox, cx));
+    cx.run_until_parked();
+    let list = cx.read_entity(&view, |view, _| view.message_list.clone());
+    list.update(cx, |list, cx| {
+        list.thread_scroll()
+            .scroll_to_item_strict(row, gpui::ScrollStrategy::Top);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let thread = store
+        .list_threads(inbox, row + 2..row + 3)
+        .expect("the Inbox lists")[0]
+        .id;
+    view.update(cx, |view, cx| view.select_thread(thread, inbox, cx));
+    view.update_in(cx, |view, window, cx| {
+        view.focus_pane(Pane::MessageList, window, cx)
+    });
+    cx.run_until_parked();
+    let (start, rows) = cx.read_entity(&list, |list, _| list.cached_page());
+    assert!(
+        start <= row && rows.contains(&thread),
+        "the list shows row {row} (its page starts at row {start})"
+    );
+    let unread_before = cx.read_entity(&list, |list, _| {
+        list.cached_row(thread).map(|row| row.unread_count > 0)
+    });
+
+    let steps = Arc::new(AtomicU64::new(0));
+    zmail_store::count_vm_steps_on_this_thread(Some(steps.clone()));
+    let started = Instant::now();
+    cx.update(|window, cx| window.dispatch_action(ToggleRead.boxed_clone(), cx));
+    let mut split = Split::default();
+    split.foreground.add(started, 0, Some(&steps));
+    let shown_at_once = cx.read_entity(&list, |list, _| {
+        list.cached_row(thread).map(|row| row.unread_count > 0)
+    }) == unread_before.map(|unread| !unread);
+    let rest = advance_clock_split(Duration::ZERO, cx, Some(&steps));
+    zmail_store::count_vm_steps_on_this_thread(None);
+    split.foreground.time += rest.foreground.time;
+    split.foreground.steps += rest.foreground.steps;
+    split.background = rest.background;
+
+    let page = cx.read_entity(&list, |list, _| list.cached_page());
+    let store_page = store
+        .list_threads(inbox, page.0..page.0 + page.1.len())
+        .expect("the Inbox lists")
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    DeepChange {
+        split,
+        shown_at_once,
+        page,
+        store_page,
+    }
+}
+
+/// The open conversation marked read deep in a large mailbox: the list
+/// reads its page again on the UI thread, in the change's frame, and that
+/// read finds the page from the anchors it had instead of walking the
+/// order index from the top (#660). What it runs on the UI thread is the
+/// same at row 2,000 as at row 19,000 of the same Inbox. (Both pages walk
+/// up to 999 rows from an anchor, which are every 1,000 rows.)
+#[test]
+fn a_change_reads_a_deep_page_again_without_walking_to_it() {
+    let near_the_top = marking_read_at(2_000);
+    let near_the_end = marking_read_at(19_000);
+    println!(
+        "row 2,000: {:?}\nrow 19,000: {:?}",
+        near_the_top.split, near_the_end.split
+    );
+    for (row, change) in [("2,000", &near_the_top), ("19,000", &near_the_end)] {
+        assert!(
+            change.shown_at_once,
+            "at row {row}, the list shows the change at once"
+        );
+        assert_eq!(
+            change.page.1, change.store_page,
+            "at row {row}, the list's page is the rows the store has there"
+        );
+    }
+    assert!(
+        near_the_end.split.foreground.steps <= near_the_top.split.foreground.steps * 3 / 2,
+        "the UI thread's part of a change does not grow with the row the list shows: {} VM \
+         steps at row 2,000, {} at row 19,000",
+        near_the_top.split.foreground.steps,
+        near_the_end.split.foreground.steps
     );
 }
 

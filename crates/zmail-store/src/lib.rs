@@ -47,6 +47,8 @@ pub mod follow_ups;
 mod follow_ups_scale_tests;
 mod identities;
 mod key_trust;
+#[cfg(test)]
+mod list_anchor_scale_tests;
 mod list_anchors;
 #[cfg(test)]
 mod list_page_tests;
