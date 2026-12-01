@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.61.0](https://github.com/unicornops/zmail/compare/v0.60.13...v0.61.0) (2026-12-01)
+
+
+### Features
+
+* **mailto:** keep a link until the first account exists and bring the running window forward ([#673](https://github.com/unicornops/zmail/issues/673)) ([809f671](https://github.com/unicornops/zmail/commit/809f6715d9dc8a131d5f8d17171ce5f6d75defb4))
+
 ## [0.60.13](https://github.com/unicornops/zmail/compare/v0.60.12...v0.60.13) (2026-12-01)
 
 
