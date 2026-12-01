@@ -50,19 +50,38 @@ advisories for `pgp` and `proton-srp`.
 
 `pgp` is a git dependency on
 [lazzurs/rpgp](https://github.com/lazzurs/rpgp) at
-`696fe2f437e401f21cac8a1f32f9144a4b95d951` (branch
-`zmail/rustcrypto-0.14`), the head of upstream pull request
+`5bac6ac4c0edd18fd34cd43c47715deb20ff43f2` (branch
+`zmail-pin-5bac6ac`), the head of upstream pull request
 [rpgp/rpgp#573](https://github.com/rpgp/rpgp/pull/573) "Adopt
-RustCrypto new releases" when it was pinned (the head has moved on
-since; the weekly `git-pins` report says where it is). The fork holds that
-commit unchanged; Zmail carries no patches of its own.
+RustCrypto new releases" when it was pinned (the weekly `git-pins` report
+says if the head moves on). The fork holds that commit unchanged; Zmail
+carries no patches of its own.
 
-Why: `pgp` 0.21.0, the newest release, depends on `crypto-bigint` 0.5.5
-(through `cx448` and the `elliptic-curve` 0.13 curves). #573 moves rPGP to the
-RustCrypto 0.14 stack (`crypto-bigint` 0.7.6, `elliptic-curve` 0.14,
-`rsa` 0.10.0-rc.19, `curve25519-dalek` 5, `rand` 0.10). Its own
-`[patch.crates-io]` for `rsa` does not apply to Zmail, which builds with
-crates.io `rsa` 0.10.0-rc.19. `deny.toml` allows the fork's git source.
+Each pin gets its own branch on the fork, and older branches stay, so the
+commit every released Zmail was built from can still be fetched. #573's
+head is rebased onto upstream's `main` from time to time, so a new head is
+usually not a fast-forward of the old one. Push it to the fork as a new
+branch named after the commit; don't force-push an existing branch.
+
+| Branch | Commit | Based on |
+| --- | --- | --- |
+| `zmail/rustcrypto-0.14` | `696fe2f437e4` | `136e5c8` (just after `pgp` 0.21.0) |
+| `zmail-pin-5bac6ac` (current) | `5bac6ac4c0ed` | `7f9b04a` (`pgp` 0.21.1 without its release commit) |
+
+Why: `pgp` 0.21.1, the newest release, depends on `crypto-bigint` 0.5.5
+(through `cx448` and the `elliptic-curve` 0.13 curves); upstream ignores
+RUSTSEC-2026-0387 until #573 lands. #573 moves rPGP to the RustCrypto 0.14
+stack (`crypto-bigint` 0.7, `elliptic-curve` 0.14, `rsa` 0.10,
+`curve25519-dalek` 5, `rand` 0.10). Zmail builds it with crates.io `rsa`
+0.10.0 and `crypto-bigint` 0.7.11. Since the rebase, #573 no longer
+carries a `[patch.crates-io]` for `rsa`. `deny.toml` allows the fork's git
+source.
+
+`rsa` 0.10.0 brings PKCS#1 v1.5 implicit rejection (an invalid padding
+decrypts to deterministic synthetic plaintext instead of an error), which
+RustSec counts as the fix for RUSTSEC-2023-0071 (Marvin), so `deny.toml`
+and CI no longer ignore that advisory. rPGP enables `rsa` without its
+`getrandom` feature, so RSA decryption is still unblinded; see ADR 0004.
 
 Zmail hands rPGP (and the proton-srp fork below) a `rand` 0.10 RNG;
 the workspace `rand` is 0.10 throughout.
@@ -181,3 +200,12 @@ Things that need extra attention on every bump:
   go-srp, gluon and gopenpgp stay where they were. `BRIDGE_VERSION`
   follows the pin (ADR 0004), so the app version Zmail sends moves to
   `<os>-bridge@3.27.2`.
+- **December 1, 2026 (issue #638):** `pgp` moved to `5bac6ac`, the head of
+  rpgp/rpgp#573 after it was rebased onto `pgp` 0.21.1, on the new fork
+  branch `zmail-pin-5bac6ac`. That brings in 0.21.1's fixes for
+  [GHSA-v7wh-x8v3-vgrv](https://github.com/rpgp/rpgp/security/advisories/GHSA-v7wh-x8v3-vgrv)
+  (high: a PKESK whose RSA plaintext is empty panicked the decryptor) and
+  [GHSA-h834-358q-rx97](https://github.com/rpgp/rpgp/security/advisories/GHSA-h834-358q-rx97)
+  (medium: `Message::verify` accepted signatures that are not over a
+  document), and `rsa` 0.10.0 in place of 0.10.0-rc.19. `zmail-proton-api`
+  has a regression test for GHSA-v7wh with an RSA key.

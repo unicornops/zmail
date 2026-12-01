@@ -328,9 +328,10 @@ the newest release, pulls `crypto-bigint` 0.5.5 (through `cx448` and the
 side channels in subtraction, division and Montgomery multiplication,
 fixed only in 0.7.6. Rob decided against ignoring it. Zmail instead
 takes `pgp` from a fork pinned to the head of rpgp/rpgp#573, which moves
-rPGP to the RustCrypto 0.14 stack (`crypto-bigint` 0.7.6, `rsa`
-0.10.0-rc.19, `curve25519-dalek` 5), until a crates.io release contains
-it. The key port is unchanged apart from handing rPGP a `rand` 0.10 RNG.
+rPGP to the RustCrypto 0.14 stack (`crypto-bigint` 0.7, `rsa` 0.10,
+`curve25519-dalek` 5), until a crates.io release contains it. Since
+December 1, 2026 (#638) the pin is #573 rebased onto `pgp` 0.21.1, so it
+carries that release's security fixes too. The key port is unchanged apart from handing rPGP a `rand` 0.10 RNG.
 `proton-srp` 0.8.4, also the newest release, depends on `crypto-bigint`
 0.5.5 for SRP itself, and Proton's repository takes no contributions, so
 Zmail takes it from a fork too: 0.8.4 with one commit that ports it to
@@ -524,16 +525,20 @@ The advisory covers RustCrypto `rsa`'s PKCS#1 v1.5 decryption, which can
 leak information through timing and through whether decryption succeeds.
 An attacker who can submit hundreds of thousands of adaptively chosen
 ciphertexts, and learn for each one whether it decrypted (or how long it
-took), can decrypt a chosen ciphertext or forge a signature. As of
-October 2026 there is no fix: `patched = []` in the advisory,
-RustCrypto/RSA#626 (padding not constant-time), #680 (implicit
-rejection) and #702 (blinding by default) are open, and `rsa` 0.10 is
-still a release candidate (0.10.0-rc.19). The move to `crypto-bigint`
-closed the modular exponentiation timing but not the padding oracle.
-rPGP lists the issue in its security status, and its RSA decryption
-calls `rsa`'s unblinded `decrypt`. The rPGP fork above moved Zmail to
-`rsa` 0.10.0-rc.19, which is still affected and still decrypts
-unblinded, so the ignore below stays.
+took), can decrypt a chosen ciphertext or forge a signature. Until
+November 2026 there was no fix, and Zmail ignored the advisory on the
+assessment below.
+
+`rsa` 0.10.0 (November 8, 2026) fixes it: PKCS#1 v1.5 decryption uses
+implicit rejection, so an invalid padding decrypts to deterministic
+synthetic plaintext instead of an error, and the padding check no longer
+leaks through timing. The advisory now lists `>= 0.10.0` as patched.
+Since #638 Zmail builds rPGP with `rsa` 0.10.0, so `deny.toml` and the
+`cargo audit` step in CI no longer ignore it. One part of the old picture
+remains: rPGP turns off `rsa`'s default `getrandom` feature, so its RSA
+decryption is still unblinded (the exponentiation itself is constant-time
+since the move to `crypto-bigint`). The design rules below stay, as
+defence in depth.
 
 How Zmail uses RSA: Proton accounts created before Curve25519 became
 the default (2019 to 2021) still have RSA user and address keys. Zmail
@@ -574,13 +579,13 @@ server-supplied data whose outcome the server sees. Zmail keeps the
 session keys it made when it encrypted the attachments and never decrypts
 anything during a send.
 
-With those rules in place, `RUSTSEC-2023-0071` is ignored in `deny.toml`
-and in the `cargo audit` step of CI, with a reason pointing here. Users
-with RSA keys can also migrate to Curve25519 keys in Proton's settings.
-Writing Zmail's own RSA code instead would be riskier than the residual
-risk above. **Revisit the ignore when `rsa` 0.10 (or a 0.9 release) ships
-a fix for #626/#680, or if Zmail ever exposes decryption results to a
-network peer.**
+With those rules in place, `RUSTSEC-2023-0071` was ignored in `deny.toml`
+and in the `cargo audit` step of CI from October 2026 until `rsa` 0.10.0
+reached Zmail (#638). Users with RSA keys can also migrate to Curve25519
+keys in Proton's settings. Writing Zmail's own RSA code instead would be
+riskier than the residual risk above. **Keep the rules if Zmail ever
+exposes decryption results to a network peer; that would also be the time
+to have rPGP blind RSA decryption.**
 
 ## Risks
 

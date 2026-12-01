@@ -13,7 +13,7 @@ on its own. The weekly `git-pins` workflow watches them instead (issue
 | Crates | Fork | Follows | The fork can be dropped when | Details |
 | --- | --- | --- | --- | --- |
 | `gpui`, `gpui_platform` | [`huacnlee/zed`](https://github.com/huacnlee/zed) | [zed-industries/zed#62379](https://github.com/zed-industries/zed/pull/62379) (native window composition; closed unmerged, pinned to its last head) | Upstream GPUI (a Zed stable release, or the standalone `zed-industries/gpui` repository once it has code) contains native window composition, from #62379 or whatever replaces it. The `zed-upstream` workflow then moves both lines back to that release tag; GPUI stays a git dependency, on a Zed tag, as ADR 0003 says. | [zed.md](./zed.md), "Deviation From ADR 0003" |
-| `pgp` | [`lazzurs/rpgp`](https://github.com/lazzurs/rpgp) | [rpgp/rpgp#573](https://github.com/rpgp/rpgp/pull/573) (RustCrypto 0.14, `crypto-bigint` 0.7.6) | A crates.io `pgp` release contains #573, so `pgp` no longer pulls the `crypto-bigint` 0.5.5 of RUSTSEC-2026-0387. | [proton.md](./proton.md), "rPGP" |
+| `pgp` | [`lazzurs/rpgp`](https://github.com/lazzurs/rpgp) | [rpgp/rpgp#573](https://github.com/rpgp/rpgp/pull/573) (RustCrypto 0.14, `crypto-bigint` 0.7) | A crates.io `pgp` release contains #573, so `pgp` no longer pulls the `crypto-bigint` 0.5.5 of RUSTSEC-2026-0387. | [proton.md](./proton.md), "rPGP" |
 | `proton-srp` | [`lazzurs/proton-crypto-rs`](https://github.com/lazzurs/proton-crypto-rs) | [ProtonMail/proton-crypto-rs](https://github.com/ProtonMail/proton-crypto-rs) releases (a read-only mirror: no pull request to follow) | A crates.io `proton-srp` release depends on `crypto-bigint` 0.7.6 or later instead of 0.5. | [proton.md](./proton.md), "proton-srp" |
 
 The `[patch.crates-io]` git entries (`async-task`, `calloop`,
@@ -53,8 +53,8 @@ would not help: it matches only crates.io packages, which is the gap this
 check fills. The clone costs no GitHub API quota, and the advisories carry
 the patched and unaffected version ranges, which the script compares with
 the version in the fork's `Cargo.toml`. A fork can carry a fix that its
-version number does not show (the `pgp` fork says 0.21.0 but is not the
-0.21.0 release), so an advisory marked as affecting the pin is a prompt to
+version number does not show (the `pgp` fork says 0.21.0 but carries the
+0.21.1 fixes), so an advisory marked as affecting the pin is a prompt to
 check, not a verdict. A run costs about three GitHub API calls.
 
 Run it by hand (`gh` must be signed in; nothing is changed):
@@ -83,8 +83,10 @@ request.
   feature removed. For GPUI that is Rob's call (ADR 0006).
 - **The head of the pull request moved.** Look at the linked changes. To
   follow them, move the pin by hand (for GPUI: "To follow a new head of the
-  pull request by hand" in [zed.md](./zed.md); for `pgp`: fast-forward
-  `lazzurs/rpgp` to the new head and change the `rev`), run the workspace
+  pull request by hand" in [zed.md](./zed.md); for `pgp`: push the new
+  head to `lazzurs/rpgp` as a new branch, since a rebased head is not a
+  fast-forward, and change the `rev`; see [proton.md](./proton.md),
+  "rPGP"), run the workspace
   checks and, for `pgp`, the Proton harness. Staying put is fine while the
   pin works; the finding stays until the pin and the head agree.
 - **The pull request was merged.** Once the latest release contains it,

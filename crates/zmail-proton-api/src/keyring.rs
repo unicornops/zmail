@@ -835,4 +835,84 @@ pub(crate) mod tests {
         assert!(!keys.0[1].active && !keys.0[1].flags.is_active());
         assert!(!format!("{:?}", keys.0[0]).contains("armored"));
     }
+
+    /// An unprotected RSA key (2048-bit primary for signing, 2048-bit
+    /// subkey for encryption) made with GnuPG for these tests. Older Proton
+    /// accounts still have RSA user and address keys.
+    const RSA_KEY: &str = include_str!("testdata/keys/rsa-key.asc");
+
+    /// A binary message to the RSA key's encryption subkey: a version 3
+    /// PKESK whose RSA ciphertext decrypts to `session_key` as it stands
+    /// (no algorithm byte or checksum added), then a SEIPD packet of
+    /// random bytes.
+    fn rsa_message(key: &SignedSecretKey, session_key: &[u8]) -> Vec<u8> {
+        use pgp::{
+            crypto::rsa,
+            ser::Serialize,
+            types::{PkeskBytes, PublicParams},
+        };
+
+        let subkey = key.secret_subkeys[0].public_key();
+        let PublicParams::RSA(params) = subkey.public_params() else {
+            panic!("the fixture's subkey is RSA");
+        };
+        let Ok(PkeskBytes::Rsa { mpi }) = rsa::encrypt(&mut rand::rng(), &params.key, session_key)
+        else {
+            panic!("RSA encryption");
+        };
+        let mut pkesk = vec![3];
+        pkesk.extend_from_slice(subkey.legacy_key_id().as_ref());
+        pkesk.push(1); // RSA (Encrypt or Sign)
+        mpi.to_writer(&mut pkesk).expect("mpi");
+
+        let mut seipd = vec![1];
+        seipd.extend_from_slice(&rand::random::<[u8; 64]>());
+
+        let mut message = Vec::new();
+        for (tag, body) in [(1u8, pkesk), (18, seipd)] {
+            // New-format header with a five-octet length.
+            message.push(0xC0 | tag);
+            message.push(0xFF);
+            let len = u32::try_from(body.len()).expect("fits");
+            message.extend_from_slice(&len.to_be_bytes());
+            message.extend_from_slice(&body);
+        }
+        message
+    }
+
+    /// GHSA-v7wh-x8v3-vgrv: a PKESK whose RSA plaintext is too short for
+    /// a session key (empty, an algorithm byte alone, no checksum) is an
+    /// error, not an index-out-of-bounds panic. With `rsa` 0.10's implicit
+    /// rejection a garbled ciphertext can decrypt to any length, an empty
+    /// one included, so anyone who can send mail to an RSA key could
+    /// otherwise crash decryption.
+    #[test]
+    fn a_short_rsa_session_key_is_an_error_not_a_panic() {
+        let (key, _) = SignedSecretKey::from_string(RSA_KEY).expect("key");
+        let keys = [&key];
+
+        // The fixture and the packet layout are right: a well-formed
+        // message to the same key decrypts.
+        let mut rng = rand::rng();
+        let mut builder = MessageBuilder::from_bytes("", b"hello".to_vec())
+            .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
+        builder
+            .encrypt_to_key(&mut rng, &key.secret_subkeys[0].key.public_key())
+            .expect("encrypt");
+        let good = builder.to_vec(&mut rng).expect("message");
+        assert_eq!(
+            decrypt_bytes(&good, &keys).expect("decrypts").as_slice(),
+            b"hello"
+        );
+
+        let aes256 = u8::from(SymmetricKeyAlgorithm::AES256);
+        let short: [&[u8]; 3] = [&[], &[aes256], &[aes256, 0x01, 0x02]];
+        for session_key in short {
+            let message = rsa_message(&key, session_key);
+            let error = std::panic::catch_unwind(|| decrypt_bytes(&message, &keys))
+                .unwrap_or_else(|_| panic!("panicked on {session_key:02x?}"))
+                .expect_err("a short session key does not decrypt");
+            assert!(matches!(error, Error::Key(_)), "{error}");
+        }
+    }
 }

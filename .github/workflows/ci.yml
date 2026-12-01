@@ -186,9 +186,7 @@ jobs:
               # The pinned-stack advisories (all "unmaintained" warnings,
               # which cargo audit does not fail on) are listed in deny.toml,
               # which cargo deny enforces alongside in Policy.
-              # RUSTSEC-2023-0071: rsa (Marvin) via pgp (rPGP) has no upstream
-              # fix; zmail exposes no decryption oracle (ADR 0004, deny.toml).
-              run: cargo audit --ignore RUSTSEC-2023-0071
+              run: cargo audit
 
             - name: Workspace tests
               run: cargo test --workspace --locked
