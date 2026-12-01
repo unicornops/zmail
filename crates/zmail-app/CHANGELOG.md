@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.60.13](https://github.com/unicornops/zmail/compare/v0.60.12...v0.60.13) (2026-12-01)
+
+
+### Bug Fixes
+
+* **tui,setup:** plain refusals, Outbox sign-in and SMTP AUTH wording ([#668](https://github.com/unicornops/zmail/issues/668)) ([3a83070](https://github.com/unicornops/zmail/commit/3a83070b59118d4ae8c384f6da60922b44d72f05))
+
 ## [0.60.12](https://github.com/unicornops/zmail/compare/v0.60.11...v0.60.12) (2026-12-01)
 
 
