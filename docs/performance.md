@@ -11,6 +11,7 @@ numbers.
 | Interaction | Budget |
 |---|---|
 | Scrolling the thread list, 100k threads | 8.3 ms per frame (120 Hz) |
+| Dragging the thread list's scrollbar | 16.7 ms per frame (60 Hz, #242) |
 | Archive, flag, mark read or unread | 100 ms from the action to the visible change |
 | Opening a folder | 100 ms |
 | Opening a conversation (the next one, from the list) | 100 ms |
@@ -23,6 +24,10 @@ numbers.
 
 "Opening a folder" is the mailbox switch: choosing another folder in the
 sidebar until its list is drawn. #137 proposed 50 ms for it.
+
+Dragging the scrollbar lands every frame on rows the list has not drawn
+yet, so it has a 60 Hz budget (decided on #242, 2026-11-30); the wheel
+and the keyboard keep 120 Hz.
 
 Which budgets become hard CI gates, and with what tolerance, is still open
 (see #137). The last three rows are measured and reported, not gated.
@@ -169,7 +174,11 @@ rows from #137 are reported only, and `performance.json` marks each
 result `"gated": true` or `false`. The frames the periodic refresh lands
 in with nothing else running (#625) are gated by the worst of them, not
 the median: the same five times the frame budget, 41.7 ms
-(`"gated_on": "max"`); while a sync writes they are reported only. Which
+(`"gated_on": "max"`); while a sync writes they are reported only. So
+is the worst frame of the scroll in the middle of the Inbox with nothing
+else running (#660), in which the open conversation is marked read and
+the list reads its deep page again; the scroll while a sync writes is
+reported only. Which
 budgets should become hard gates, and at what tolerance, is still open.
 
 CI runs the 100,000 Inbox, then the 1,000,000 one with the same gate
@@ -650,7 +659,10 @@ to any table, drops every anchor the connection holds. The stamp is the
 first read of the read transaction that then finds the anchor and reads
 the page, and a read transaction sees one snapshot from its first read,
 so a sync write that lands meanwhile shows in this read's stamp or the
-next one's: a stale anchor costs a walk, never a wrong page. The tests
+next one's: a stale anchor costs a walk, never a wrong page. (Since #660
+a change moves the anchors instead of dropping them: [Keeping the list's
+anchors across a change](#keeping-the-lists-anchors-across-a-change-2026-12-01-660).)
+The tests
 compare pages read this way with the `OFFSET` query under random
 changes written from the same thread, another connection and another
 thread (`src/list_page_tests.rs`).
@@ -837,9 +849,10 @@ With `ZMAIL_PERF_GATE=5`, as in CI, all three sizes pass.
 - **Search results at a million conversations:** 183 ms median and
   725 ms p95 after the debounce, against 100 ms. Probably the short
   prefixes #250 describes at 100,000; not looked into here.
-- **The scrollbar drag** is still over budget (#242), and grows a little
-  with the mailbox: 7.1 ms at 10,000, 9.8 ms at 100,000, 12.5 ms at a
-  million.
+- **The scrollbar drag** is still over the 120 Hz budget (#242), and
+  grows a little with the mailbox: 7.1 ms at 10,000, 9.8 ms at 100,000,
+  12.5 ms at a million. Its budget is now 60 Hz (16.7 ms), which it
+  meets at every size.
 - **The first partial sync write after a local Archive** takes 0.8 s at
   100,000 and 5.8 s at a million, against 0.2 s for the next one. It is
   the Archive that does it (a single mark read or flag before it does
@@ -1074,9 +1087,10 @@ frame with no sync 112 ms).
 
 ### What is left
 
-- **The slowest frame with no sync at a million conversations** is now
-  110 ms, and it is still the refresh after the open conversation is
-  marked read, but no longer its counts: timed call by call, the refresh
+- **The slowest frame with no sync at a million conversations** (done
+  in #660, [below](#keeping-the-lists-anchors-across-a-change-2026-12-01-660))
+  is now 110 ms, and it is still the refresh after the open conversation
+  is marked read, but no longer its counts: timed call by call, the refresh
   read for 0.3 ms and then spent 91 ms reading the list's page again
   (`MessageListView::reload_rows`). Any change to the database drops the
   connection's page anchors (#242), so the page in the middle of the
@@ -1164,3 +1178,113 @@ its results 600 ms after the last keystroke rather than 150 ms, plus the
 same read (Enter skips the wait). At a million conversations every read
 of the Inbox, short prefix or not, is still over 100 ms (`budget` 176
 ms); that is the folder-scoped FTS5 read itself, not this change.
+
+## Keeping the list's anchors across a change (2026-12-01, #660)
+
+After #633 the slowest frame of a scroll at a million conversations
+with no sync was still 110 ms: the refresh after the open conversation
+is marked read. The refresh read for 0.3 ms, then the list read the page
+on screen again (`MessageListView::reload_rows`) for 91 ms. Each store
+connection keeps anchors into a list's order so that a deep page is
+found without walking the order index from the top (#242), but any
+change to the database dropped them all, so the page at row 500,000 was
+found by walking 500,000 index entries. While a sync wrote, every commit
+did the same to the next page the scroll read (120 ms at a million).
+
+### What changed
+
+An anchor is now a sort key (`latest_message_at`, `id`) and the number
+of rows before it, the rows with a greater key. A page seeks to the key
+and walks on from it. The key does not need a row of its own: when its
+conversation goes, the rows from its place on are still the rows at or
+below the key. Only the count goes stale, and a change says by how much:
+
+- Migration **0049** adds `thread_list_changes`. Triggers on `threads`
+  write one row for every conversation added, removed, moved to another
+  mailbox, re-sorted (a new latest message), or changed in what a list
+  filters on (unread, flagged, has attachments): its mailbox, latest
+  message time and marks before and after, in the transaction that made
+  the change, whichever connection or process wrote it. A conversation's
+  other changes (its preview, its count of unread messages while it
+  stays unread) write nothing. A mailbox added or removed, or its role,
+  sort order or account changed, writes a row with no conversation,
+  which drops every anchor. The table prunes itself to the last 65,536
+  changes or so (one write in 1,024 deletes the older ones).
+- When a connection's stamp (#242) shows a change, it reads the changes
+  it has not applied and moves each anchor by the conversations that
+  came into the list above it less those that left from above it. This
+  works for the lists whose rows depend only on each conversation's own
+  row: a folder, and the Unified views (each account's first mailbox
+  with the role), with or without a filter. Flagged and Reminders also
+  depend on a conversation's other copies and its reminder, so their
+  anchors still go at any change.
+- A connection drops its anchors, and the next deep page walks from the
+  top as before, when more than 20,000 changes are waiting (applying
+  them would cost more than the walk to the middle of a large mailbox)
+  or when some of them have been pruned.
+- New mail above a page moves the anchor that was at its row a few rows
+  down. The page then walks back up from that anchor (`ORDER BY … ASC`
+  from its key) when that is shorter than walking down from the anchor
+  above it.
+
+The window itself is unchanged: the page is still read again on the UI
+thread in the change's own frame, so the change and the row it moved
+show at once. Reading it off the UI thread (#635's pattern) was the
+other option; with the anchors kept it costs about a page's read
+anywhere in the list, so there is nothing left to move.
+
+Rows stay right: `src/list_page_tests.rs` compares pages read this way
+with the `OFFSET` query under random changes from this thread, another
+connection and another thread, now including commits of more changes
+than a connection applies; and pages read after a pruned change, or too
+many changes, are checked the same way.
+
+### Tests
+
+Deterministic, in SQLite VM steps:
+
+- `zmail-store/src/list_anchor_scale_tests.rs`: in an Inbox of 20,000
+  conversations (anchors every 5 rows in the store's tests), the page of
+  120 rows on screen is read, then a conversation on it is marked read,
+  flagged, a conversation above it archived, or another thread commits
+  fifty new conversations spread through the Inbox, and the page is read
+  again, in a folder and the Unified Inbox. Before: 6,016 steps at row
+  100 and 62,716 at row 19,000 in the folder (7,681 and 196,681 in the
+  Unified Inbox). After: 5,751 to 6,575 at both rows (6,657 to 7,776).
+  The same with the Unread filter, where marking a conversation above the
+  page read moves it up a row: 12,786 and 110,895 before, 10,392 and
+  10,478 after. The test requires the deep page to cost at most 1.5
+  times the one near the top.
+- `zmail-ui/src/view_tests/refresh.rs::a_change_reads_a_deep_page_again_without_walking_to_it`:
+  the window on the same Inbox, scrolled to row 2,000 or 19,000, marks
+  the open conversation read with Toggle Read. The UI thread ran 42,631
+  and 93,608 steps before, 39,761 and 39,740 after. The row must show
+  read before any task runs, and the cached page must be the rows the
+  store has there.
+
+### Numbers
+
+`performance_budgets`, release, AMD Ryzen 5 3600, `main` (d52381a7)
+against this change, three sizes back to back for each. Load average
+1.9 to 3.2 before and 1.9 to 8.0 after. Times in ms:
+
+| Measurement | Budget | 10k before | 10k after | 100k before | 100k after | 1M before | 1M after |
+|---|---|---|---|---|---|---|---|
+| Slowest scroll frame, no sync | 8.33 | 11.63 | 11.65 | 14.25 | 12.00 | 104.88 | **12.04** |
+| Slowest scroll frame, a sync writing | 8.33 | 13.29 | 13.46 | 22.96 | 13.06 | 119.84 | **23.91** |
+| Scrollbar jump, median / max | 16.67 | 4.43 / 6.24 | 4.48 / 6.25 | 7.09 / 8.37 | 7.02 / 8.80 | 11.41 / 13.11 | 11.11 / 12.38 |
+| Mark read, median | 100 | 3.20 | 3.23 | 4.09 | 5.05 | 3.75 | 3.74 |
+| Flag, median | 100 | 2.81 | 2.85 | 3.65 | 4.25 | 3.29 | 3.37 |
+| Archive, median | 100 | 4.54 | 4.20 | 4.49 | 4.88 | 4.89 | 4.93 |
+| Sync write of 1,024 messages (its own thread), median | none | 183.1 | 191.2 | 181.6 | 206.2 | 213.1 | 225.6 |
+
+The slowest frame at a million is now what it is at 10,000: drawing,
+not the store. The scrollbar drag is unchanged and inside its 60 Hz
+budget at every size. The triggers add a few per cent to a sync's
+writes (one small row for each conversation it files), on the sync's
+own thread.
+
+The worst frame of the scroll with no sync is now gated in CI, like the
+periodic refresh's, at five times the frame budget (41.7 ms), at 100,000
+and at a million. The frames while a sync writes are still reported
+only: they also draw the new mail, and CI's runners are slower.

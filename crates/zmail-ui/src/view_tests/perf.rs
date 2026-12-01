@@ -49,7 +49,8 @@
 //! - **List scroll** (budget 8.3 ms, a 120 Hz frame): one scroll-wheel
 //!   event of 64 px over the thread list (about 7,700 px/s at 120 Hz),
 //!   flicking near the top, the middle and the end of the Inbox; and a far
-//!   jump per frame, as dragging the scrollbar does.
+//!   jump per frame, as dragging the scrollbar does (budget 16.7 ms, a
+//!   60 Hz frame, #242).
 //! - **Actions** (budget 100 ms): Archive, Toggle Flag, Toggle Read and
 //!   Select Next (which opens the next conversation) dispatched as the key
 //!   bindings do, opening a folder from the sidebar (the mailbox switch),
@@ -65,7 +66,7 @@
 //!   messages (all expanded), one with a 1 MB HTML body, and one with 60
 //!   attachments; then 240 scroll-wheel frames down the 1 MB body
 //!   (budget 8.3 ms), which the reader lays out a chunk at a time.
-//! - **Scroll during sync** (reported, not gated): ten seconds of
+//! - **Scroll during sync** (budget 8.3 ms): ten seconds of
 //!   scroll-wheel frames in the middle of the Inbox, the test clock moving
 //!   a frame each so the workspace's periodic store refresh runs as in the
 //!   app, first with nothing else running, then while another thread
@@ -74,6 +75,10 @@
 //!   thread only: the test dispatcher runs background tasks on the test's
 //!   thread too, so they are run and timed apart
 //!   ([`advance_clock_split`]).
+//!   The worst frame of the scroll with nothing else running is gated
+//!   (#660): the open conversation is marked read during it, and the list
+//!   then reads its page, deep in the Inbox, again. The frames while a
+//!   sync writes are reported only.
 //! - **Periodic refresh** (budget 8.3 ms): the frames of those scrolls
 //!   that the workspace's periodic store refresh landed in, on the UI
 //!   thread, and the refresh's reads on the background thread (#625). The
@@ -118,6 +123,10 @@ use crate::{InitialView, WorkspaceView};
 
 /// A 120 Hz frame.
 const FRAME_BUDGET: Duration = Duration::from_micros(8_333);
+/// A 60 Hz frame: dragging the scrollbar (#242, decided 2026-11-30).
+/// Each drag frame lands on rows never drawn before; the wheel and the
+/// keyboard keep the 120 Hz budget.
+const DRAG_BUDGET: Duration = Duration::from_micros(16_667);
 /// From an action to the visible change.
 const ACTION_BUDGET: Duration = Duration::from_millis(100);
 /// From starting to the first painted list: #137's proposal, not agreed.
@@ -233,7 +242,8 @@ struct Group {
     title: &'static str,
     /// Whether `ZMAIL_PERF_GATE` applies, and to what: the measurements
     /// #122 set budgets for, by their median, and the periodic refresh
-    /// (#625), by its worst frame. The ones #137 added only report.
+    /// (#625) and the scroll with no sync (#660), by their worst frame.
+    /// The ones #137 added only report.
     gate: Gate,
     samples: Vec<Samples>,
 }
@@ -454,7 +464,7 @@ fn measure_list_scroll(
 
     // Dragging the scrollbar: every frame lands far from the last, so the
     // cached page of rows never covers it.
-    let mut samples = Samples::new("scroll frame, scrollbar jump", FRAME_BUDGET);
+    let mut samples = Samples::new("scroll frame, scrollbar jump", DRAG_BUDGET);
     for step in 0..100 {
         let row = (step * 7_919) % total.max(1);
         samples.time(|| jump_list_to(view, row, cx));
@@ -1293,8 +1303,12 @@ fn performance_budgets() {
     let actions = measure_actions(&view, &seeded, total, cx);
     let reader = measure_reader_open(&view, &seeded, cx);
     // Last: the sync adds mail to the Inbox.
-    let (during_sync, [idle_refreshes, syncing_refreshes]) =
+    let (mut during_sync, [idle_refreshes, syncing_refreshes]) =
         measure_scroll_during_sync(&view, &seeded, total, cx);
+    // The scroll with nothing else running, gated by its worst frame
+    // (#660): the open conversation is marked read during it, and the
+    // refresh after that reads the deep page on screen again.
+    let idle_scroll = during_sync.remove(0);
     let groups = [
         Group {
             title: "Cold start, a fresh process each: CPU and I/O time",
@@ -1315,6 +1329,11 @@ fn performance_budgets() {
             title: "Reader open (CPU time)",
             gate: Gate::Median,
             samples: reader,
+        },
+        Group {
+            title: "Scroll in the middle of the Inbox with no sync: CPU time per frame on the UI thread",
+            gate: Gate::Worst,
+            samples: vec![idle_scroll],
         },
         Group {
             title: "Scroll during sync: CPU time per frame on the UI thread",

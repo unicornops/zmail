@@ -807,7 +807,9 @@ jobs:
             # docs/performance.md: the budget runs over a seeded 100k-thread
             # mailbox. Shared runners are noisy, so the job reports the
             # numbers and fails only on a median over five times its
-            # budget (ZMAIL_PERF_GATE), a gross regression.
+            # budget (ZMAIL_PERF_GATE), a gross regression. The periodic
+            # refresh's frames and the scroll with no sync (#660) are held
+            # by their worst frame instead, at the same factor.
             - name: Run the performance budgets
               env:
                   ZMAIL_PERF_REPORT: artifacts/performance
