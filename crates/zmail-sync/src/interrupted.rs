@@ -105,7 +105,8 @@ impl SyncService {
     /// found never sent go back in the queue for the next pass, and ones
     /// the server could not be asked about are left for a later check.
     pub(crate) async fn recover_interrupted_sends(&self, account_id: Option<i64>) -> Result<usize> {
-        if !self.holds_sync_lock() {
+        // An outbox sender stands in for the servers, so none is asked.
+        if !self.holds_sync_lock() || self.inner.outbox_sender.is_some() {
             return Ok(0);
         }
         let mut settled = 0;
@@ -272,7 +273,7 @@ impl SyncService {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         io::{BufRead, BufReader, Write},
         net::TcpListener,
@@ -294,14 +295,14 @@ mod tests {
     /// An SMTP server that takes every message it is sent, waiting `delay`
     /// before it answers each message's end. It keeps the subjects of the
     /// messages it took, and counts connections.
-    struct SmtpServer {
-        port: u16,
+    pub(crate) struct SmtpServer {
+        pub(crate) port: u16,
         subjects: Arc<Mutex<Vec<String>>>,
-        connections: Arc<Mutex<usize>>,
+        pub(crate) connections: Arc<Mutex<usize>>,
     }
 
     impl SmtpServer {
-        fn start(delay: Duration) -> Self {
+        pub(crate) fn start(delay: Duration) -> Self {
             let listener = TcpListener::bind(("127.0.0.1", 0)).expect("the mock binds");
             let port = listener.local_addr().expect("the mock has a port").port();
             let subjects = Arc::new(Mutex::new(Vec::new()));
@@ -363,7 +364,7 @@ mod tests {
 
     /// A store with an SMTP account sending through `port`, its password,
     /// and one queued message: (store, secrets, account, job).
-    fn queued_message(port: u16) -> (Arc<LocalStore>, Arc<dyn SecretStore>, i64, i64) {
+    pub(crate) fn queued_message(port: u16) -> (Arc<LocalStore>, Arc<dyn SecretStore>, i64, i64) {
         let store = Arc::new(LocalStore::open_ephemeral().expect("store should open"));
         let account_id = store
             .insert_account(&NewAccount {
@@ -412,7 +413,7 @@ mod tests {
 
     /// A process that claimed the job and stopped before recording how
     /// the send went.
-    fn interrupt(store: &LocalStore, job_id: i64) {
+    pub(crate) fn interrupt(store: &LocalStore, job_id: i64) {
         let claimed = store
             .claim_due_outbox_job(None)
             .expect("the claim runs")
@@ -420,11 +421,11 @@ mod tests {
         assert_eq!(claimed.job_id, job_id);
     }
 
-    fn job(store: &LocalStore) -> OutboxJobSummary {
+    pub(crate) fn job(store: &LocalStore) -> OutboxJobSummary {
         store.list_outbox_jobs(None).expect("the outbox")[0].clone()
     }
 
-    fn runtime() -> tokio::runtime::Runtime {
+    pub(crate) fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()

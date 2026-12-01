@@ -60,6 +60,7 @@ mod reminders;
 mod search;
 mod send_checks;
 mod send_later;
+mod sends;
 mod settings;
 mod silent_failures;
 mod snooze;
@@ -97,6 +98,9 @@ struct Harness {
     home_inbox_id: Option<i64>,
     /// Home's Inbox threads, newest first.
     home_threads: Vec<i64>,
+    /// What the sync service's outbox passes would have sent: it sends
+    /// nothing.
+    sends: Arc<sends::NeverSends>,
     _runtime: tokio::runtime::Runtime,
 }
 
@@ -337,6 +341,7 @@ fn harness_on(store: Arc<LocalStore>) -> Harness {
         home_account_id: None,
         home_inbox_id: None,
         home_threads: Vec::new(),
+        sends: Arc::default(),
         _runtime: runtime,
     }
 }
@@ -391,11 +396,13 @@ fn open_harness_window(
     let store = harness.store.clone();
     let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::default());
     // As the app builds it: syncing only while it holds the store's sync
-    // lock, which it does unless `prepare` took it (ADR 0007).
-    let sync_service = SyncService::with_sync_lock(
+    // lock, which it does unless `prepare` took it (ADR 0007). Its outbox
+    // passes never send (`sends.rs`).
+    let sync_service = SyncService::with_outbox_sender(
         harness._runtime.handle().clone(),
         store.clone(),
         secrets.clone(),
+        harness.sends.clone(),
     )
     .expect("the sync service starts");
     let bootstrap = test_bootstrap();
@@ -2366,8 +2373,8 @@ fn a_failing_account_offers_fix(cx: &mut TestAppContext) {
 }
 
 /// Queues a one-line draft from the first account and returns the job.
-/// The job is due an hour from now, so the harness's sync service never
-/// claims it: the test decides when it is sent.
+/// The job is due an hour from now, so no outbox pass even finds it due:
+/// the test decides when it is sent.
 fn queue_test_message(store: &LocalStore, subject: &str) -> i64 {
     let account_id = store.list_accounts().expect("accounts")[0].id;
     let identity = store.list_identities(account_id).expect("identities")[0].id;
@@ -2466,6 +2473,15 @@ fn the_outbox_row_counts_waiting_mail_and_retries_failures(cx: &mut TestAppConte
         cx.read_entity(&view, |view, _| view.status_message.clone()),
         Some("1 message queued for another send attempt.".to_owned())
     );
+    let state = harness
+        .store
+        .list_outbox_jobs(None)
+        .expect("the jobs load")
+        .into_iter()
+        .find(|listed| listed.id == job)
+        .map(|listed| listed.state);
+    assert_eq!(state, Some(zmail_core::OutboxJobState::Queued));
+    harness.sends.wait_for_send(job);
 }
 
 #[gpui::test]
@@ -2496,11 +2512,11 @@ fn an_interrupted_send_is_retried_from_its_row_only(cx: &mut TestAppContext) {
     );
     assert_eq!(state(), zmail_core::OutboxJobState::Failed);
 
-    // Its own row retries it (the demo account's send then fails again,
-    // on a schedule).
+    // Its own row retries it.
     click_on(format!("outbox-row-{job}-retry"), cx);
     cx.run_until_parked();
-    assert_ne!(state(), zmail_core::OutboxJobState::Failed);
+    assert_eq!(state(), zmail_core::OutboxJobState::Queued);
+    harness.sends.wait_for_send(job);
     assert_eq!(
         cx.read_entity(&view, |view, _| view.status_message.clone()),
         Some("Message queued for another send attempt.".to_owned())
@@ -2573,7 +2589,8 @@ fn a_changed_recipient_key_offers_to_trust_exactly_the_new_key(cx: &mut TestAppC
         .find(|summary| summary.id == job)
         .expect("the job is kept")
         .state;
-    assert_ne!(state, zmail_core::OutboxJobState::Failed, "sent again");
+    assert_eq!(state, zmail_core::OutboxJobState::Queued, "sent again");
+    harness.sends.wait_for_send(job);
 }
 
 #[gpui::test]
@@ -2655,11 +2672,12 @@ fn the_keys_saved_for_a_recipient_can_be_forgotten_from_the_outbox(cx: &mut Test
         cx.read_entity(&view, |view, _| view.status_message.clone()),
         Some("Saved keys forgotten. Sending the message again.".to_owned())
     );
-    assert_ne!(
+    assert_eq!(
         state(changed),
-        zmail_core::OutboxJobState::Failed,
+        zmail_core::OutboxJobState::Queued,
         "sent again"
     );
+    harness.sends.wait_for_send(changed);
 
     // A recipient with no key to encrypt to: its own dialog.
     save_keys();
@@ -2688,11 +2706,12 @@ fn the_keys_saved_for_a_recipient_can_be_forgotten_from_the_outbox(cx: &mut Test
     click_on("saved-keys-send-again".to_owned(), cx);
     cx.run_until_parked();
     assert_eq!(saved(), (1, 1));
-    assert_ne!(
+    assert_eq!(
         state(missing),
-        zmail_core::OutboxJobState::Failed,
+        zmail_core::OutboxJobState::Queued,
         "sent again"
     );
+    harness.sends.wait_for_send(missing);
 
     let again = queue_test_message(&harness.store, "No key again");
     harness
@@ -2708,11 +2727,12 @@ fn the_keys_saved_for_a_recipient_can_be_forgotten_from_the_outbox(cx: &mut Test
     click_on("saved-keys-forget".to_owned(), cx);
     cx.run_until_parked();
     assert_eq!(saved(), (0, 0));
-    assert_ne!(
+    assert_eq!(
         state(again),
-        zmail_core::OutboxJobState::Failed,
+        zmail_core::OutboxJobState::Queued,
         "sent again"
     );
+    harness.sends.wait_for_send(again);
 }
 
 #[gpui::test]

@@ -675,7 +675,8 @@ fn drafts_and_the_outbox_reuse_the_message_row(cx: &mut TestAppContext) {
         .into_iter()
         .find(|listed| listed.id == job)
         .map(|listed| listed.state);
-    assert_ne!(state, Some(OutboxJobState::Failed), "the job is requeued");
+    assert_eq!(state, Some(OutboxJobState::Queued), "the job is requeued");
+    harness.sends.wait_for_send(job);
 }
 
 #[gpui::test]

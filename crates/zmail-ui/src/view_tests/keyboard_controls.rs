@@ -531,11 +531,12 @@ fn outbox_retry_now_works_from_the_keyboard(cx: &mut TestAppContext) {
         cx,
     );
     press("enter", cx);
-    assert_ne!(
+    assert_eq!(
         job_state(&harness, job),
-        OutboxJobState::Failed,
+        OutboxJobState::Queued,
         "Enter retried it"
     );
+    harness.sends.wait_for_send(job);
 }
 
 #[gpui::test]

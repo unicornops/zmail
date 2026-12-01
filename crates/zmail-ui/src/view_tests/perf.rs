@@ -1148,10 +1148,15 @@ fn cold_start_child() {
     let started = Instant::now();
     let store = Arc::new(unlock(&dir));
     let unlocked = started.elapsed();
-    // What the app's `on_unlocked` does, then the window.
-    let sync_service =
-        SyncService::with_sync_lock(runtime.handle().clone(), store.clone(), secrets.clone())
-            .expect("the sync service starts");
+    // What the app's `on_unlocked` does, then the window; its outbox
+    // passes never send, as in every view test.
+    let sync_service = SyncService::with_outbox_sender(
+        runtime.handle().clone(),
+        store.clone(),
+        secrets.clone(),
+        Arc::new(super::sends::NeverSends::default()),
+    )
+    .expect("the sync service starts");
     let saved_keymap = store.ui_preferences().expect("the preferences load").keymap;
     let notifier = app.update(|cx| {
         crate::keymap::load_user_keymap(&store, cx);

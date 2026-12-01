@@ -134,6 +134,7 @@ fn send_later_schedules_the_draft_and_says_zmail_must_be_open(cx: &mut TestAppCo
         0
     );
     assert_eq!(jobs(&harness)[0].attempt_count, 0);
+    assert!(harness.sends.would_have_sent().is_empty());
 
     // Undo takes it back to a draft, in its window.
     click_toast_undo(&view, main);

@@ -7,6 +7,7 @@ mod backoff;
 mod identities;
 mod imap_watch;
 mod interrupted;
+mod outbox_sender;
 mod proton;
 mod snooze;
 #[cfg(feature = "proton")]
@@ -27,6 +28,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use backoff::Backoff;
 use interrupted::InterruptedSend;
+pub use outbox_sender::OutboxSender;
 use proton::Credentials;
 use tokio::{
     runtime::{Builder, Handle},
@@ -252,6 +254,10 @@ struct SyncServiceInner {
     /// What the frontend started while another process synced, started
     /// when this service takes the sync lock over.
     deferred: Mutex<Deferred>,
+    /// What takes over every outbox pass, for a service built with
+    /// [`SyncService::with_outbox_sender`]; `None` sends through the
+    /// accounts' servers.
+    outbox_sender: Option<Arc<dyn OutboxSender>>,
 }
 
 /// Background work a frontend started while another process held the sync
@@ -303,7 +309,7 @@ impl SyncService {
     /// command-line tools use it. Frontends that sync in the background use
     /// [`SyncService::with_sync_lock`].
     pub fn new(handle: Handle, store: Arc<LocalStore>, secrets: Arc<dyn SecretStore>) -> Self {
-        let service = Self::build(handle, store, secrets, true);
+        let service = Self::build(handle, store, secrets, true, None);
         service.start_outbox_supervisor();
         service
     }
@@ -337,8 +343,30 @@ impl SyncService {
         store: Arc<LocalStore>,
         secrets: Arc<dyn SecretStore>,
     ) -> Result<Self> {
+        Self::locking(handle, store, secrets, None)
+    }
+
+    /// Like [`SyncService::with_sync_lock`], with every outbox pass handed
+    /// to `sender` instead of the accounts' servers (see [`OutboxSender`]):
+    /// for a frontend's tests, which must not send. It is in place before
+    /// the first pass, so no pass of this service ever sends.
+    pub fn with_outbox_sender(
+        handle: Handle,
+        store: Arc<LocalStore>,
+        secrets: Arc<dyn SecretStore>,
+        sender: Arc<dyn OutboxSender>,
+    ) -> Result<Self> {
+        Self::locking(handle, store, secrets, Some(sender))
+    }
+
+    fn locking(
+        handle: Handle,
+        store: Arc<LocalStore>,
+        secrets: Arc<dyn SecretStore>,
+        outbox_sender: Option<Arc<dyn OutboxSender>>,
+    ) -> Result<Self> {
         let lock = store.try_sync_lock()?;
-        let service = Self::build(handle, store, secrets, lock.is_some());
+        let service = Self::build(handle, store, secrets, lock.is_some(), outbox_sender);
         if let Some(lock) = lock {
             *service
                 .inner
@@ -367,7 +395,7 @@ impl SyncService {
         secrets: Arc<dyn SecretStore>,
     ) -> Result<Self> {
         let lock = store.try_sync_lock()?;
-        let service = Self::build(handle, store, secrets, lock.is_some());
+        let service = Self::build(handle, store, secrets, lock.is_some(), None);
         if let Some(lock) = lock {
             *service
                 .inner
@@ -384,6 +412,7 @@ impl SyncService {
         store: Arc<LocalStore>,
         secrets: Arc<dyn SecretStore>,
         syncs: bool,
+        outbox_sender: Option<Arc<dyn OutboxSender>>,
     ) -> Self {
         Self {
             inner: Arc::new(SyncServiceInner {
@@ -416,6 +445,7 @@ impl SyncService {
                 syncs: AtomicBool::new(syncs),
                 sync_lock: Mutex::new(None),
                 deferred: Mutex::new(Deferred::default()),
+                outbox_sender,
             }),
         }
     }
@@ -1772,6 +1802,9 @@ impl SyncService {
     }
 
     async fn process_due_outbox_jobs(&self, account_id: Option<i64>) -> Result<usize> {
+        if let Some(sender) = &self.inner.outbox_sender {
+            return sender.send_due(&self.inner.store, account_id);
+        }
         let mut processed = 0;
 
         loop {

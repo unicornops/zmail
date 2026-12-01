@@ -785,6 +785,7 @@ fn undo_send_holds_the_message_and_reopens_its_window(cx: &mut TestAppContext) {
         ["kai@example.test"]
     );
     assert_eq!(super::toasts(&view, main), ["Sending undone"]);
+    assert!(harness.sends.would_have_sent().is_empty(), "nothing went");
 }
 
 #[gpui::test]
@@ -1088,6 +1089,9 @@ fn with_undo_send_off_the_message_goes_at_once(cx: &mut TestAppContext) {
         main.read_entity(&view, |view, _| view.status_message.clone()),
         Some("Message queued for sending.".to_owned())
     );
+    // Send's own pass would send it now.
+    let job = outbox(&harness)[0];
+    harness.sends.wait_for_send(job);
 }
 
 /// Gives the account an alias and replaces its mail with one message to
