@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.62.0](https://github.com/unicornops/zmail/compare/v0.61.0...v0.62.0) (2026-12-01)
+
+
+### Features
+
+* **cli:** pretty --json on a terminal, and more fields ([#676](https://github.com/unicornops/zmail/issues/676)) ([92b920d](https://github.com/unicornops/zmail/commit/92b920d7c366fbbc9d7ed36e6f298337cd48639a))
+
 ## [0.61.0](https://github.com/unicornops/zmail/compare/v0.60.13...v0.61.0) (2026-12-01)
 
 
