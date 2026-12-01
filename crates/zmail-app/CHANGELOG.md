@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.62.2](https://github.com/unicornops/zmail/compare/v0.62.1...v0.62.2) (2026-12-01)
+
+
+### Bug Fixes
+
+* **proton:** decrypt mail whose RSA ciphertext is shorter than the modulus ([#692](https://github.com/unicornops/zmail/issues/692)) ([fd8ee06](https://github.com/unicornops/zmail/commit/fd8ee06fe86dfcdf1f4bac59bc36e4f0f980ca6a))
+
 ## [0.62.1](https://github.com/unicornops/zmail/compare/v0.62.0...v0.62.1) (2026-12-01)
 
 
