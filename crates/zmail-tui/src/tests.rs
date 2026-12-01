@@ -32,6 +32,7 @@ mod accounts;
 mod attachments;
 mod compose;
 mod keymap;
+mod mailto;
 mod palette;
 mod privacy;
 mod screenshot;
