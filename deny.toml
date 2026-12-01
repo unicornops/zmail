@@ -72,9 +72,10 @@ unknown-registry = "deny"
 # workflow reports on the forks' upstreams (docs/upstream/git-pins.md).
 allow-git = [
     # rPGP fork at the head of rpgp/rpgp#573 (RustCrypto 0.14 stack,
-    # crypto-bigint 0.7), pinned by `rev` in Cargo.toml, so that pgp no
-    # longer pulls the crypto-bigint 0.5.5 of RUSTSEC-2026-0387. Drop it when
-    # a crates.io pgp release contains #573 (docs/upstream/proton.md).
+    # crypto-bigint 0.7) plus one fix of Zmail's own, pinned by `rev` in
+    # Cargo.toml, so that pgp no longer pulls the crypto-bigint 0.5.5 of
+    # RUSTSEC-2026-0387. Drop it when a crates.io pgp release contains #573
+    # and that fix (docs/upstream/proton.md).
     "https://github.com/lazzurs/rpgp",
     # proton-srp 0.8.4 from a fork (branch `zmail/crypto-bigint-0.7`, pinned
     # by `rev` in Cargo.toml) ported to crypto-bigint 0.7.6, because the

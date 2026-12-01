@@ -15,6 +15,10 @@
 #                    names the pin. RustSec advisories are looked up for all.
 #   upstream         owner/repo the fork comes from.
 #   pull_request     upstream pull request number the fork follows (optional).
+#   pull_request_head  when the fork carries fixes of its own on top of the
+#                    pull request, the head commit they sit on (optional):
+#                    the check compares the pull request's head with it
+#                    instead of with the pinned commit.
 #   releases         "github": the latest GitHub release of `upstream`;
 #                    "crates.io": the newest crates.io release of crates[0].
 #   release_tag      upstream's git tag for a crates.io version, with
@@ -37,10 +41,11 @@ drop_when = "Upstream GPUI (a Zed stable release, or the standalone zed-industri
 crates = ["pgp"]
 upstream = "rpgp/rpgp"
 pull_request = 573
+pull_request_head = "5bac6ac4c0edd18fd34cd43c47715deb20ff43f2"
 releases = "crates.io"
 release_tag = "v{version}"
 docs = "docs/upstream/proton.md"
-drop_when = "A crates.io pgp release contains rpgp/rpgp#573, so pgp no longer pulls the crypto-bigint 0.5.5 of RUSTSEC-2026-0387."
+drop_when = "A crates.io pgp release contains rpgp/rpgp#573, so pgp no longer pulls the crypto-bigint 0.5.5 of RUSTSEC-2026-0387, and decrypts an RSA ciphertext shorter than the modulus (the fork's own fix)."
 
 [[pin]]
 crates = ["proton-srp"]

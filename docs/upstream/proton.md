@@ -50,12 +50,23 @@ advisories for `pgp` and `proton-srp`.
 
 `pgp` is a git dependency on
 [lazzurs/rpgp](https://github.com/lazzurs/rpgp) at
-`5bac6ac4c0edd18fd34cd43c47715deb20ff43f2` (branch
-`zmail-pin-5bac6ac`), the head of upstream pull request
+`a4146b4430c1bc678dceb5a2061b53af458df153` (branch
+`zmail-pin-a4146b4`): `5bac6ac`, the head of upstream pull request
 [rpgp/rpgp#573](https://github.com/rpgp/rpgp/pull/573) "Adopt
-RustCrypto new releases" when it was pinned (the weekly `git-pins` report
-says if the head moves on). The fork holds that commit unchanged; Zmail
-carries no patches of its own.
+RustCrypto new releases" when it was pinned, plus one fix of Zmail's own
+(the weekly `git-pins` report says if the head moves on from `5bac6ac`,
+which `pull_request_head` in `git-pins.toml` names).
+
+The fix, `fix(rsa): decrypt a ciphertext shorter than the modulus`: an
+OpenPGP MPI drops leading zero octets, so about one RSA ciphertext in 256
+reaches the decryptor shorter than the modulus. `rsa` 0.10.0 refuses any
+ciphertext that is not exactly the modulus's length (RFC 8017, section
+7.2.2, step 1; 0.10.0-rc.19 did not), so #573's head fails to decrypt
+those messages ("missing key"). The fix pads the ciphertext back out, as
+rPGP already does for short RSA signatures. It is not upstream yet: when
+#573 moves on, carry the commit onto the new head (or drop it once
+upstream has an equivalent) and keep `zmail-proton-api`'s
+`an_rsa_ciphertext_shorter_than_the_modulus_decrypts` passing.
 
 Each pin gets its own branch on the fork, and older branches stay, so the
 commit every released Zmail was built from can still be fetched. #573's
@@ -66,7 +77,8 @@ branch named after the commit; don't force-push an existing branch.
 | Branch | Commit | Based on |
 | --- | --- | --- |
 | `zmail/rustcrypto-0.14` | `696fe2f437e4` | `136e5c8` (just after `pgp` 0.21.0) |
-| `zmail-pin-5bac6ac` (current) | `5bac6ac4c0ed` | `7f9b04a` (`pgp` 0.21.1 without its release commit) |
+| `zmail-pin-5bac6ac` | `5bac6ac4c0ed` | `7f9b04a` (`pgp` 0.21.1 without its release commit) |
+| `zmail-pin-a4146b4` (current) | `a4146b4430c1` | `5bac6ac` plus the short RSA ciphertext fix |
 
 Why: `pgp` 0.21.1, the newest release, depends on `crypto-bigint` 0.5.5
 (through `cx448` and the `elliptic-curve` 0.13 curves); upstream ignores
@@ -86,7 +98,8 @@ and CI no longer ignore that advisory. rPGP enables `rsa` without its
 Zmail hands rPGP (and the proton-srp fork below) a `rand` 0.10 RNG;
 the workspace `rand` is 0.10 throughout.
 
-To move back once a `pgp` release on crates.io contains #573:
+To move back once a `pgp` release on crates.io contains #573 and decrypts
+a short RSA ciphertext (the fix above, or upstream's own):
 
 1. Set `pgp = { version = "<release>", default-features = false }` in
    the root `Cargo.toml` and run `cargo update -p pgp`.
@@ -209,3 +222,9 @@ Things that need extra attention on every bump:
   (medium: `Message::verify` accepted signatures that are not over a
   document), and `rsa` 0.10.0 in place of 0.10.0-rc.19. `zmail-proton-api`
   has a regression test for GHSA-v7wh with an RSA key.
+- **December 1, 2026:** `pgp` moved to `a4146b4` (branch
+  `zmail-pin-a4146b4`), `5bac6ac` plus a fix of Zmail's own: since
+  `rsa` 0.10.0 (above), about one message in 256 encrypted to an RSA key
+  failed to decrypt with "missing key", whenever its RSA ciphertext began
+  with a zero octet. Found by the flaky positive control in
+  `a_short_rsa_session_key_is_an_error_not_a_panic`.

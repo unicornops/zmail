@@ -456,6 +456,7 @@ pub(crate) mod tests {
     //!   `user-key-password.asc`.
 
     use super::*;
+    use rand::{SeedableRng as _, rngs::StdRng};
 
     pub(crate) const USER_KEY_SALTED: &str = include_str!("testdata/keys/user-key-salted.asc");
     pub(crate) const USER_KEY_PASSWORD: &str = include_str!("testdata/keys/user-key-password.asc");
@@ -841,23 +842,61 @@ pub(crate) mod tests {
     /// accounts still have RSA user and address keys.
     const RSA_KEY: &str = include_str!("testdata/keys/rsa-key.asc");
 
+    /// A seeded CSPRNG for the RSA tests. What a message to the RSA key
+    /// looks like (its session key, its PKCS#1 padding and so its RSA
+    /// ciphertext) depends on the RNG, and about one RSA ciphertext in 256
+    /// is shorter than the modulus, which decryption once failed on: with
+    /// `rand::rng()` the tests passed or failed by chance.
+    fn seeded(seed: u64) -> StdRng {
+        StdRng::seed_from_u64(seed)
+    }
+
+    /// `plaintext` encrypted to the RSA key's encryption subkey, as rPGP
+    /// writes a message, with `rng` for everything random in it.
+    fn rsa_encrypted(key: &SignedSecretKey, plaintext: &[u8], rng: &mut StdRng) -> Vec<u8> {
+        let mut builder = MessageBuilder::from_bytes("", plaintext.to_vec())
+            .seipd_v1(&mut *rng, SymmetricKeyAlgorithm::AES256);
+        builder
+            .encrypt_to_key(&mut *rng, &key.secret_subkeys[0].key.public_key())
+            .expect("encrypt");
+        builder.to_vec(rng).expect("message")
+    }
+
+    /// The length in octets of the RSA ciphertext in `message`'s first
+    /// PKESK, as the MPI carries it (without leading zero octets).
+    fn rsa_ciphertext_len(message: &[u8]) -> usize {
+        use pgp::{composed::Esk, types::PkeskBytes};
+
+        let Message::Encrypted { esk, .. } = Message::from_bytes(message).expect("a message")
+        else {
+            panic!("an encrypted message");
+        };
+        let Some(Esk::PublicKeyEncryptedSessionKey(pkesk)) = esk.first() else {
+            panic!("a PKESK");
+        };
+        let Ok(PkeskBytes::Rsa { mpi }) = pkesk.values() else {
+            panic!("an RSA PKESK");
+        };
+        mpi.len()
+    }
+
     /// A binary message to the RSA key's encryption subkey: a version 3
     /// PKESK whose RSA ciphertext decrypts to `session_key` as it stands
     /// (no algorithm byte or checksum added), then a SEIPD packet of
-    /// random bytes.
-    fn rsa_message(key: &SignedSecretKey, session_key: &[u8]) -> Vec<u8> {
+    /// random bytes, all from `rng`.
+    fn rsa_message(key: &SignedSecretKey, session_key: &[u8], rng: &mut StdRng) -> Vec<u8> {
         use pgp::{
             crypto::rsa,
             ser::Serialize,
             types::{PkeskBytes, PublicParams},
         };
+        use rand::RngExt as _;
 
         let subkey = key.secret_subkeys[0].public_key();
         let PublicParams::RSA(params) = subkey.public_params() else {
             panic!("the fixture's subkey is RSA");
         };
-        let Ok(PkeskBytes::Rsa { mpi }) = rsa::encrypt(&mut rand::rng(), &params.key, session_key)
-        else {
+        let Ok(PkeskBytes::Rsa { mpi }) = rsa::encrypt(&mut *rng, &params.key, session_key) else {
             panic!("RSA encryption");
         };
         let mut pkesk = vec![3];
@@ -866,7 +905,7 @@ pub(crate) mod tests {
         mpi.to_writer(&mut pkesk).expect("mpi");
 
         let mut seipd = vec![1];
-        seipd.extend_from_slice(&rand::random::<[u8; 64]>());
+        seipd.extend_from_slice(&rng.random::<[u8; 64]>());
 
         let mut message = Vec::new();
         for (tag, body) in [(1u8, pkesk), (18, seipd)] {
@@ -893,13 +932,7 @@ pub(crate) mod tests {
 
         // The fixture and the packet layout are right: a well-formed
         // message to the same key decrypts.
-        let mut rng = rand::rng();
-        let mut builder = MessageBuilder::from_bytes("", b"hello".to_vec())
-            .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
-        builder
-            .encrypt_to_key(&mut rng, &key.secret_subkeys[0].key.public_key())
-            .expect("encrypt");
-        let good = builder.to_vec(&mut rng).expect("message");
+        let good = rsa_encrypted(&key, b"hello", &mut seeded(0));
         assert_eq!(
             decrypt_bytes(&good, &keys).expect("decrypts").as_slice(),
             b"hello"
@@ -907,12 +940,47 @@ pub(crate) mod tests {
 
         let aes256 = u8::from(SymmetricKeyAlgorithm::AES256);
         let short: [&[u8]; 3] = [&[], &[aes256], &[aes256, 0x01, 0x02]];
-        for session_key in short {
-            let message = rsa_message(&key, session_key);
+        for (seed, session_key) in (1..).zip(short) {
+            let message = rsa_message(&key, session_key, &mut seeded(seed));
             let error = std::panic::catch_unwind(|| decrypt_bytes(&message, &keys))
                 .unwrap_or_else(|_| panic!("panicked on {session_key:02x?}"))
                 .expect_err("a short session key does not decrypt");
             assert!(matches!(error, Error::Key(_)), "{error}");
+        }
+    }
+
+    /// An RSA ciphertext is a number below the modulus, written as an MPI,
+    /// which leaves out leading zero octets: about one in 256 starts with
+    /// one and so reaches the decryptor shorter than the modulus. Such a
+    /// message decrypts like any other. `rsa` 0.10.0 refuses a ciphertext
+    /// that is not exactly the modulus's length, so until the `pgp` fork
+    /// padded it back out these messages failed with "missing key"
+    /// (docs/upstream/proton.md, "rPGP").
+    #[test]
+    fn an_rsa_ciphertext_shorter_than_the_modulus_decrypts() {
+        // The fixture's encryption subkey is 2048-bit.
+        const MODULUS_OCTETS: usize = 256;
+        let (key, _) = SignedSecretKey::from_string(RSA_KEY).expect("key");
+
+        // The first seeds that give a full-length ciphertext and a short
+        // one: the same for every run, found in a few hundred tries.
+        let message = |seed| rsa_encrypted(&key, b"hello", &mut seeded(seed));
+        let full = (0..4_096)
+            .find(|&seed| rsa_ciphertext_len(&message(seed)) == MODULUS_OCTETS)
+            .expect("a seed with a full-length ciphertext");
+        let short = (0..4_096)
+            .find(|&seed| rsa_ciphertext_len(&message(seed)) < MODULUS_OCTETS)
+            .expect("a seed with a short ciphertext");
+
+        for seed in [full, short] {
+            let message = message(seed);
+            let decrypted = decrypt_bytes(&message, &[&key]).unwrap_or_else(|error| {
+                panic!(
+                    "seed {seed}, a {}-octet RSA ciphertext: {error}",
+                    rsa_ciphertext_len(&message)
+                )
+            });
+            assert_eq!(decrypted.as_slice(), b"hello", "seed {seed}");
         }
     }
 }

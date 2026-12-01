@@ -132,6 +132,23 @@ expect_not_in current md "RUSTSEC-2099"
 cmp -s <(sed '1,/^$/d' "${WORK}/current.md") "${WORK}/current.body" \
   || fail "current: the printed body differs from the body file"
 
+# A pin with fixes of its own on the pull request's head: the head is
+# where the fixes sit, so there is nothing to act on.
+NINE="$(printf '9%.0s' {1..40})"
+run patched current Cargo-patched.toml git-pins-patched.toml --dry-run
+expect_status patched 0
+expect_output patched findings 0
+expect_in patched md "| Pinned | [\`999999999999\`](https://github.com/lazzurs/rpgp/commit/${NINE}) on [\`lazzurs/rpgp\`](https://github.com/lazzurs/rpgp) (pgp 0.21.0) |"
+expect_in patched md "the commit the pin's own fixes sit on ([fixes](https://github.com/lazzurs/rpgp/compare/${B}...${NINE}))"
+
+# The same pin when the head it sits on is not the pull request's: the
+# head moved on from the fixes, not from the pinned commit.
+run patched-moved current Cargo-patched.toml git-pins-patched-moved.toml --dry-run
+expect_status patched-moved 0
+expect_output patched-moved findings 1
+EIGHT="$(printf '8%.0s' {1..40})"
+expect_in patched-moved md "the pin is [\`999999999999\`](https://github.com/lazzurs/rpgp/commit/${NINE}), on [\`888888888888\`](https://github.com/baloo/rpgp/commit/${EIGHT}) ([changes](https://github.com/baloo/rpgp/compare/${EIGHT}...${B}))"
+
 # Upstream moved: one finding per change.
 run moved moved Cargo.toml git-pins.toml
 expect_status moved 0

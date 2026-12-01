@@ -250,6 +250,13 @@ def load_pins(manifest_path, git_dependencies, cargo_toml):
             raise CheckError(f"releases must be \"github\" or \"crates.io\" in {where}: {entry['releases']}")
         if "pull_request" in entry and not isinstance(entry["pull_request"], int):
             raise CheckError(f"pull_request must be a number in {where}: {entry['pull_request']!r}")
+        if "pull_request_head" in entry and (
+            "pull_request" not in entry or not re.fullmatch(r"[0-9a-f]{40}", str(entry["pull_request_head"]))
+        ):
+            raise CheckError(
+                f"pull_request_head must be a full commit id, with a pull_request, in {where}: "
+                f"{entry['pull_request_head']!r}"
+            )
         if "release_tag" in entry and "{version}" not in str(entry["release_tag"]):
             raise CheckError(f"release_tag must contain {{version}} in {where}: {entry['release_tag']!r}")
         for crate in crates:
@@ -467,18 +474,26 @@ def report_pin(pin, git_dependencies, upstream):
         else:
             state = "open"
         rows.append(("Tracks", f"{pr_link} \"{pr.get('title', '')}\": {state}"))
-        moved = head != commit
-        rows.append(
-            (
-                "Pull request head",
-                f"{head_link} (`{head_repo}:{pr['head'].get('ref', '?')}`): "
-                + ("moved since the pin" if moved else "the pinned commit"),
-            )
-        )
+        # A pin that carries fixes of its own sits on a pull request head
+        # it is not equal to: follow that head instead.
+        followed = pin.get("pull_request_head", commit)
+        followed_link = f"[`{short(followed)}`]({GITHUB}/{head_repo}/commit/{followed})"
+        moved = head != followed
         if moved:
+            where_now = "moved since the pin"
+        elif followed == commit:
+            where_now = "the pinned commit"
+        else:
+            where_now = (
+                f"the commit the pin's own fixes sit on "
+                f"([fixes]({GITHUB}/{fork}/compare/{followed}...{commit}))"
+            )
+        rows.append(("Pull request head", f"{head_link} (`{head_repo}:{pr['head'].get('ref', '?')}`): {where_now}"))
+        if moved:
+            on = "" if followed == commit else f", on {followed_link}"
             findings.append(
-                f"the head of {pr_link} moved to {head_link}; the pin is {pin_link} "
-                f"([changes]({GITHUB}/{head_repo}/compare/{commit}...{head})). "
+                f"the head of {pr_link} moved to {head_link}; the pin is {pin_link}{on} "
+                f"([changes]({GITHUB}/{head_repo}/compare/{followed}...{head})). "
                 f"Follow it by hand if the new commits are wanted (`{docs}`)."
             )
     else:

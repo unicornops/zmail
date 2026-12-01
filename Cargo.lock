@@ -5542,7 +5542,7 @@ dependencies = [
 [[package]]
 name = "pgp"
 version = "0.21.0"
-source = "git+https://github.com/lazzurs/rpgp?rev=5bac6ac4c0edd18fd34cd43c47715deb20ff43f2#5bac6ac4c0edd18fd34cd43c47715deb20ff43f2"
+source = "git+https://github.com/lazzurs/rpgp?rev=a4146b4430c1bc678dceb5a2061b53af458df153#a4146b4430c1bc678dceb5a2061b53af458df153"
 dependencies = [
  "aead 0.6.1",
  "aes 0.9.3",
