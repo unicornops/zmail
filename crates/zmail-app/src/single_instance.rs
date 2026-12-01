@@ -532,6 +532,17 @@ mod tests {
     }
 
     #[test]
+    fn a_second_launch_with_no_link_asks_the_first_to_come_forward() {
+        let app = running();
+        let _listener = app.listen().expect("it listens").expect("first instance");
+        assert_eq!(app.send_raw(b"focus\n"), ACCEPTED);
+        assert!(app.received().is_empty(), "no link was opened");
+        // Anything else that isn't a link is still refused.
+        assert_eq!(app.send_raw(b"focus please\n"), REFUSED);
+        assert_eq!(app.send_raw(b"FOCUS\n"), REFUSED);
+    }
+
+    #[test]
     fn the_endpoint_follows_the_data_directory() {
         let one = data_dir();
         let two = data_dir();
