@@ -2427,6 +2427,9 @@ mod tests {
         }
     }
 
+    /// `--json` into a pipe or a file: compact, one line.
+    const JSON: output::Format = output::Format::Json(output::json::Layout::Compact);
+
     /// What a command printed with `--json`, read as a script reads it:
     /// one JSON document on one line, with nothing in it a terminal acts
     /// on (every control character is a `\u` escape).
@@ -2469,7 +2472,7 @@ mod tests {
             job_id,
             op_id,
         } = hostile_store_with_queues();
-        let json = output::Format::Json;
+        let json = JSON;
 
         let accounts = json_printed(printed(|out| list_accounts_in(&store, json, out)));
         let account = &accounts.as_array().expect("a list")[0];
@@ -2479,6 +2482,7 @@ mod tests {
                 "display_name",
                 "endpoint",
                 "id",
+                "identities",
                 "identity_count",
                 "protocol",
                 "sync",
@@ -2491,6 +2495,18 @@ mod tests {
         assert_eq!(account["endpoint"], "imaps://mail.example.test:993");
         assert_eq!(account["username"], format!("user{HOSTILE}@example.test"));
         assert_eq!(account["identity_count"], 1);
+        // The ids `compose ACCOUNT IDENTITY` takes.
+        let identity_id = store.list_identities(account_id).expect("identities")[0].id;
+        assert_eq!(
+            account["identities"],
+            serde_json::json!([{
+                "id": identity_id,
+                "display_name": "Sam",
+                "email_address": "sam@example.test",
+                "reply_to": null,
+                "is_primary": true,
+            }])
+        );
         assert_eq!(
             fields(&account["sync"]),
             [
@@ -2519,13 +2535,16 @@ mod tests {
             fields(inbox),
             [
                 "account_id",
+                "delimiter",
                 "id",
                 "name",
+                "parent",
                 "role",
                 "total_threads",
                 "unread_threads"
             ]
         );
+        assert!(inbox["parent"].is_null());
         assert!(inbox["id"].is_i64());
         assert_eq!(inbox["account_id"], account_id);
         assert_eq!(inbox["name"], format!("Inbox{HOSTILE}"));
@@ -2622,10 +2641,13 @@ mod tests {
             [
                 "attachments",
                 "body",
+                "cc",
                 "has_remote_content",
+                "headers",
                 "id",
                 "is_flagged",
                 "is_read",
+                "links",
                 "received_at",
                 "recipients",
                 "render_mode",
@@ -2634,6 +2656,19 @@ mod tests {
                 "subject"
             ]
         );
+        // The fixture's headers were never read from the message.
+        assert_eq!(message["cc"], "");
+        assert_eq!(
+            message["headers"],
+            serde_json::json!({
+                "captured": false,
+                "message_id": null,
+                "in_reply_to": [],
+                "references": [],
+                "delivered_to": [],
+            })
+        );
+        assert_eq!(message["links"], serde_json::json!([]));
         assert_eq!(
             message["sender"],
             format!("Mallory{HOSTILE} <mallory@example.test>")
@@ -2705,8 +2740,13 @@ mod tests {
                 "identity_email",
                 "identity_id",
                 "identity_name",
+                "identity_reply_to",
+                "in_reply_to",
                 "last_error_message",
+                "message_id",
                 "queued_at",
+                "references",
+                "reply_action",
                 "sent_at",
                 "state",
                 "subject",
@@ -2714,6 +2754,12 @@ mod tests {
                 "updated_at"
             ]
         );
+        // A new message, not a reply, never sent.
+        assert!(draft["identity_reply_to"].is_null());
+        assert!(draft["reply_action"].is_null());
+        assert!(draft["in_reply_to"].is_null());
+        assert_eq!(draft["references"], serde_json::json!([]));
+        assert!(draft["message_id"].is_null());
         assert_eq!(draft["id"], draft_id);
         assert_eq!(draft["identity_email"], "sam@example.test");
         assert_eq!(
@@ -2773,10 +2819,8 @@ mod tests {
         let QueuedFixture {
             store, thread_id, ..
         } = hostile_store_with_queues();
-        let mut raw = printed(|out| read_thread_in(&store, thread_id, output::Format::Json, out));
-        raw.extend(printed(|out| {
-            list_accounts_in(&store, output::Format::Json, out)
-        }));
+        let mut raw = printed(|out| read_thread_in(&store, thread_id, JSON, out));
+        raw.extend(printed(|out| list_accounts_in(&store, JSON, out)));
         let raw = String::from_utf8(raw).expect("UTF-8");
         assert!(!has_terminal_controls(&raw), "{raw:?}");
         // ESC, BEL, the 8-bit CSI and the right-to-left override, each as
@@ -2789,7 +2833,7 @@ mod tests {
     #[test]
     fn json_on_an_empty_store_is_empty_lists() {
         let store = LocalStore::open_ephemeral().expect("the store opens");
-        let json = output::Format::Json;
+        let json = JSON;
         let empty = serde_json::json!([]);
         assert_eq!(
             json_printed(printed(|out| list_accounts_in(&store, json, out))),
@@ -2820,11 +2864,11 @@ mod tests {
     fn a_failed_command_with_json_says_why_in_json() {
         let (store, ..) = hostile_store();
         let mut out = Vec::new();
-        let error = read_thread_in(&store, 99_999, output::Format::Json, &mut out)
-            .expect_err("no such thread");
+        let error = read_thread_in(&store, 99_999, JSON, &mut out).expect_err("no such thread");
         assert!(out.is_empty(), "nothing on standard output");
         let mut stderr = Vec::new();
-        output::json::write_error(&mut stderr, &error).expect("it prints");
+        output::json::write_error(&mut stderr, &error, output::json::Layout::Compact)
+            .expect("it prints");
         assert_eq!(
             json_printed(stderr),
             serde_json::json!({"error": "thread 99999 does not exist"})
@@ -2832,11 +2876,225 @@ mod tests {
         // The chain on one line, its hostile text escaped like the rest.
         let error = anyhow::anyhow!("NO [ALERT] {HOSTILE}").context("the server refused");
         let mut stderr = Vec::new();
-        output::json::write_error(&mut stderr, &error).expect("it prints");
+        output::json::write_error(&mut stderr, &error, output::json::Layout::Compact)
+            .expect("it prints");
         assert_eq!(
             json_printed(stderr),
             serde_json::json!({"error": format!("the server refused: NO [ALERT] {HOSTILE}")})
         );
+    }
+
+    #[test]
+    fn json_is_pretty_on_a_terminal_and_compact_otherwise() {
+        use output::json::Layout;
+
+        assert_eq!(Layout::for_terminal(true), Layout::Pretty);
+        assert_eq!(Layout::for_terminal(false), Layout::Compact);
+
+        // The same document either way, escaped the same way.
+        let error = anyhow::anyhow!("NO [ALERT] {HOSTILE}").context("the server refused");
+        let escaped = "the server refused: NO [ALERT] \\u001b]52;c;cHduZWQ=\\u0007\\u001b]0;owned\
+                       \\u0007\\u001b[2J\\u009b31m\\u202e";
+        let mut compact = Vec::new();
+        output::json::write_error(&mut compact, &error, Layout::Compact).expect("it prints");
+        assert_eq!(
+            String::from_utf8(compact).expect("UTF-8"),
+            format!("{{\"error\":\"{escaped}\"}}\n")
+        );
+        let mut pretty = Vec::new();
+        output::json::write_error(&mut pretty, &error, Layout::Pretty).expect("it prints");
+        assert_eq!(
+            String::from_utf8(pretty).expect("UTF-8"),
+            format!("{{\n  \"error\": \"{escaped}\"\n}}\n")
+        );
+
+        // Every command that takes `--json`.
+        let QueuedFixture {
+            store,
+            account_id,
+            thread_id,
+            draft_id,
+            ..
+        } = hostile_store_with_queues();
+        type Run<'a> = Box<dyn Fn(output::Format, &mut dyn Write) -> Result<()> + 'a>;
+        let runs: Vec<(&str, Run)> = vec![
+            (
+                "list-accounts",
+                Box::new(|format, out| list_accounts_in(&store, format, out)),
+            ),
+            (
+                "mailboxes",
+                Box::new(|format, out| list_mailboxes_in(&store, account_id, format, out)),
+            ),
+            (
+                "search",
+                Box::new(|format, out| {
+                    search_threads_in(&store, account_id, "Invoice", None, format, out)
+                }),
+            ),
+            (
+                "read",
+                Box::new(|format, out| read_thread_in(&store, thread_id, format, out)),
+            ),
+            (
+                "attachments",
+                Box::new(|format, out| list_attachments_in(&store, thread_id, format, out)),
+            ),
+            (
+                "drafts",
+                Box::new(|format, out| list_drafts_in(&store, None, format, out)),
+            ),
+            (
+                "draft",
+                Box::new(|format, out| show_draft_in(&store, draft_id, format, out)),
+            ),
+            (
+                "outbox",
+                Box::new(|format, out| list_outbox_in(&store, None, format, out)),
+            ),
+            (
+                "dead-ops",
+                Box::new(|format, out| list_dead_ops_in(&store, None, format, out)),
+            ),
+        ];
+        for (command, run) in &runs {
+            let compact = json_printed(printed(|out| run(JSON, out)));
+            let pretty = printed(|out| run(output::Format::Json(Layout::Pretty), out));
+            let pretty = String::from_utf8(pretty).expect("UTF-8");
+            assert!(!has_terminal_controls(&pretty), "{command}: {pretty:?}");
+            assert!(
+                pretty.ends_with("}\n") || pretty.ends_with("]\n"),
+                "{command}"
+            );
+            let lines: Vec<&str> = pretty.lines().collect();
+            assert!(lines.len() > 2, "{command} over several lines: {pretty}");
+            assert!(
+                lines[1].starts_with("  ") && !lines[1].starts_with("   "),
+                "{command} indented by two spaces: {pretty}"
+            );
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&pretty).expect("one JSON document"),
+                compact,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn mailboxes_json_has_the_hierarchy() {
+        let mailbox = zmail_core::MailboxSummary {
+            id: 7,
+            account_id: 1,
+            name: "Projects/Website".to_owned(),
+            role: None,
+            delimiter: Some("/".to_owned()),
+            parent: Some("Projects".to_owned()),
+            total_threads: 3,
+            unread_threads: 1,
+        };
+        let mut out = Vec::new();
+        output::json::write_mailboxes(&mut out, &[mailbox], output::json::Layout::Compact)
+            .expect("it prints");
+        assert_eq!(
+            String::from_utf8(out).expect("UTF-8"),
+            "[{\"id\":7,\"account_id\":1,\"name\":\"Projects/Website\",\"role\":null,\
+             \"delimiter\":\"/\",\"parent\":\"Projects\",\"total_threads\":3,\
+             \"unread_threads\":1}]\n"
+        );
+    }
+
+    #[test]
+    fn read_json_has_the_headers_and_links_a_script_needs() {
+        let (store, _, thread_id, _) = hostile_store();
+        let mut thread = store
+            .thread_view(thread_id)
+            .expect("the thread loads")
+            .expect("the thread exists");
+        // What an HTML message the adapter read whole would hold.
+        let message = &mut thread.messages[0];
+        message.rendered_body = "Pay here or unsubscribe".to_owned();
+        message.body_links = vec![
+            zmail_core::BodyLink {
+                range: 4..8,
+                target: "https://pay.example.test/invoice".to_owned(),
+            },
+            zmail_core::BodyLink {
+                range: 12..23,
+                target: format!("https://list.example.test/leave?{HOSTILE}"),
+            },
+        ];
+        message.headers = zmail_core::MessageHeaders {
+            captured: true,
+            message_id: Some("m2@example.test".to_owned()),
+            in_reply_to: vec!["m1@example.test".to_owned()],
+            references: vec!["m0@example.test".to_owned(), "m1@example.test".to_owned()],
+            cc: format!("Ada{HOSTILE} <ada@example.test>"),
+            delivered_to: vec!["sam+bills@example.test".to_owned()],
+            authentication_results: Some("mx.example.test; dkim=pass".to_owned()),
+            list_unsubscribe: Some("<mailto:leave@list.example.test>".to_owned()),
+            list_unsubscribe_post: None,
+        };
+        let mut out = Vec::new();
+        output::json::write_thread(&mut out, &thread, output::json::Layout::Compact)
+            .expect("it prints");
+        let raw = String::from_utf8(out.clone()).expect("UTF-8");
+        let message = &json_printed(out)["messages"][0];
+        assert_eq!(message["cc"], format!("Ada{HOSTILE} <ada@example.test>"));
+        assert_eq!(
+            message["headers"],
+            serde_json::json!({
+                "captured": true,
+                "message_id": "m2@example.test",
+                "in_reply_to": ["m1@example.test"],
+                "references": ["m0@example.test", "m1@example.test"],
+                "delivered_to": ["sam+bills@example.test"],
+            })
+        );
+        assert_eq!(
+            message["links"],
+            serde_json::json!([
+                {"text": "here", "target": "https://pay.example.test/invoice"},
+                {
+                    "text": "unsubscribe",
+                    "target": format!("https://list.example.test/leave?{HOSTILE}"),
+                },
+            ])
+        );
+        // The headers only Zmail's own checks read stay out.
+        assert!(!raw.contains("dkim=pass"), "{raw}");
+        assert!(!raw.contains("leave@list"), "{raw}");
+    }
+
+    #[test]
+    fn draft_json_says_what_it_answers() {
+        let (store, account_id, ..) = hostile_store();
+        let identity_id = store.list_identities(account_id).expect("identities")[0].id;
+        let draft_id = store
+            .create_draft(&NewDraft {
+                account_id,
+                identity_id,
+                to: vec!["Ada <ada@example.test>".to_owned()],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject: "Re: Invoice".to_owned(),
+                body: "Paid".to_owned(),
+                threading: zmail_core::DraftThreading {
+                    action: Some(zmail_core::ReplyAction::ReplyAll),
+                    in_reply_to: Some("m1@example.test".to_owned()),
+                    references: vec!["m0@example.test".to_owned(), "m1@example.test".to_owned()],
+                    parent: None,
+                    pending: false,
+                },
+            })
+            .expect("a draft");
+        let draft = json_printed(printed(|out| show_draft_in(&store, draft_id, JSON, out)));
+        assert_eq!(draft["reply_action"], "reply_all");
+        assert_eq!(draft["in_reply_to"], "m1@example.test");
+        assert_eq!(
+            draft["references"],
+            serde_json::json!(["m0@example.test", "m1@example.test"])
+        );
+        assert!(draft["message_id"].is_null());
     }
 
     #[test]
