@@ -10026,7 +10026,7 @@ dependencies = [
 
 [[package]]
 name = "zmail-app"
-version = "0.60.5"
+version = "0.60.6"
 dependencies = [
  "anyhow",
  "futures-util",

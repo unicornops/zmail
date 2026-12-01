@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.60.6](https://github.com/unicornops/zmail/compare/v0.60.5...v0.60.6) (2026-12-01)
+
+
+### Bug Fixes
+
+* **proton:** check the envelope when sending, and lock sessions per account ([#653](https://github.com/unicornops/zmail/issues/653)) ([dba506f](https://github.com/unicornops/zmail/commit/dba506fef75b12c6f3477cff694b25bbea66afd2))
+
 ## [0.60.5](https://github.com/unicornops/zmail/compare/v0.60.4...v0.60.5) (2026-12-01)
 
 
