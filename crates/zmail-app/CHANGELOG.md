@@ -5,6 +5,7 @@
 
 ### Bug Fixes
 
+* **jmap:** narrow Flagged, nested folder and -in: searches with a remembered fallback ([#666](https://github.com/unicornops/zmail/issues/666)) ([640ce69](https://github.com/unicornops/zmail/commit/640ce69cb0f9a2e9651e3f5ea0af4548d0a1c3b2))
 * **proton:** carry on through an event backlog and past a label it cannot list ([#662](https://github.com/unicornops/zmail/issues/662)) ([1adfed6](https://github.com/unicornops/zmail/commit/1adfed60cb9f2076c795d2c815d04e725f57f943))
 
 ## [0.60.10](https://github.com/unicornops/zmail/compare/v0.60.9...v0.60.10) (2026-12-01)
