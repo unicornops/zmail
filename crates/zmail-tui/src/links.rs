@@ -6,7 +6,9 @@
 //! their original targets) and the web and `mailto:` addresses written in
 //! its text. Only `http`, `https` and `mailto` addresses open, a
 //! `mailto:` address with only its `to`, `cc`, `bcc`, `subject` and
-//! `body` fields (`zmail_security::links`).
+//! `body` fields (`zmail_security::links`). A web address goes to the
+//! system's browser; a `mailto:` address starts a new message on the
+//! Compose screen (#640), never in another mail app.
 
 use std::process::{Command, Stdio};
 
@@ -15,6 +17,14 @@ use anyhow::{Context, Result};
 /// warning for link text that shows another site, shared with the GUI's
 /// link dialog.
 pub use zmail_security::links::{link_target, misleading_host, written_urls};
+
+/// Whether `url` writes an email rather than opening a page: a `mailto:`
+/// link, which Message Text opens on the Compose screen (#640), as the
+/// desktop app's link dialog opens it in a new message.
+pub fn is_mailto(url: &str) -> bool {
+    url.get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("mailto:"))
+}
 
 /// Hands `url` to the operating system's opener: `open` on macOS, the URL
 /// protocol handler on Windows, `xdg-open` elsewhere. `url` must come from

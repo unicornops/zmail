@@ -1175,6 +1175,14 @@ impl App {
         self.screen == Screen::Index && self.prefs.preview_pane && width >= PREVIEW_MIN_WIDTH
     }
 
+    /// The address of link `link` of the open conversation.
+    fn link_url(&self, link: usize) -> Option<String> {
+        self.message
+            .as_ref()
+            .and_then(|state| state.conversation.links.get(link))
+            .map(|link| link.url.clone())
+    }
+
     /// Shows what went wrong on the status line, filtered (it may quote a
     /// server). A store refusal is said in the window's plain sentence
     /// instead of the store's text, which names ids and states.
@@ -1551,9 +1559,17 @@ impl App {
             Some(Prompt::Quit) => {
                 return vec![entry("Y", "Yes", Select), entry("N", "No", Back)];
             }
-            Some(Prompt::OpenLink(_)) => {
+            Some(Prompt::OpenLink(link)) => {
+                let open = if self
+                    .link_url(link)
+                    .is_some_and(|url| crate::links::is_mailto(&url))
+                {
+                    "WriteEmail"
+                } else {
+                    "Open"
+                };
                 return vec![
-                    entry("Y", "Open", Select),
+                    entry("Y", open, Select),
                     entry("C", "Copy", Copy),
                     entry("N", "Cancel", Back),
                 ];
@@ -2444,15 +2460,13 @@ impl App {
             },
             Prompt::OpenLink(link) => {
                 self.prompt = None;
-                let url = self
-                    .message
-                    .as_ref()
-                    .and_then(|state| state.conversation.links.get(link))
-                    .map(|link| link.url.clone());
-                let Some(url) = url else {
+                let Some(url) = self.link_url(link) else {
                     return;
                 };
                 match key.code {
+                    KeyCode::Char('y' | 'Y') | KeyCode::Enter if crate::links::is_mailto(&url) => {
+                        self.compose_mailto(&url);
+                    }
                     KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
                         self.effects.push(Effect::Open(url));
                         self.status = Some("Opening the link".to_owned());
@@ -3191,10 +3205,19 @@ impl App {
                 let warning = misleading_host(&link.text, &link.url)
                     .map(|shown| format!(" The link text shows {shown}, but it goes elsewhere."))
                     .unwrap_or_default();
-                format!(
-                    "Open {}?{warning} (y open, c copy, n cancel)",
-                    sanitize_line(&link.url)
-                )
+                if crate::links::is_mailto(&link.url) {
+                    // The desktop app's link dialog, in its words.
+                    format!(
+                        "Write to {}? It opens a new message in Zmail.{warning} \
+                         (y write, c copy, n cancel)",
+                        sanitize_line(&link.url)
+                    )
+                } else {
+                    format!(
+                        "Open {}?{warning} (y open, c copy, n cancel)",
+                        sanitize_line(&link.url)
+                    )
+                }
             }
             Prompt::Text { purpose, input } => format!("{}: {input}", purpose.label()),
             Prompt::Apply => format!(

@@ -44,6 +44,7 @@ use zmail_core::{
 };
 use zmail_security::{
     attachment_safety::sanitize_filename,
+    mailto::{MailtoDraft, parse_mailto},
     terminal::{sanitize, sanitize_line},
 };
 
@@ -893,6 +894,66 @@ impl App {
         });
         match result {
             Ok(draft_id) => self.open_compose(draft_id, true, Field::To),
+            Err(error) => self.report(error),
+        }
+    }
+
+    /// Starts a new message from the `mailto:` link `url` in Message Text
+    /// (#640), as the desktop app's link dialog does: filled from the
+    /// link's `to`, `cc`, `bcc`, `subject` and `body`
+    /// (`zmail_security::mailto`), on the open conversation's account and
+    /// from its primary identity. Everything from the link is filtered for
+    /// the terminal when the Compose screen opens it. A link whose address
+    /// hides a control character starts nothing.
+    pub(crate) fn compose_mailto(&mut self, url: &str) {
+        let Some(MailtoDraft {
+            to,
+            cc,
+            bcc,
+            subject,
+            body,
+        }) = parse_mailto(url)
+        else {
+            self.status = Some(
+                "This email link can't be used: an address in it holds a control character."
+                    .to_owned(),
+            );
+            return;
+        };
+        let Some(account_id) = self
+            .message
+            .as_ref()
+            .map(|state| state.conversation.account_id)
+            .or_else(|| self.compose_account())
+        else {
+            self.status = Some("Add an account before writing mail".to_owned());
+            return;
+        };
+        // The cursor goes to the first thing the link left to fill in.
+        let focus = if to.is_empty() {
+            Field::To
+        } else if subject.is_empty() {
+            Field::Subject
+        } else {
+            Field::Body
+        };
+        let result = self.identities_of(account_id).and_then(|(_, identity_id)| {
+            self.actions.create_draft(
+                &NewDraft {
+                    account_id,
+                    identity_id,
+                    to,
+                    cc,
+                    bcc,
+                    subject,
+                    body,
+                    threading: Default::default(),
+                },
+                &mut |_| {},
+            )
+        });
+        match result {
+            Ok(draft_id) => self.open_compose(draft_id, true, focus),
             Err(error) => self.report(error),
         }
     }
