@@ -75,7 +75,8 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) if flags.json => {
             // `{"error": "…"}`, escaped like the rest of the JSON.
-            let _ = output::json::write_error(&mut io::stderr().lock(), &error);
+            let layout = output::json::Layout::for_terminal(io::stderr().is_terminal());
+            let _ = output::json::write_error(&mut io::stderr().lock(), &error, layout);
             ExitCode::FAILURE
         }
         Err(error) => {
@@ -102,7 +103,9 @@ impl Command {
 fn run(command: Command, flags: cli::Flags) -> Result<()> {
     let force = flags.force;
     let format = if flags.json {
-        output::Format::Json
+        output::Format::Json(output::json::Layout::for_terminal(
+            io::stdout().is_terminal(),
+        ))
     } else {
         output::Format::Text
     };
@@ -481,8 +484,15 @@ fn list_accounts(format: output::Format) -> Result<()> {
 
 fn list_accounts_in(store: &LocalStore, format: output::Format, out: &mut dyn Write) -> Result<()> {
     let accounts = store.list_accounts()?;
-    if format == output::Format::Json {
-        output::json::write_accounts(out, &accounts)?;
+    if let output::Format::Json(layout) = format {
+        let accounts = accounts
+            .into_iter()
+            .map(|account| {
+                let identities = store.list_identities(account.id)?;
+                Ok((account, identities))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        output::json::write_accounts(out, &accounts, layout)?;
     } else if accounts.is_empty() {
         writeln!(
             out,
@@ -510,8 +520,8 @@ fn list_mailboxes_in(
         .sync_target(account_id)?
         .with_context(|| format!("account {account_id} does not exist"))?;
     let mailboxes = store.list_mailboxes(account_id)?;
-    if format == output::Format::Json {
-        output::json::write_mailboxes(out, &mailboxes)?;
+    if let output::Format::Json(layout) = format {
+        output::json::write_mailboxes(out, &mailboxes, layout)?;
     } else if mailboxes.is_empty() {
         writeln!(
             out,
@@ -623,8 +633,8 @@ fn search_threads_in(
         None => store.search_needs_server(account_id, query)?,
     };
     let hits = store.search_threads(account_id, query, 50)?;
-    if format == output::Format::Json {
-        output::json::write_search(out, account_id, query, needs_server, report, &hits)?;
+    if let output::Format::Json(layout) = format {
+        output::json::write_search(out, account_id, query, needs_server, report, &hits, layout)?;
         return Ok(());
     }
     match report {
@@ -670,7 +680,7 @@ fn read_thread_in(
         .thread_view(thread_id)?
         .with_context(|| format!("thread {thread_id} does not exist"))?;
     match format {
-        output::Format::Json => output::json::write_thread(out, &thread)?,
+        output::Format::Json(layout) => output::json::write_thread(out, &thread, layout)?,
         output::Format::Text => output::write_thread(out, &thread)?,
     }
     Ok(())
@@ -691,7 +701,7 @@ fn list_attachments_in(
         .thread_view(thread_id)?
         .with_context(|| format!("thread {thread_id} does not exist"))?;
     match format {
-        output::Format::Json => output::json::write_attachments(out, &thread)?,
+        output::Format::Json(layout) => output::json::write_attachments(out, &thread, layout)?,
         output::Format::Text => output::write_attachments(out, &thread)?,
     }
     Ok(())
@@ -975,8 +985,8 @@ fn list_drafts_in(
     out: &mut dyn Write,
 ) -> Result<()> {
     let drafts = store.list_drafts(account_id)?;
-    if format == output::Format::Json {
-        output::json::write_drafts(out, &drafts)?;
+    if let output::Format::Json(layout) = format {
+        output::json::write_drafts(out, &drafts, layout)?;
     } else if drafts.is_empty() {
         writeln!(out, "No drafts found.")?;
     } else {
@@ -1000,7 +1010,7 @@ fn show_draft_in(
         .draft_detail(draft_id)?
         .with_context(|| format!("draft {draft_id} does not exist"))?;
     match format {
-        output::Format::Json => output::json::write_draft(out, &draft)?,
+        output::Format::Json(layout) => output::json::write_draft(out, &draft, layout)?,
         output::Format::Text => output::write_draft(out, &draft)?,
     }
     Ok(())
@@ -1055,8 +1065,8 @@ fn list_outbox_in(
     out: &mut dyn Write,
 ) -> Result<()> {
     let jobs = store.list_outbox_jobs(account_id)?;
-    if format == output::Format::Json {
-        output::json::write_outbox(out, &jobs)?;
+    if let output::Format::Json(layout) = format {
+        output::json::write_outbox(out, &jobs, layout)?;
     } else if jobs.is_empty() {
         writeln!(out, "No outbox jobs found.")?;
     } else {
@@ -1160,8 +1170,8 @@ fn list_dead_ops_in(
     for account_id in accounts {
         ops.extend(store.list_dead_ops(account_id)?);
     }
-    if format == output::Format::Json {
-        output::json::write_dead_ops(out, &ops)?;
+    if let output::Format::Json(layout) = format {
+        output::json::write_dead_ops(out, &ops, layout)?;
         return Ok(());
     }
     for op in &ops {

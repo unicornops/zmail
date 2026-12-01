@@ -22,8 +22,9 @@ pub(crate) mod json;
 pub(crate) enum Format {
     /// Lines for a person, filtered for the terminal.
     Text,
-    /// One JSON document for a script (`--json`).
-    Json,
+    /// One JSON document for a script (`--json`), laid out as the
+    /// layout says.
+    Json(json::Layout),
 }
 
 /// A one-line field, safe for the terminal.
