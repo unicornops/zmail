@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.60.7](https://github.com/unicornops/zmail/compare/v0.60.6...v0.60.7) (2026-12-01)
+
+
+### Bug Fixes
+
+* **security:** unsubscribe through the system proxy as Zmail, and bind the OAuth listener first ([#655](https://github.com/unicornops/zmail/issues/655)) ([84a0208](https://github.com/unicornops/zmail/commit/84a0208c1234f655386fff2075c462cb7fd4ae2f))
+
 ## [0.60.6](https://github.com/unicornops/zmail/compare/v0.60.5...v0.60.6) (2026-12-01)
 
 
