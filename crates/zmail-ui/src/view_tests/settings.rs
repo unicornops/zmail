@@ -1710,6 +1710,13 @@ fn re_authenticate_on_a_healthy_proton_account_signs_in_again_keeping_its_mail(
     let accounts = root.read_with(&window_cx, |root, _| root.accounts().clone());
     accounts.update(&mut window_cx, |accounts, cx| accounts.refresh(cx));
     window_cx.run_until_parked();
+    // Each sign-in step runs on the sync service's own runtime thread
+    // (`SyncService::run_proton`), and the window's task awaits it there:
+    // when the step finishes after that task is waiting, the tokio worker
+    // wakes it, which the test scheduler takes for a nondeterministic test
+    // unless it is told this test waits on another thread, as
+    // `settle_until` does (#689).
+    window_cx.executor().allow_parking();
 
     // The session works, and Re-authenticate opens the sign-in for it.
     click_selector(&format!("reauth-{proton}"), &mut window_cx);
