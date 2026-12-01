@@ -13,6 +13,7 @@ use zmail_core::{
 
 use super::{LocalStore, selection_filter, thread_filter_clause};
 use crate::connection::StoreConnection;
+use crate::list_anchors;
 
 /// A small deterministic generator (SplitMix64), so a failing seed can be
 /// replayed.
@@ -383,7 +384,13 @@ fn check_pages(seed: u64, steps: usize) {
                 1 => Writer::Other,
                 _ => Writer::AnotherThread,
             };
-            let changes = 1 + rng.below(4);
+            // Now and then more changes at once than a connection applies
+            // to its anchors (`MAX_CHANGES`), as a large sync commit makes.
+            let changes = if rng.chance(4) {
+                list_anchors::MAX_CHANGES as usize + rng.below(20)
+            } else {
+                1 + rng.below(4)
+            };
             write_change(&mut fixture, &other, writer, &mut rng, changes);
             continue;
         }
@@ -456,6 +463,144 @@ fn a_deep_page_follows_a_thread_added_at_the_top_by_another_connection() {
         offset_page(&other, &inbox, ThreadFilter::All, start, 5)
     );
     assert_eq!(after[1..], before[..4], "the rows moved down one");
+}
+
+/// How many anchors the connection the list reads on next holds.
+fn anchors_held(store: &LocalStore) -> usize {
+    let mut reader = store.connection().expect("connection");
+    reader.with_anchors().1.anchor_count()
+}
+
+/// A fixture with 200 more threads, and a deep page of the first
+/// account's Inbox, read once so the connection holds its anchors.
+fn deep_inbox_page() -> (Fixture, StoreConnection, MailboxSelection, usize) {
+    let mut rng = Rng(7);
+    let mut fixture = Fixture::new();
+    let other = fixture.store.connection().expect("connection");
+    for _ in 0..200 {
+        let id = insert_thread(&other, &fixture, &mut rng);
+        fixture.added.push(id);
+    }
+    let inbox = MailboxSelection::Mailbox {
+        account_id: fixture.accounts[0],
+        mailbox_id: fixture.mailboxes[0][0],
+    };
+    let start = total(&fixture.store, &inbox, ThreadFilter::All) - 10;
+    listed_page(&fixture.store, &inbox, ThreadFilter::All, start, 5);
+    assert!(anchors_held(&fixture.store) > 0);
+    (fixture, other, inbox, start)
+}
+
+/// New mail at the top, written on `conn`.
+fn new_mail(conn: &rusqlite::Connection, fixture: &Fixture, count: usize) {
+    for _ in 0..count {
+        conn.execute(
+            r#"
+            INSERT INTO threads (
+                mailbox_id, subject, participants, preview, message_count,
+                unread_count, latest_message_at, latest_message_id
+            )
+            VALUES (?1, 'new', 'Kai Santos', 'new', 1, 1, '2027-01-01T00:00:00Z', ?2)
+            "#,
+            [fixture.mailboxes[0][0], fixture.message_id],
+        )
+        .expect("the thread inserts");
+    }
+}
+
+#[test]
+fn anchors_move_with_a_change_instead_of_going() {
+    let (fixture, other, inbox, start) = deep_inbox_page();
+    let anchors = anchors_held(&fixture.store);
+    new_mail(&other, &fixture, 3);
+    let page = listed_page(&fixture.store, &inbox, ThreadFilter::All, start, 5);
+    assert_eq!(
+        page,
+        offset_page(&other, &inbox, ThreadFilter::All, start, 5)
+    );
+    assert!(
+        anchors_held(&fixture.store) >= anchors,
+        "the anchors were kept and moved down three rows"
+    );
+
+    // Flagged also depends on a conversation's other copies, so its
+    // anchors go at any change.
+    let flagged = MailboxSelection::Virtual(VirtualMailbox::Flagged);
+    let rows = total(&fixture.store, &flagged, ThreadFilter::All);
+    listed_page(&fixture.store, &flagged, ThreadFilter::All, rows - 1, 1);
+    let with_flagged = anchors_held(&fixture.store);
+    assert!(with_flagged > anchors_held_without(&fixture.store, &flagged));
+    new_mail(&other, &fixture, 1);
+    listed_page(&fixture.store, &inbox, ThreadFilter::All, start, 5);
+    assert_eq!(
+        anchors_held(&fixture.store),
+        anchors_held_without(&fixture.store, &flagged),
+        "only the Flagged anchors went"
+    );
+}
+
+/// The anchors `store`'s next reading connection holds outside
+/// `selection`'s sets: those it holds in all, less a read of one row that
+/// adds none to them.
+fn anchors_held_without(store: &LocalStore, selection: &MailboxSelection) -> usize {
+    let mut reader = store.connection().expect("connection");
+    reader.with_anchors().1.anchor_count_without(selection)
+}
+
+#[test]
+fn too_many_changes_at_once_drop_the_anchors() {
+    let (fixture, other, inbox, start) = deep_inbox_page();
+    new_mail(&other, &fixture, list_anchors::MAX_CHANGES as usize + 1);
+    let page = listed_page(&fixture.store, &inbox, ThreadFilter::All, start, 5);
+    assert_eq!(
+        page,
+        offset_page(&other, &inbox, ThreadFilter::All, start, 5)
+    );
+}
+
+#[test]
+fn changes_pruned_before_a_connection_read_them_drop_its_anchors() {
+    let (fixture, other, inbox, start) = deep_inbox_page();
+    new_mail(&other, &fixture, 3);
+    // As the table's pruning would, had many more changes been written:
+    // everything up to the second of the three is gone.
+    other
+        .execute(
+            "DELETE FROM thread_list_changes WHERE seq <= (SELECT MAX(seq) - 1 FROM thread_list_changes)",
+            [],
+        )
+        .expect("the change is pruned");
+    let page = listed_page(&fixture.store, &inbox, ThreadFilter::All, start, 5);
+    assert_eq!(
+        page,
+        offset_page(&other, &inbox, ThreadFilter::All, start, 5),
+        "the page was found again from the top"
+    );
+}
+
+#[test]
+fn the_changes_table_prunes_itself() {
+    let fixture = Fixture::new();
+    let conn = fixture.store.connection().expect("connection");
+    conn.execute_batch(
+        r#"
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 70000)
+        INSERT INTO thread_list_changes (thread_id) SELECT NULL FROM n;
+        "#,
+    )
+    .expect("the changes are written");
+    let (count, newest): (i64, i64) = conn
+        .query_row(
+            "SELECT COUNT(*), MAX(seq) FROM thread_list_changes",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("the changes count");
+    assert!(newest >= 70_000);
+    assert!(
+        (65_536..65_536 + 1_024).contains(&count),
+        "the table keeps the last 65,536 changes or so: {count}"
+    );
 }
 
 #[test]

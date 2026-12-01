@@ -316,6 +316,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0048_flagged_conversation_index",
         FLAGGED_CONVERSATION_INDEX_SCHEMA,
     ),
+    (
+        "0049_thread_list_changes",
+        list_anchors::THREAD_LIST_CHANGES_SCHEMA,
+    ),
 ];
 
 /// Failed background body fetches after which a message is skipped by the
