@@ -272,6 +272,11 @@ pub(crate) fn open_add_account_with_notice(notice: Option<SharedString>, cx: &mu
     window::open(notice, cx);
 }
 
+/// Whether the Add Account window is open.
+pub(crate) fn add_account_window_is_open(cx: &App) -> bool {
+    window::is_open(cx)
+}
+
 // ---------------------------------------------------------------------------
 // Stages
 // ---------------------------------------------------------------------------

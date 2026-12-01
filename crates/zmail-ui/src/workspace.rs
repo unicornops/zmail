@@ -36,6 +36,11 @@ use zmail_sync::SyncService;
 
 mod store_refresh;
 
+/// What the account setup says while a `mailto:` link waits for an
+/// account (#640).
+const MAILTO_WAITS: &str =
+    "Add a mail account first. Your email link opens in a new message once it is set up.";
+
 use super::{DetailMode, InitialView, ListMode, WorkspaceView};
 use crate::a11y::{AccessibleExt, Politeness};
 use crate::account_setup::{
@@ -913,6 +918,12 @@ impl WorkspaceView {
             .filter(|selected_id| self.outbox_jobs.iter().any(|job| job.id == *selected_id))
             .or_else(|| self.outbox_jobs.first().map(|job| job.id));
 
+        // An account may have come: a mailto: link waiting for one opens
+        // (#640), after this update.
+        if crate::open_urls::has_waiting(cx) {
+            cx.defer(crate::open_urls::deliver_waiting);
+        }
+
         // Only the store-owned parts of the open drafts refresh: the text
         // inputs keep the user's text, cursor and undo history.
         self.compose
@@ -1743,6 +1754,35 @@ impl WorkspaceView {
             self.select_account(first, cx);
         }
         self.compose_new(mailto, window, cx);
+    }
+
+    /// Why a `mailto:` link can't open now, if it can't (#640): there is
+    /// no account to write from, or, for a link that waited for one, the
+    /// first-run setup or the Add Account window is still adding it.
+    pub(crate) fn mailto_waits(
+        &self,
+        waited_for_account: bool,
+        cx: &App,
+    ) -> Option<crate::open_urls::MailtoWait> {
+        use crate::open_urls::MailtoWait;
+        if self.accounts.is_empty() {
+            return Some(MailtoWait::Account);
+        }
+        let setting_up = self.onboarding.is_some()
+            || (waited_for_account && crate::account_setup::add_account_window_is_open(cx));
+        setting_up.then_some(MailtoWait::Setup)
+    }
+
+    /// Says on the account setup that a `mailto:` link waits for it: on
+    /// the first-run onboarding, else in the Add Account window.
+    pub(crate) fn say_mailto_waits(&mut self, cx: &mut Context<Self>) {
+        let notice: gpui::SharedString = MAILTO_WAITS.into();
+        match &self.onboarding {
+            Some((onboarding, _)) => {
+                onboarding.update(cx, |onboarding, cx| onboarding.set_notice(Some(notice), cx));
+            }
+            None => open_add_account_with_notice(Some(notice), cx),
+        }
     }
 
     /// Events from the reader pane.

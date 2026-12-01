@@ -149,6 +149,16 @@ fn open_window_with(
     }
 }
 
+/// Whether the window is open.
+pub(super) fn is_open(cx: &App) -> bool {
+    cx.try_global::<OpenWindow>()
+        .is_some_and(|OpenWindow(handle)| {
+            cx.windows()
+                .iter()
+                .any(|window| window.window_id() == handle.window_id())
+        })
+}
+
 /// The add-account window the app has open, for tests.
 #[cfg(test)]
 pub(crate) fn open_window(cx: &App) -> Option<WindowHandle<AddAccountWindow>> {
@@ -208,7 +218,12 @@ impl AddAccountWindow {
                     for_each_workspace(cx, |view, cx| view.account_added(account_id, &message, cx));
                 });
             }
-            AccountSetupEvent::Finished { .. } => window.remove_window(),
+            AccountSetupEvent::Finished { .. } => {
+                window.remove_window();
+                // A mailto: link that waited for the first account opens
+                // once the window has gone (#640).
+                cx.defer(crate::open_urls::deliver_waiting);
+            }
             AccountSetupEvent::Error(error) => {
                 self.toasts.update(cx, |toasts, cx| {
                     toasts.push(Toast::new(error.clone()).kind(ToastKind::Error), cx);

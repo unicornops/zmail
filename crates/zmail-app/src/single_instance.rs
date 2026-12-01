@@ -1,11 +1,13 @@
-//! One Zmail window per store for `mailto:` links (#457).
+//! One Zmail window per store (#457, #640).
 //!
 //! The system's mail link handler runs `zmail-app mailto:...` for every
 //! link clicked (the Linux desktop entry and the Windows registration;
 //! macOS sends the link to the running app itself). While Zmail is open,
 //! that second launch hands its link to the running app, which opens a
 //! compose window on it, and quits; only when no Zmail is running does it
-//! start the window itself, as before.
+//! start the window itself, as before. A second launch with no link (the
+//! desktop's launcher, the Start menu, `zmail-app` in a terminal) asks the
+//! running app to bring its window to the front instead, and quits.
 //!
 //! The channel is local and private to the user and the store's data
 //! directory (`ZMAIL_DATA_DIR` included), so a Zmail on another store is
@@ -25,12 +27,13 @@
 //! `<hash>` is the start of the SHA-256 of the data directory (and on
 //! Windows the user name).
 //!
-//! What goes through it is one line: a `mailto:` link, at most
-//! [`MAX_LINK_BYTES`]. The running app accepts it only when
-//! [`parse_mailto`] does, answers `ok` or `refused`, and never does
-//! anything else with what it receives. A socket left behind by a Zmail
-//! that died refuses connections: the next launch starts the window and
-//! replaces it.
+//! What goes through it is one line ([`Request`]): a `mailto:` link, at
+//! most [`MAX_LINK_BYTES`], or the word `focus`. The running app accepts a
+//! link only when [`parse_mailto`] does, answers `ok` or `refused`, and
+//! never does anything else with what it receives. A Zmail from before
+//! #640 refuses `focus`, so the launch that sent it starts a window of its
+//! own, as it did then. A socket left behind by a Zmail that died refuses
+//! connections: the next launch starts the window and replaces it.
 
 use std::{
     io,
@@ -57,6 +60,28 @@ const LINGER: Duration = Duration::from_secs(1);
 const ACCEPTED: &[u8] = b"ok\n";
 /// Its answer to anything else.
 const REFUSED: &[u8] = b"refused\n";
+
+/// The line that asks the running app to come to the front.
+const FOCUS: &str = "focus";
+
+/// What a second launch asks of the running app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Request {
+    /// Open a compose window on this `mailto:` link.
+    Mailto(String),
+    /// Bring the window to the front: a launch with no link.
+    Focus,
+}
+
+impl Request {
+    /// The request as it goes over the channel, without its newline.
+    fn line(&self) -> &str {
+        match self {
+            Self::Mailto(link) => link,
+            Self::Focus => FOCUS,
+        }
+    }
+}
 
 /// Where the running app listens for links: a socket path on Unix, a pipe
 /// name on Windows.
@@ -97,7 +122,7 @@ fn endpoint_hash(data_dir: &Path) -> String {
         .collect()
 }
 
-/// What became of a link handed to a running app.
+/// What became of a request handed to a running app.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum HandOff {
     /// The running app took it.
@@ -107,8 +132,8 @@ pub(crate) enum HandOff {
     NotDelivered,
 }
 
-/// Hands `link` to the Zmail running on `endpoint`, if one is.
-pub(crate) fn hand_off(endpoint: &Endpoint, link: &str) -> HandOff {
+/// Hands `request` to the Zmail running on `endpoint`, if one is.
+pub(crate) fn hand_off(endpoint: &Endpoint, request: &Request) -> HandOff {
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -116,17 +141,17 @@ pub(crate) fn hand_off(endpoint: &Endpoint, link: &str) -> HandOff {
         return HandOff::NotDelivered;
     };
     runtime.block_on(async {
-        match tokio::time::timeout(TIMEOUT, send(endpoint, link)).await {
+        match tokio::time::timeout(TIMEOUT, send(endpoint, request.line())).await {
             Ok(Ok(true)) => HandOff::Delivered,
             _ => HandOff::NotDelivered,
         }
     })
 }
 
-/// Sends `link` and reads the answer: whether it was accepted.
-async fn send(endpoint: &Endpoint, link: &str) -> io::Result<bool> {
+/// Sends `line` and reads the answer: whether it was accepted.
+async fn send(endpoint: &Endpoint, line: &str) -> io::Result<bool> {
     let mut stream = platform::connect(endpoint).await?;
-    stream.write_all(link.as_bytes()).await?;
+    stream.write_all(line.as_bytes()).await?;
     stream.write_all(b"\n").await?;
     stream.flush().await?;
     Ok(read_answer(&mut stream).await? == ACCEPTED)
@@ -141,7 +166,7 @@ async fn read_answer<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<Vec<u8>
     Ok(answer)
 }
 
-/// Receives links for the running app until dropped.
+/// Receives requests for the running app until dropped.
 pub(crate) struct Listener {
     task: tokio::task::JoinHandle<()>,
     #[cfg(unix)]
@@ -156,30 +181,32 @@ impl Drop for Listener {
     }
 }
 
-/// Starts receiving links on `endpoint`, on `runtime`, calling `open` with
-/// each `mailto:` link [`parse_mailto`] accepts (it says whether the app
-/// took it). `Ok(None)` when another Zmail already receives them there.
+/// Starts receiving requests on `endpoint`, on `runtime`, calling `open`
+/// with each: a `mailto:` link [`parse_mailto`] accepts, or a request to
+/// come to the front (it says whether the app took it). `Ok(None)` when
+/// another Zmail already receives them there.
 pub(crate) fn listen(
     endpoint: &Endpoint,
     runtime: &tokio::runtime::Handle,
-    open: impl Fn(String) -> bool + Send + Sync + 'static,
+    open: impl Fn(Request) -> bool + Send + Sync + 'static,
 ) -> io::Result<Option<Listener>> {
-    let open: Arc<dyn Fn(String) -> bool + Send + Sync> = Arc::new(open);
+    let open: Arc<dyn Fn(Request) -> bool + Send + Sync> = Arc::new(open);
     let _guard = runtime.enter();
     platform::listen(endpoint, runtime, open)
 }
 
-/// Reads one link from `stream`, opens it when it is one and answers.
+/// Reads one request from `stream`, carries it out when it is one and
+/// answers.
 async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
-    open: Arc<dyn Fn(String) -> bool + Send + Sync>,
+    open: Arc<dyn Fn(Request) -> bool + Send + Sync>,
 ) {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut line = Vec::new();
     let mut reader = BufReader::new(reader.take(MAX_LINK_BYTES as u64 + 1));
     let read = reader.read_until(b'\n', &mut line);
     let accepted = match tokio::time::timeout(TIMEOUT, read).await {
-        Ok(Ok(_)) => accept(&line).is_some_and(|link| open(link)),
+        Ok(Ok(_)) => accept(&line).is_some_and(|request| open(request)),
         _ => false,
     };
     let answer = if accepted { ACCEPTED } else { REFUSED };
@@ -202,17 +229,20 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     .await;
 }
 
-/// The link in `line` (one line, without its newline), when it is a
+/// The request in `line` (one line, with its newline): `focus`, or a
 /// `mailto:` link the parser accepts and no longer than
 /// [`MAX_LINK_BYTES`].
-fn accept(line: &[u8]) -> Option<String> {
+fn accept(line: &[u8]) -> Option<Request> {
     let line = line.strip_suffix(b"\n")?;
+    if line == FOCUS.as_bytes() {
+        return Some(Request::Focus);
+    }
     if line.len() > MAX_LINK_BYTES {
         return None;
     }
     let link = std::str::from_utf8(line).ok()?;
     parse_mailto(link)?;
-    Some(link.to_owned())
+    Some(Request::Mailto(link.to_owned()))
 }
 
 #[cfg(unix)]
@@ -226,7 +256,7 @@ mod platform {
 
     use tokio::net::{UnixListener, UnixStream};
 
-    use super::{Endpoint, Listener, serve};
+    use super::{Endpoint, Listener, Request, serve};
 
     /// The socket's path: in the user's runtime directory when it is
     /// private, else in a private `run/` in the data directory.
@@ -268,7 +298,7 @@ mod platform {
     pub(super) fn listen(
         endpoint: &Endpoint,
         runtime: &tokio::runtime::Handle,
-        open: Arc<dyn Fn(String) -> bool + Send + Sync>,
+        open: Arc<dyn Fn(Request) -> bool + Send + Sync>,
     ) -> io::Result<Option<Listener>> {
         let path = endpoint.0.clone();
         let listener = match UnixListener::bind(&path) {
@@ -318,7 +348,7 @@ mod platform {
         ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
     };
 
-    use super::{Endpoint, Listener, serve};
+    use super::{Endpoint, Listener, Request, serve};
 
     /// `ERROR_PIPE_BUSY`: every instance of the pipe is serving a client.
     const ERROR_PIPE_BUSY: i32 = 231;
@@ -352,7 +382,7 @@ mod platform {
     pub(super) fn listen(
         endpoint: &Endpoint,
         runtime: &tokio::runtime::Handle,
-        open: Arc<dyn Fn(String) -> bool + Send + Sync>,
+        open: Arc<dyn Fn(Request) -> bool + Send + Sync>,
     ) -> io::Result<Option<Listener>> {
         let name = endpoint.0.clone();
         let mut server = match instance(&name, true) {
@@ -385,16 +415,21 @@ mod platform {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     use super::*;
 
     /// A runtime, an endpoint in a fresh data directory, and what the
-    /// "running app" received.
+    /// "running app" received: the links, and how often it was asked to
+    /// come to the front.
     struct Running {
         runtime: tokio::runtime::Runtime,
         endpoint: Endpoint,
         received: Arc<Mutex<Vec<String>>>,
+        focused: Arc<AtomicUsize>,
         _dir: TempDir,
     }
 
@@ -408,7 +443,6 @@ mod tests {
     }
 
     fn data_dir() -> TempDir {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "zmail-single-instance-{}-{}",
@@ -430,6 +464,7 @@ mod tests {
                 .expect("the runtime starts"),
             endpoint,
             received: Arc::default(),
+            focused: Arc::default(),
             _dir: dir,
         }
     }
@@ -437,14 +472,24 @@ mod tests {
     impl Running {
         fn listen(&self) -> io::Result<Option<Listener>> {
             let received = self.received.clone();
-            listen(&self.endpoint, self.runtime.handle(), move |link| {
-                received.lock().expect("not poisoned").push(link);
+            let focused = self.focused.clone();
+            listen(&self.endpoint, self.runtime.handle(), move |request| {
+                match request {
+                    Request::Mailto(link) => received.lock().expect("not poisoned").push(link),
+                    Request::Focus => {
+                        focused.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 true
             })
         }
 
         fn received(&self) -> Vec<String> {
             self.received.lock().expect("not poisoned").clone()
+        }
+
+        fn focused(&self) -> usize {
+            self.focused.load(Ordering::Relaxed)
         }
 
         /// Sends `payload` as it is and returns the answer.
@@ -466,21 +511,25 @@ mod tests {
 
     const LINK: &str = "mailto:help@example.com?subject=Order%2042&body=Hello";
 
+    fn link() -> Request {
+        Request::Mailto(LINK.to_owned())
+    }
+
     #[test]
     fn a_second_launch_hands_its_link_to_the_first() {
         let app = running();
         let _listener = app.listen().expect("it listens").expect("first instance");
-        assert_eq!(hand_off(&app.endpoint, LINK), HandOff::Delivered);
+        assert_eq!(hand_off(&app.endpoint, &link()), HandOff::Delivered);
         assert_eq!(app.received(), [LINK]);
     }
 
     #[test]
     fn with_no_app_running_the_link_is_not_delivered() {
         let app = running();
-        assert_eq!(hand_off(&app.endpoint, LINK), HandOff::NotDelivered);
+        assert_eq!(hand_off(&app.endpoint, &link()), HandOff::NotDelivered);
         // Once the app that started instead listens, later links reach it.
         let _listener = app.listen().expect("it listens").expect("first instance");
-        assert_eq!(hand_off(&app.endpoint, LINK), HandOff::Delivered);
+        assert_eq!(hand_off(&app.endpoint, &link()), HandOff::Delivered);
     }
 
     #[test]
@@ -488,7 +537,7 @@ mod tests {
         let app = running();
         let _first = app.listen().expect("it listens").expect("first instance");
         assert!(app.listen().expect("it checks").is_none());
-        assert_eq!(hand_off(&app.endpoint, LINK), HandOff::Delivered);
+        assert_eq!(hand_off(&app.endpoint, &link()), HandOff::Delivered);
         assert_eq!(app.received(), [LINK]);
     }
 
@@ -498,7 +547,7 @@ mod tests {
         let _listener = listen(&app.endpoint, app.runtime.handle(), |_| false)
             .expect("it listens")
             .expect("first instance");
-        assert_eq!(hand_off(&app.endpoint, LINK), HandOff::NotDelivered);
+        assert_eq!(hand_off(&app.endpoint, &link()), HandOff::NotDelivered);
     }
 
     #[test]
@@ -540,6 +589,28 @@ mod tests {
         // Anything else that isn't a link is still refused.
         assert_eq!(app.send_raw(b"focus please\n"), REFUSED);
         assert_eq!(app.send_raw(b"FOCUS\n"), REFUSED);
+        assert_eq!(app.focused(), 1);
+        assert_eq!(hand_off(&app.endpoint, &Request::Focus), HandOff::Delivered);
+        assert_eq!(app.focused(), 2);
+    }
+
+    #[test]
+    fn with_no_app_running_a_launch_with_no_link_starts_its_own_window() {
+        let app = running();
+        assert_eq!(
+            hand_off(&app.endpoint, &Request::Focus),
+            HandOff::NotDelivered
+        );
+        // An older Zmail, which only takes links, refuses it too.
+        let _listener = listen(&app.endpoint, app.runtime.handle(), |request| {
+            matches!(request, Request::Mailto(_))
+        })
+        .expect("it listens")
+        .expect("first instance");
+        assert_eq!(
+            hand_off(&app.endpoint, &Request::Focus),
+            HandOff::NotDelivered
+        );
     }
 
     #[test]
@@ -558,13 +629,13 @@ mod tests {
         // A socket nobody listens on any more.
         drop(std::os::unix::net::UnixListener::bind(app.endpoint.path()).expect("it binds"));
         assert!(app.endpoint.path().exists());
-        assert_eq!(hand_off(&app.endpoint, LINK), HandOff::NotDelivered);
+        assert_eq!(hand_off(&app.endpoint, &link()), HandOff::NotDelivered);
 
         let _listener = app
             .listen()
             .expect("it listens")
             .expect("the stale socket is replaced");
-        assert_eq!(hand_off(&app.endpoint, LINK), HandOff::Delivered);
+        assert_eq!(hand_off(&app.endpoint, &link()), HandOff::Delivered);
         assert_eq!(app.received(), [LINK]);
     }
 

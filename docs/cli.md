@@ -203,7 +203,7 @@ zmail-app index 1                        # one indexing pass, in the foreground
 
 ## Writing and sending
 
-`compose ACCOUNT [IDENTITY]` writes a draft at prompts and then sends it or keeps it. `drafts`, `draft`, `attach`, `detach` and `send` work on drafts by id, and `outbox`, `retry-outbox` and `process-outbox` on the outbox. `mailto URL` opens the desktop app on a new draft from a `mailto:` link; the system's mail link handler runs `zmail-app mailto:...` with the whole link. When a Zmail window is already open on the same store, the link goes to it (a compose window opens there) and the command exits; otherwise the window starts, and the compose window opens once the store is unlocked. See [Make Zmail your mail app](./install.md#make-zmail-your-mail-app).
+`compose ACCOUNT [IDENTITY]` writes a draft at prompts and then sends it or keeps it. `drafts`, `draft`, `attach`, `detach` and `send` work on drafts by id, and `outbox`, `retry-outbox` and `process-outbox` on the outbox. `mailto URL` opens the desktop app on a new draft from a `mailto:` link; the system's mail link handler runs `zmail-app mailto:...` with the whole link. When a Zmail window is already open on the same store, the link goes to it (a compose window opens there) and the command exits; otherwise the window starts, and the compose window opens once the store is unlocked, or, with no account yet, once the first-run setup has added one. `zmail-app` with no command, while a Zmail window is open on the same store, brings that window to the front and exits instead of opening a second one. See [Make Zmail your mail app](./install.md#make-zmail-your-mail-app).
 
 ## The mail store
 

@@ -107,7 +107,7 @@ fn run(command: Command, flags: cli::Flags) -> Result<()> {
         output::Format::Text
     };
     match command {
-        Command::Gui => launch_gui(None),
+        Command::Gui => launch_gui_or_bring_forward(),
         Command::Help(spec) => {
             match spec {
                 Some(spec) => print!("{}", cli::command_help(spec)),
@@ -186,18 +186,33 @@ fn run(command: Command, flags: cli::Flags) -> Result<()> {
 /// window.
 ///
 /// A malformed link falls back to a plain launch with a warning; with no
-/// account yet, the window opens on the first-run setup.
+/// account yet, the link waits while the first-run setup adds one, then
+/// opens (#640).
 fn launch_gui_with_mailto(url: String) -> Result<()> {
     if zmail_security::mailto::parse_mailto(&url).is_none() {
         eprintln!("warning: ignoring malformed mailto URL {}", line(&url));
-        return launch_gui(None);
+        return launch_gui_or_bring_forward();
     }
+    let request = single_instance::Request::Mailto(url.clone());
     if let Some(endpoint) = single_instance::Endpoint::for_data_dir(&data_dir()?)
-        && single_instance::hand_off(&endpoint, &url) == single_instance::HandOff::Delivered
+        && single_instance::hand_off(&endpoint, &request) == single_instance::HandOff::Delivered
     {
         return Ok(());
     }
     launch_gui(Some(url))
+}
+
+/// Starts the window, or, when Zmail already runs on this store, brings
+/// its window to the front and quits (#640).
+fn launch_gui_or_bring_forward() -> Result<()> {
+    if let Some(endpoint) = single_instance::Endpoint::for_data_dir(&data_dir()?)
+        && single_instance::hand_off(&endpoint, &single_instance::Request::Focus)
+            == single_instance::HandOff::Delivered
+    {
+        eprintln!("Zmail is already open on this store: its window was brought to the front.");
+        return Ok(());
+    }
+    launch_gui(None)
 }
 
 /// Starts the window, opening a compose window on `mailto` once the store
@@ -214,12 +229,15 @@ fn launch_gui(mailto: Option<String>) -> Result<()> {
     // Only one window per store takes the links (`single_instance`); a
     // second one, or one that can't listen, still works without.
     let listener = single_instance::Endpoint::for_data_dir(&data_dir()?).and_then(|endpoint| {
-        single_instance::listen(&endpoint, &handle, move |link| links.send(link))
-            .inspect_err(|error| {
-                eprintln!("note: links clicked while Zmail runs will open another window: {error}")
-            })
-            .ok()
-            .flatten()
+        single_instance::listen(&endpoint, &handle, move |request| match request {
+            single_instance::Request::Mailto(link) => links.send(link),
+            single_instance::Request::Focus => links.bring_forward(),
+        })
+        .inspect_err(|error| {
+            eprintln!("note: links clicked while Zmail runs will open another window: {error}")
+        })
+        .ok()
+        .flatten()
     });
     let initial_view = InitialView::Inbox;
     // The operating system's resume and network-up events, from the
