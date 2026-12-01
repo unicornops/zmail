@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.60.8](https://github.com/unicornops/zmail/compare/v0.60.7...v0.60.8) (2026-12-01)
+
+
+### Performance Improvements
+
+* **store,ui:** count Flagged by index and read the sidebar's counts off the UI thread after a change ([#661](https://github.com/unicornops/zmail/issues/661)) ([1acfea8](https://github.com/unicornops/zmail/commit/1acfea8b8170a429369747ea0a6232dcf7c11cbb))
+
 ## [0.60.7](https://github.com/unicornops/zmail/compare/v0.60.6...v0.60.7) (2026-12-01)
 
 
