@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.60.12](https://github.com/unicornops/zmail/compare/v0.60.11...v0.60.12) (2026-12-01)
+
+
+### Bug Fixes
+
+* **imap:** stop before LOGIN when LOGINDISABLED is still listed over TLS ([#667](https://github.com/unicornops/zmail/issues/667)) ([ca6bb1e](https://github.com/unicornops/zmail/commit/ca6bb1e5120aa4f37c9606975b4cdff2c812a676))
+
 ## [0.60.11](https://github.com/unicornops/zmail/compare/v0.60.10...v0.60.11) (2026-12-01)
 
 
