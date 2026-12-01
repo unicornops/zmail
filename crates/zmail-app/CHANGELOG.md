@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.60.10](https://github.com/unicornops/zmail/compare/v0.60.9...v0.60.10) (2026-12-01)
+
+
+### Bug Fixes
+
+* **deps:** move rPGP to the rebased #573 head for GHSA-v7wh-x8v3-vgrv and GHSA-h834-358q-rx97 ([#680](https://github.com/unicornops/zmail/issues/680)) ([e6280cb](https://github.com/unicornops/zmail/commit/e6280cb06af0ed189fd33f09c0f27b3414900748))
+
 ## [0.60.9](https://github.com/unicornops/zmail/compare/v0.60.8...v0.60.9) (2026-12-01)
 
 
