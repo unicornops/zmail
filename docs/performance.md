@@ -1266,17 +1266,21 @@ Deterministic, in SQLite VM steps:
 
 `performance_budgets`, release, AMD Ryzen 5 3600, `main` (d52381a7)
 against this change, three sizes back to back for each. Load average
-1.9 to 3.2 before and 1.9 to 8.0 after. Times in ms:
+1.9 to 5.6 before; 1.9 to 8.0 for the first run after, and 1.9 to 6.2
+for a second with `ZMAIL_PERF_GATE=5` and `ZMAIL_PERF_ACTION_GATE=1`,
+which passed at all three sizes. Times in ms; two values after are the
+two runs:
 
 | Measurement | Budget | 10k before | 10k after | 100k before | 100k after | 1M before | 1M after |
 |---|---|---|---|---|---|---|---|
-| Slowest scroll frame, no sync | 8.33 | 11.63 | 11.65 | 14.25 | 12.00 | 104.88 | **12.04** |
-| Slowest scroll frame, a sync writing | 8.33 | 13.29 | 13.46 | 22.96 | 13.06 | 119.84 | **23.91** |
-| Scrollbar jump, median / max | 16.67 | 4.43 / 6.24 | 4.48 / 6.25 | 7.09 / 8.37 | 7.02 / 8.80 | 11.41 / 13.11 | 11.11 / 12.38 |
-| Mark read, median | 100 | 3.20 | 3.23 | 4.09 | 5.05 | 3.75 | 3.74 |
-| Flag, median | 100 | 2.81 | 2.85 | 3.65 | 4.25 | 3.29 | 3.37 |
-| Archive, median | 100 | 4.54 | 4.20 | 4.49 | 4.88 | 4.89 | 4.93 |
-| Sync write of 1,024 messages (its own thread), median | none | 183.1 | 191.2 | 181.6 | 206.2 | 213.1 | 225.6 |
+| Slowest scroll frame, no sync | 8.33 | 11.63 | 11.65, 11.59 | 14.25 | 12.00, 11.61 | 104.88 | **12.04, 12.20** |
+| Slowest scroll frame, a sync writing | 8.33 | 13.29 | 13.46, 13.89 | 22.96 | 13.06, 13.63 | 119.84 | **23.91, 13.48** |
+| Scrollbar jump, median | 16.67 | 4.43 | 4.48, 4.50 | 7.09 | 7.02, 7.09 | 11.41 | 11.11, 10.52 |
+| Scrollbar jump, max | 16.67 | 6.24 | 6.25, 6.22 | 8.37 | 8.80, 8.52 | 13.11 | 12.38, 11.43 |
+| Mark read, median | 100 | 3.20 | 3.23, 3.25 | 4.09 | 5.05, 4.14 | 3.75 | 3.74, 3.90 |
+| Flag, median | 100 | 2.81 | 2.85, 2.87 | 3.65 | 4.25, 3.73 | 3.29 | 3.37, 3.34 |
+| Archive, median | 100 | 4.54 | 4.20, 4.33 | 4.49 | 4.88, 4.35 | 4.89 | 4.93, 4.81 |
+| Sync write of 1,024 messages (its own thread), median | none | 183.1 | 191.2, 190.1 | 181.6 | 206.2, 193.0 | 213.1 | 225.6, 225.5 |
 
 The slowest frame at a million is now what it is at 10,000: drawing,
 not the store. The scrollbar drag is unchanged and inside its 60 Hz
