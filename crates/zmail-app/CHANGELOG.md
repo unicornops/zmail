@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.65.2](https://github.com/unicornops/zmail/compare/v0.65.1...v0.65.2) (2026-12-02)
+
+
+### Bug Fixes
+
+* **proton:** blind RSA decryption and signing in rPGP ([#700](https://github.com/unicornops/zmail/issues/700)) ([0dc40dd](https://github.com/unicornops/zmail/commit/0dc40dd8f599b4e75065eca39d1c352bdda181ab)), closes [#681](https://github.com/unicornops/zmail/issues/681)
+
 ## [0.65.1](https://github.com/unicornops/zmail/compare/v0.65.0...v0.65.1) (2026-12-02)
 
 
