@@ -1,8 +1,9 @@
 //! Partial writes keep the mailbox counters and the address history up
-//! to date from what they add (#478). These tests hold that to two
-//! things: the result is what counting every thread and rebuilding the
-//! history after every write gave, and the work one write does no longer
-//! grows with the mirror.
+//! to date from what they add (#478), and every write keeps the history
+//! up to date from what it adds and takes away (#629). These tests hold
+//! that to two things: the result is what counting every thread and
+//! rebuilding the history after every write gave, and the work one write
+//! does no longer grows with the mirror.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -316,6 +317,23 @@ impl Mirror {
             .expect("history")
     }
 
+    /// Every `address_history_times` row of the account (#629).
+    fn times(&self) -> Vec<String> {
+        let conn = self.store.connection().expect("connection");
+        let mut statement = conn
+            .prepare(
+                "SELECT address || '|' || named || '|' || used_at || '|' || name || '|' || uses \
+                 FROM address_history_times WHERE account_id = ?1 \
+                 ORDER BY address, named, used_at, name",
+            )
+            .expect("statement");
+        statement
+            .query_map(params![self.account_id], |row| row.get(0))
+            .expect("rows")
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .expect("times")
+    }
+
     /// Each mailbox's stored counters.
     fn counters(&self) -> Vec<(String, usize, usize)> {
         let mut counters: Vec<(String, usize, usize)> = self
@@ -517,11 +535,17 @@ fn next_write(
 
 /// Whatever is written, in whatever order, the counters and the history
 /// are what counting and rebuilding after every write give, and what a
-/// rebuild from the mirror gives.
+/// rebuild from the mirror gives. That holds after every write, the
+/// user's too: a conversation deleted for good (the account has no
+/// Trash) or moved into or out of Spam changes the history at once
+/// (#629). Only a change to the account's own addresses rebuilds it.
 #[test]
 fn any_sequence_of_writes_matches_counting_and_rebuilding_every_time() {
     let mut saved_rebuilds = 0;
     for seed in 0..8 {
+        // A new account's history starts stale, and a change to its own
+        // addresses marks it stale: those rebuild, nothing else does.
+        let mut stale_marks = 1;
         let mut random = Random(seed * 7_919 + 1);
         let mut incremental = Mirror::new(false);
         let mut counting = Mirror::new(true);
@@ -530,12 +554,22 @@ fn any_sequence_of_writes_matches_counting_and_rebuilding_every_time() {
         let mut next_number = 0;
         for step in 0..80 {
             let write = next_write(&mut random, &mut server, &mut listed, &mut next_number);
+            if let Write::Delta(delta) = &write
+                && delta.identities.is_some()
+            {
+                stale_marks += 1;
+            }
             incremental.apply(&write);
             counting.apply(&write);
             assert_eq!(
                 incremental.history(),
                 counting.history(),
                 "address history, seed {seed} step {step}"
+            );
+            assert_eq!(
+                incremental.times(),
+                counting.times(),
+                "address history times, seed {seed} step {step}"
             );
             assert_eq!(
                 incremental.counters(),
@@ -548,24 +582,22 @@ fn any_sequence_of_writes_matches_counting_and_rebuilding_every_time() {
                 "counted threads, seed {seed} step {step}"
             );
         }
-        // Local changes leave the history stale until a sync changes mail;
-        // one more stretch brings both up to date.
-        let last = Write::Merge(snapshot(mailboxes_of([(
-            &"last".to_owned(),
-            &ServerMessage::random(&mut random, 99),
-        )])));
-        incremental.apply(&last);
-        counting.apply(&last);
         let history = incremental.history();
-        assert_eq!(history, counting.history(), "seed {seed}");
+        let times = incremental.times();
         assert_eq!(history, incremental.rebuilt_history(), "seed {seed}");
+        assert_eq!(times, incremental.times(), "seed {seed}");
         assert!(!history.is_empty());
-        assert!(incremental.rebuilds < counting.rebuilds);
+        assert!(
+            incremental.rebuilds <= stale_marks,
+            "seed {seed}: {} rebuilds, {stale_marks} stale marks",
+            incremental.rebuilds
+        );
         saved_rebuilds += counting.rebuilds - incremental.rebuilds;
     }
     eprintln!("{saved_rebuilds} rebuilds saved");
-    // The sessions are mostly additive, so most rebuilds are not needed.
-    assert!(saved_rebuilds > 100, "{saved_rebuilds} rebuilds saved");
+    // Every write that changes mail rebuilt before; now only the few that
+    // change the account's addresses do.
+    assert!(saved_rebuilds > 400, "{saved_rebuilds} rebuilds saved");
 }
 
 fn message(id: &str, sender: &str, recipients: &str, at: &str) -> (String, ServerMessage) {
@@ -661,15 +693,129 @@ fn a_message_back_under_a_new_remote_id_is_not_counted_twice() {
         message_ids: vec!["m1".to_owned(), "m1-moved".to_owned()],
         ..MailDelta::default()
     }));
-    assert_eq!(mirror.rebuilds, rebuilds + 1, "removed mail rebuilds");
+    assert_eq!(mirror.rebuilds, rebuilds, "removed mail does not rebuild");
     assert_eq!(
         mirror.history(),
         ["ann@example.com|Ann|0|2|2026-09-01T00:00:00Z|2026-09-01T00:00:00Z|0"]
     );
+    assert_eq!(mirror.history(), mirror.rebuilt_history());
 }
 
 #[test]
-fn what_the_user_removes_is_followed_by_the_next_sync_that_changes_mail() {
+fn what_the_user_removes_leaves_the_history_at_once() {
+    let mut mirror = Mirror::new(false);
+    let empty = |name: &str, role: &str| MailboxSnapshot {
+        name: name.to_owned(),
+        role: Some(role.to_owned()),
+        ..MailboxSnapshot::default()
+    };
+    mirror.apply(&Write::Merge(snapshot(vec![
+        empty("Spam", "junk"),
+        empty("Archive", "archive"),
+    ])));
+    mirror.apply(&stretch(&[
+        message(
+            "m1",
+            "Ann <ann@example.com>",
+            OWN,
+            "2026-09-01T00:00:00+00:00",
+        ),
+        message(
+            "m2",
+            "Bea <bea@example.com>",
+            OWN,
+            "2026-09-02T00:00:00+00:00",
+        ),
+        message(
+            "m3",
+            "Ann Archer <ann@example.com>",
+            OWN,
+            "2026-09-03T00:00:00+00:00",
+        ),
+    ]));
+    // A new account's history starts stale, so its first write rebuilt.
+    assert_eq!(mirror.rebuilds, 1);
+    assert_eq!(
+        mirror.history()[0],
+        "ann@example.com|Ann Archer|0|4|2026-09-03T00:00:00Z|2026-09-03T00:00:00Z|0"
+    );
+
+    // Ann's newest message deleted here for good from both of its
+    // mailboxes (the account has no Trash): her last use and name go back
+    // to the message before.
+    mirror.apply(&Write::Delete("INBOX", "conversation-m3".to_owned()));
+    mirror.apply(&Write::Delete("All Mail", "conversation-m3".to_owned()));
+    assert_eq!(
+        mirror.history(),
+        [
+            "ann@example.com|Ann|0|2|2026-09-01T00:00:00Z|2026-09-01T00:00:00Z|0",
+            "bea@example.com|Bea|0|2|2026-09-02T00:00:00Z|2026-09-02T00:00:00Z|0",
+        ]
+    );
+    // Bea's moved into Spam from the Inbox, then from All Mail: she goes.
+    mirror.apply(&Write::Move("INBOX", "conversation-m2".to_owned(), "Spam"));
+    assert_eq!(mirror.history()[1].split('|').nth(3), Some("1"));
+    mirror.apply(&Write::Move(
+        "All Mail",
+        "conversation-m2".to_owned(),
+        "Spam",
+    ));
+    assert_eq!(mirror.history().len(), 1);
+    assert_eq!(mirror.history(), mirror.rebuilt_history());
+    // And back out of Spam into the Archive: she is back as she was.
+    mirror.apply(&Write::Move(
+        "Spam",
+        "conversation-m2".to_owned(),
+        "Archive",
+    ));
+    assert_eq!(
+        mirror.history()[1],
+        "bea@example.com|Bea|0|1|2026-09-02T00:00:00Z|2026-09-02T00:00:00Z|0"
+    );
+    assert_eq!(mirror.rebuilds, 1, "no change rebuilt");
+    assert_eq!(mirror.history(), mirror.rebuilt_history());
+}
+
+#[test]
+fn a_time_written_another_way_is_followed_without_a_rebuild() {
+    let mut mirror = Mirror::new(false);
+    mirror.apply(&stretch(&[message(
+        "m1",
+        "Ann <ann@example.com>",
+        OWN,
+        "2026-09-01T00:00:00+00:00",
+    )]));
+    let rebuilds = mirror.rebuilds;
+    // The same second, written with another offset and a fraction, under
+    // a greater name: the names tie on the time, so the greater wins.
+    mirror.apply(&stretch(&[message(
+        "m2",
+        "Anne <ann@example.com>",
+        OWN,
+        "2026-09-01T02:00:00.25+02:00",
+    )]));
+    assert_eq!(mirror.rebuilds, rebuilds);
+    assert_eq!(
+        mirror.history(),
+        ["ann@example.com|Anne|0|4|2026-09-01T00:00:00Z|2026-09-01T00:00:00Z|0"]
+    );
+    assert_eq!(mirror.history(), mirror.rebuilt_history());
+    // Taking it away again leaves the first name.
+    mirror.apply(&Write::Delete("INBOX", "conversation-m2".to_owned()));
+    mirror.apply(&Write::Delete("All Mail", "conversation-m2".to_owned()));
+    assert_eq!(
+        mirror.history(),
+        ["ann@example.com|Ann|0|2|2026-09-01T00:00:00Z|2026-09-01T00:00:00Z|0"]
+    );
+    assert_eq!(mirror.history(), mirror.rebuilt_history());
+}
+
+/// A row the history never counted is taken away: the history had
+/// drifted from the mirror, so the sync's write rebuilds it, and the
+/// user's change marks it stale for the next sync instead of rebuilding
+/// on the window's thread.
+#[test]
+fn taking_away_what_was_never_counted_rebuilds() {
     let mut mirror = Mirror::new(false);
     mirror.apply(&stretch(&[
         message(
@@ -685,68 +831,41 @@ fn what_the_user_removes_is_followed_by_the_next_sync_that_changes_mail() {
             "2026-09-02T00:00:00+00:00",
         ),
     ]));
-    // A new account's history starts stale, so its first write rebuilt.
-    assert_eq!(mirror.rebuilds, 1);
-
-    // Deleted here from both of its mailboxes: Ann's mail is gone.
+    let forget = |mirror: &Mirror, address: &str| {
+        let conn = mirror.store.connection().expect("connection");
+        conn.execute(
+            "DELETE FROM address_history_times WHERE address = ?1",
+            params![address],
+        )
+        .expect("forgotten");
+    };
+    forget(&mirror, "ann@example.com");
+    let rebuilds = mirror.rebuilds;
     mirror.apply(&Write::Delete("INBOX", "conversation-m1".to_owned()));
-    mirror.apply(&Write::Delete("All Mail", "conversation-m1".to_owned()));
-    assert_eq!(mirror.history().len(), 2, "not until a sync changes mail");
-
+    assert_eq!(
+        mirror.rebuilds, rebuilds,
+        "the user's change does not rebuild"
+    );
     mirror.apply(&stretch(&[message(
         "m3",
         "Cy <cy@example.org>",
         OWN,
-        "2026-08-01T00:00:00+00:00",
+        "2026-09-03T00:00:00+00:00",
     )]));
-    assert_eq!(mirror.rebuilds, 2, "the stale history is rebuilt");
-    let addresses: Vec<String> = mirror
-        .history()
-        .iter()
-        .map(|row| row.split('|').next().unwrap_or_default().to_owned())
-        .collect();
-    assert_eq!(addresses, ["bea@example.com", "cy@example.org"]);
-
-    // The next stretch adds again.
-    mirror.apply(&stretch(&[message(
-        "m4",
-        "Dee <dee@example.org>",
-        OWN,
-        "2026-07-01T00:00:00+00:00",
-    )]));
-    assert_eq!(mirror.rebuilds, 2);
+    assert_eq!(mirror.rebuilds, rebuilds + 1, "the next sync's write does");
     assert_eq!(mirror.history(), mirror.rebuilt_history());
-}
 
-#[test]
-fn a_time_that_is_not_utc_seconds_is_left_to_the_rebuild() {
-    let mut mirror = Mirror::new(false);
-    mirror.apply(&stretch(&[message(
-        "m0",
-        "Bea <bea@example.com>",
-        OWN,
-        "2026-09-02T00:00:00+00:00",
-    )]));
-    mirror.apply(&Write::Delete("INBOX", "conversation-m0".to_owned()));
-    mirror.apply(&Write::Delete("All Mail", "conversation-m0".to_owned()));
-    mirror.apply(&stretch(&[message(
-        "m1",
-        "Ann <ann@example.com>",
-        OWN,
-        "2026-09-01T00:00:00+00:00",
-    )]));
-    let rebuilds = mirror.rebuilds;
-    mirror.apply(&stretch(&[message(
-        "m2",
-        "Ann <ann@example.com>",
-        OWN,
-        "2026-09-01T02:00:00+02:00",
-    )]));
-    assert_eq!(mirror.rebuilds, rebuilds + 1);
+    forget(&mirror, "bea@example.com");
+    mirror.apply(&Write::Delta(MailDelta {
+        message_ids: vec!["m2".to_owned()],
+        ..MailDelta::default()
+    }));
     assert_eq!(
-        mirror.history(),
-        ["ann@example.com|Ann|0|4|2026-09-01T00:00:00Z|2026-09-01T00:00:00Z|0"]
+        mirror.rebuilds,
+        rebuilds + 2,
+        "a sync's write rebuilds at once"
     );
+    assert_eq!(mirror.history(), mirror.rebuilt_history());
 }
 
 /// Runs `write` and returns the SQLite virtual machine steps the store's
@@ -904,8 +1023,9 @@ fn seeded_proton_mirror(conversations: usize) -> (LocalStore, i64, usize) {
 /// to it as any other write does. Before, every move marked the history
 /// stale, and the next write rebuilt it from the whole mirror: 0.8 s at
 /// 100,000 conversations and 5.8 s at a million, past the 5 s a user's
-/// change waited for the write lock. A move into or out of Spam still
-/// changes what the history counts, so the write after it still rebuilds.
+/// change waited for the write lock. Since #629 a move into or out of
+/// Spam, and a delete for good, adjust the history themselves, so the
+/// write after them is no different either.
 #[test]
 fn the_sync_write_after_an_archive_costs_what_any_other_does() {
     let (store, account_id, mut held) = seeded_proton_mirror(20_000);
@@ -957,11 +1077,48 @@ fn the_sync_write_after_an_archive_costs_what_any_other_does() {
         assert_eq!(rebuilt, 0, "the stretch after {name} rebuilt the history");
     }
 
-    // Junk is not counted, so a move into Spam is followed by a rebuild.
-    store.move_thread(conversation, spam).expect("move works");
-    let (after_spam, rebuilt) = next_stretch(&store);
-    assert_eq!(rebuilt, 1, "the stretch after a move into Spam rebuilds");
-    eprintln!("the stretch after a move into Spam: {after_spam} steps");
+    // Junk is not counted: a move into Spam takes the conversation's mail
+    // out of the history, a move out puts it back, and a delete from the
+    // Trash takes it out for good, each at once (#629).
+    let trash = role("trash");
+    let changes: [(&str, &dyn Fn()); 4] = [
+        ("a move into Spam", &|| {
+            store.move_thread(conversation, spam).expect("move works");
+        }),
+        ("a move out of Spam", &|| {
+            store.move_thread(conversation, inbox).expect("move works");
+        }),
+        ("a Delete into the Trash", &|| {
+            store.delete_thread(conversation).expect("delete works");
+        }),
+        ("a delete for good from the Trash", &|| {
+            assert_eq!(
+                store
+                    .thread_state(conversation)
+                    .expect("state")
+                    .map(|state| state.mailbox_id),
+                Some(trash)
+            );
+            store.delete_thread(conversation).expect("delete works");
+        }),
+    ];
+    for (name, change) in changes {
+        let rebuilds = REBUILDS.with(std::cell::Cell::get);
+        change();
+        assert_eq!(
+            REBUILDS.with(std::cell::Cell::get),
+            rebuilds,
+            "{name} rebuilt the history"
+        );
+        let (after, rebuilt) = next_stretch(&store);
+        eprintln!("the stretch after {name}: {after} steps");
+        assert!(
+            after * 2 < normal * 3,
+            "the stretch after {name} took {after} steps, against {normal} for a stretch \
+             after none"
+        );
+        assert_eq!(rebuilt, 0, "the stretch after {name} rebuilt the history");
+    }
 
     let mirror = Mirror {
         store,
@@ -970,4 +1127,118 @@ fn the_sync_write_after_an_archive_costs_what_any_other_does() {
         rebuilds: 0,
     };
     assert_eq!(mirror.history(), mirror.rebuilt_history());
+}
+
+/// A Proton-shaped mirror of `messages` messages, and the steps each
+/// change of #629 takes in it: a conversation deleted for good from the
+/// Trash, one moved into Spam and one moved out (each with the stretch
+/// written after it, which is where the rebuild the change asked for used
+/// to run), and a delta of one message deleted on the server.
+fn removal_steps(messages: usize) -> [u64; 4] {
+    let store = LocalStore::open_ephemeral().expect("store should open");
+    let account_id = store
+        .create_demo_account(ProtocolKind::Proton)
+        .expect("account should be created");
+    let mut held = 0;
+    while held < messages {
+        let end = messages.min(held + 4 * PROTON_STRETCH_MESSAGES);
+        store
+            .merge_account_snapshot(account_id, &proton_mirror_stretch(OWN, held..end))
+            .expect("the mirror should grow");
+        held = end;
+    }
+    let role = |role: &str| {
+        store
+            .mailbox_id_by_role(account_id, role)
+            .expect("the mailbox lookup works")
+            .expect("the mailbox exists")
+    };
+    let (inbox, trash, spam) = (role("inbox"), role("trash"), role("junk"));
+    let top = |mailbox: i64| store.list_threads(mailbox, 0..1).expect("lists")[0].id;
+    let (deleted, moved_in, moved_out) = (top(trash), top(inbox), top(spam));
+    let rebuilds = REBUILDS.with(std::cell::Cell::get);
+    let mut with_the_next_stretch = |change: &dyn Fn()| {
+        let stretch = proton_mirror_stretch(OWN, held..held + PROTON_STRETCH_MESSAGES);
+        held += PROTON_STRETCH_MESSAGES;
+        steps(&store, || {
+            change();
+            store
+                .merge_account_snapshot(account_id, &stretch)
+                .expect("the stretch is written");
+        })
+    };
+    let removed = [
+        with_the_next_stretch(&|| store.delete_thread(deleted).expect("delete works")),
+        with_the_next_stretch(&|| store.move_thread(moved_in, spam).expect("move works")),
+        with_the_next_stretch(&|| store.move_thread(moved_out, inbox).expect("move works")),
+        steps(&store, || {
+            let delta = MailDelta {
+                // The same message in both mirrors.
+                message_ids: vec!["proton-message-1000".to_owned()],
+                ..MailDelta::default()
+            };
+            store.apply_mail_delta(account_id, &delta).expect("delta");
+        }),
+    ];
+    if !ALWAYS_REBUILD.with(std::cell::Cell::get) {
+        assert_eq!(
+            REBUILDS.with(std::cell::Cell::get),
+            rebuilds,
+            "nothing rebuilt the history"
+        );
+    }
+    let mirror = Mirror {
+        store,
+        account_id,
+        counting: false,
+        rebuilds: 0,
+    };
+    assert_eq!(mirror.history(), mirror.rebuilt_history());
+    removed
+}
+
+/// The scaling guard of #629: a change that takes mail out of what the
+/// address history counts must cost about the same in a mirror sixteen
+/// times larger. Before, each of them rebuilt the history from the whole
+/// mirror: the user's change marked it stale for the next sync's write to
+/// rebuild, and a sync's write that removed mail rebuilt it itself, about
+/// 7 s at a million messages, all of it holding the write lock a window
+/// change waits for.
+#[test]
+fn taking_mail_away_costs_the_same_in_a_small_and_a_large_mirror() {
+    const SMALL: usize = 2 * PROTON_STRETCH_MESSAGES;
+    const LARGE: usize = 16 * SMALL;
+    let small = removal_steps(SMALL);
+    let large = removal_steps(LARGE);
+    for (index, name) in [
+        "a delete for good from the Trash, and the next stretch",
+        "a move into Spam, and the next stretch",
+        "a move out of Spam, and the next stretch",
+        "a delta of one message deleted on the server",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (small, large) = (small[index], large[index]);
+        eprintln!("{name}: {small} steps in {SMALL} messages, {large} in {LARGE}");
+        assert!(
+            large * 4 < small * 5,
+            "{name} took {small} steps in a mirror of {SMALL} messages and {large} in one \
+             of {LARGE}"
+        );
+    }
+
+    // The measure sees what it guards against: rebuilding the history on
+    // each of these changes, as before, costs far more in the larger
+    // mirror.
+    ALWAYS_REBUILD.with(|always| always.set(true));
+    let (small, large) = (removal_steps(SMALL), removal_steps(LARGE));
+    ALWAYS_REBUILD.with(|always| always.set(false));
+    for index in 0..4 {
+        eprintln!(
+            "rebuilding: {} steps in {SMALL} messages, {} in {LARGE}",
+            small[index], large[index]
+        );
+        assert!(large[index] > 2 * small[index]);
+    }
 }

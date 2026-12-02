@@ -16,21 +16,32 @@
 //!   back under a new remote id, never counts twice: nothing is counted
 //!   for a message, only for the rows the mirror holds.
 //!
-//!   A sync that removes or changes mail, and every full snapshot, runs
-//!   that rebuild, which reads all of the account's mail. A partial write
-//!   that only adds message rows (a stretch of a Proton account's older
-//!   mail, or new mail from its events) adds just those rows' addresses
-//!   instead ([`MirrorChanges`], [`apply_mirror_changes`]), so its cost
-//!   does not grow with the mirror (#478). Counts add up, and the last use
-//!   and the display name are each the greatest of what was seen, so
-//!   adding rows gives exactly what the rebuild would. Whatever else can
-//!   change the result marks the account's history stale, and the next
-//!   sync that changes mail rebuilds it: deleting a conversation here,
-//!   moving one into or out of junk, and a change to the account's own
-//!   addresses (triggers, see [`ADDRESS_HISTORY_INCREMENTAL_SCHEMA`] and
-//!   [`ADDRESS_HISTORY_JUNK_MOVES_SCHEMA`]). A move between two mailboxes
-//!   that both count, such as an Archive, changes nothing the history
-//!   counts, so it leaves the history as it is (#624).
+//!   That rebuild reads all of the account's mail, so writes do not run
+//!   it: each one hands the message rows it added to what the history
+//!   counts, and those it took away, to [`apply_mirror_changes`] (a sync's
+//!   write) or [`follow_local_changes`] (the user's change), which adjust
+//!   only the addresses of those rows, so the cost follows the change and
+//!   not the mirror (#478, #629). Counts are sums, so they move by what
+//!   was added and taken away. The last use and the display name are
+//!   maxima, which taking a row away can lower, so `address_history_times`
+//!   ([`ADDRESS_HISTORY_TIMES_SCHEMA`]) keeps how many of each address's
+//!   uses there are at each time and under each name, and each touched
+//!   address reads its newest use and newest name back from it through
+//!   its primary key.
+//!
+//!   What takes rows away: a conversation deleted here for good, moved
+//!   into junk (and moving one out adds its rows), a sync that removes
+//!   mail or a mailbox, and a conversation a sync rewrites with fewer or
+//!   other rows. A move between two mailboxes that both count, such as an
+//!   Archive, changes nothing the history counts (#624).
+//!
+//!   What still rebuilds is a change to the account's own addresses,
+//!   which decide what counts as sent (triggers, see
+//!   [`ADDRESS_HISTORY_INCREMENTAL_SCHEMA`]), and a send that stops
+//!   without being sent (below): each marks the account's history stale,
+//!   and the next sync that changes mail rebuilds it. So does a write
+//!   that would take away a use the history never counted, which can
+//!   only mean the history had drifted from the mirror.
 //! - **Outbox counts** go up by one for every recipient of each message
 //!   delivered from this device ([`record_outbox_recipients`]), so a
 //!   recipient is suggested at once, before the sent copy syncs back.
@@ -45,13 +56,13 @@
 //! received mail, and the weight decays in steps with the age of the last
 //! use. The account's own addresses are never suggested.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context as _, Result};
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 use zmail_core::{
     AddressSuggestion, MessageSnapshot,
-    participants::parse_address_list,
+    participants::{Participant, parse_address_list},
     time::{Stamp, parse_timestamp},
 };
 
@@ -84,14 +95,12 @@ const REBUILD_PENDING_KEY: &str = "address_history_rebuild";
 /// Lets partial writes add to the history instead of rebuilding it (#478).
 ///
 /// `mirror_named_at` is when the mail that gave `display_name` was
-/// received, so a write that adds older mail knows not to take its names.
-/// An `address_history_stale:<account id>` row in `app_settings` marks a
-/// history that no longer matches the mirror, for the next sync that
-/// changes mail to rebuild: the triggers set it when a conversation is
-/// deleted or moved to another mailbox (since
-/// [`ADDRESS_HISTORY_JUNK_MOVES_SCHEMA`], only into or out of junk) and
-/// when the account's own addresses change (they decide what counts as
-/// sent).
+/// received. An `address_history_stale:<account id>` row in `app_settings`
+/// marks a history that no longer matches the mirror, for the next sync
+/// that changes mail to rebuild: the triggers set it when the account's
+/// own addresses change (they decide what counts as sent). They also set
+/// it when a conversation was deleted or moved, until
+/// [`ADDRESS_HISTORY_TIMES_SCHEMA`] dropped those two (#629).
 /// Every existing account starts stale, so its first such sync fills in
 /// `mirror_named_at`. The mark goes with the account.
 pub(crate) const ADDRESS_HISTORY_INCREMENTAL_SCHEMA: &str = r#"
@@ -144,6 +153,7 @@ END;
 /// it holding the store's write lock. Between two mailboxes that both
 /// count, the move leaves every message row the history counts as it
 /// was, so the rebuild would give the same history.
+/// [`ADDRESS_HISTORY_TIMES_SCHEMA`] drops this trigger too.
 pub(crate) const ADDRESS_HISTORY_JUNK_MOVES_SCHEMA: &str = r#"
 DROP TRIGGER IF EXISTS address_history_stale_thread_move;
 CREATE TRIGGER address_history_stale_thread_move
@@ -154,6 +164,40 @@ BEGIN
     INSERT OR REPLACE INTO app_settings(key, value)
     SELECT 'address_history_stale:' || account_id, '1' FROM mailboxes WHERE id = new.mailbox_id;
 END;
+"#;
+
+/// Lets a write that takes mail away adjust the history instead of
+/// rebuilding it (#629).
+///
+/// Each row is how many of an address's counted uses (one per message row,
+/// as the mirror counts are) were at `used_at` under `name`: the time as
+/// the history writes it, to the second in UTC, or empty when the
+/// message's time does not parse; the display name the use gave, trimmed,
+/// or empty, with `named` set when it is not, so an address's newest use
+/// and newest name are each one step down its primary key. Taking a use
+/// away takes one from its row.
+///
+/// The two triggers that marked the history stale when a conversation was
+/// deleted or moved into or out of junk go: those writes now adjust it
+/// themselves. Every account starts stale, so its next sync that changes
+/// mail rebuilds the history and fills this table in.
+pub(crate) const ADDRESS_HISTORY_TIMES_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS address_history_times (
+    account_id INTEGER NOT NULL,
+    address TEXT NOT NULL,
+    named INTEGER NOT NULL,
+    used_at TEXT NOT NULL,
+    name TEXT NOT NULL,
+    uses INTEGER NOT NULL,
+    PRIMARY KEY (account_id, address, named, used_at, name),
+    FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
+) WITHOUT ROWID;
+
+DROP TRIGGER IF EXISTS address_history_stale_thread_delete;
+DROP TRIGGER IF EXISTS address_history_stale_thread_move;
+
+INSERT OR REPLACE INTO app_settings(key, value)
+SELECT 'address_history_stale:' || id, '1' FROM accounts;
 "#;
 
 /// The `app_settings` key that marks an account's history stale.
@@ -242,28 +286,137 @@ fn own_addresses(conn: &Connection, account_id: Option<i64>) -> Result<Vec<Strin
         .context("failed to load the identity addresses")
 }
 
+/// The first and last second of the years 0000 to 9999.
+const FOUR_DIGIT_YEARS: std::ops::RangeInclusive<i64> = -62_167_219_200..=253_402_300_799;
+
+/// A message's `received_at` as the history counts it: to the second, as
+/// it is written back ([`format_utc`]), so two uses in the same second
+/// are equally new however their times were written. A time outside the
+/// years 0000 to 9999 counts as none: written back, it would not sort
+/// with the others as text, which is how `address_history_times` finds
+/// an address's newest use.
 fn parse_utc(value: &str) -> Option<Stamp> {
     parse_timestamp(value)
+        .filter(|at| FOUR_DIGIT_YEARS.contains(&at.seconds()))
+        .map(Stamp::whole_second)
 }
 
 fn format_utc(at: Option<Stamp>) -> Option<String> {
     at.map(Stamp::format_utc)
 }
 
-/// Rebuilds an account's mirror counts from its mirrored mail.
+/// One counted use of an address by a message: the address, the display
+/// name it was given there (trimmed, or empty), and whether it was sent
+/// to (otherwise received from).
+struct Use {
+    address: String,
+    name: String,
+    sent: bool,
+}
+
+/// The uses one message with these address headers makes: sent to each
+/// recipient when the sender is one of the account's own addresses,
+/// otherwise received from the sender. Participants without an address,
+/// and the account's own, are left out.
+fn uses_of(own: &[String], sender: &str, recipients: &str) -> Vec<Use> {
+    let senders = parse_address_list(sender);
+    let is_outgoing = senders
+        .iter()
+        .any(|participant| own.contains(&participant.key()));
+    let (participants, sent) = if is_outgoing {
+        (parse_address_list(recipients), true)
+    } else {
+        (senders, false)
+    };
+    participants
+        .iter()
+        .filter_map(|participant| use_of(own, participant, sent))
+        .collect()
+}
+
+fn use_of(own: &[String], participant: &Participant, sent: bool) -> Option<Use> {
+    let address = participant.email.as_deref()?.trim().to_ascii_lowercase();
+    if !address.contains('@') || own.contains(&address) {
+        return None;
+    }
+    let name = participant
+        .name
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    Some(Use {
+        address,
+        name,
+        sent,
+    })
+}
+
+/// A use counted in the rebuild's per-time counts: the address's and the
+/// name's numbers ([`Interner`]) and the time.
+type TimedUse = (u32, u32, Option<Stamp>);
+
+/// The last pair of address headers the rebuild parsed, with their uses
+/// and the numbers of their addresses and names.
+struct ParsedHeaders {
+    sender: String,
+    recipients: String,
+    uses: Vec<(Use, u32, u32)>,
+}
+
+/// Gives each distinct string a small number, so the rebuild's per-time
+/// counts hold numbers rather than copies of addresses and names.
+#[derive(Default)]
+struct Interner {
+    ids: HashMap<String, u32>,
+    values: Vec<String>,
+}
+
+impl Interner {
+    fn id(&mut self, value: &str) -> u32 {
+        if let Some(id) = self.ids.get(value) {
+            return *id;
+        }
+        let id = self.values.len() as u32;
+        self.values.push(value.to_owned());
+        self.ids.insert(value.to_owned(), id);
+        id
+    }
+
+    /// Each id's place when the values are sorted.
+    fn ranks(&self) -> Vec<u32> {
+        let mut order: Vec<u32> = (0..self.values.len() as u32).collect();
+        order.sort_unstable_by(|left, right| {
+            self.values[*left as usize].cmp(&self.values[*right as usize])
+        });
+        let mut ranks = vec![0; order.len()];
+        for (rank, id) in order.into_iter().enumerate() {
+            ranks[id as usize] = rank as u32;
+        }
+        ranks
+    }
+}
+
+/// Rebuilds an account's mirror counts, and its `address_history_times`,
+/// from its mirrored mail.
 ///
-/// Messages are grouped by their sender and recipient strings in SQL, so
-/// only the distinct address headers are parsed, not every message.
+/// Messages are grouped by their address headers and time in SQL, which
+/// hands them over sorted by their headers, so each distinct pair of
+/// headers is parsed once, not every message.
 pub(crate) fn rebuild_account_address_history(
     transaction: &Transaction<'_>,
     account_id: i64,
 ) -> Result<()> {
     let own = own_addresses(transaction, Some(account_id))?;
-    let mut tallies: HashMap<String, Tally> = HashMap::new();
+    let mut addresses = Interner::default();
+    let mut names = Interner::default();
+    // Each address's tally, by its number.
+    let mut tallies: Vec<Tally> = Vec::new();
+    let mut times: HashMap<TimedUse, i64> = HashMap::new();
     {
         let mut statement = transaction.prepare(&format!(
             r#"
-            SELECT messages.sender, messages.recipients, COUNT(*), MAX(messages.received_at)
+            SELECT messages.sender, messages.recipients, messages.received_at, COUNT(*)
             FROM messages
             JOIN threads ON threads.id = messages.thread_id
             JOIN mailboxes ON mailboxes.id = threads.mailbox_id
@@ -271,19 +424,43 @@ pub(crate) fn rebuild_account_address_history(
               AND lower(COALESCE(mailboxes.role, '')) NOT IN ('junk', 'spam')
               AND (messages.message_id_header IS NULL
                    OR messages.message_id_header NOT IN ({SENT_FROM_HERE}))
-            GROUP BY messages.sender, messages.recipients
+            GROUP BY messages.sender, messages.recipients, messages.received_at
             "#
         ))?;
         let mut rows = statement.query(params![account_id])?;
+        let mut last: Option<ParsedHeaders> = None;
         while let Some(row) = rows.next()? {
-            let sender: String = row.get(0)?;
-            let recipients: String = row.get(1)?;
-            let count: i64 = row.get(2)?;
-            let at = row
-                .get::<_, Option<String>>(3)?
-                .as_deref()
-                .and_then(parse_utc);
-            tally_messages(&mut tallies, &own, &sender, &recipients, at, count);
+            let sender = row.get_ref(0)?.as_str()?;
+            let recipients = row.get_ref(1)?.as_str()?;
+            let count: i64 = row.get(3)?;
+            if last
+                .as_ref()
+                .is_none_or(|last| last.sender != sender || last.recipients != recipients)
+            {
+                let uses = uses_of(&own, sender, recipients)
+                    .into_iter()
+                    .map(|found| {
+                        let address = addresses.id(&found.address);
+                        let name = names.id(&found.name);
+                        (found, address, name)
+                    })
+                    .collect();
+                tallies.resize_with(addresses.values.len(), Tally::default);
+                last = Some(ParsedHeaders {
+                    sender: sender.to_owned(),
+                    recipients: recipients.to_owned(),
+                    uses,
+                });
+            }
+            let at = row.get_ref(2)?.as_str().ok().and_then(parse_utc);
+            let Some(last) = &last else {
+                continue;
+            };
+            for (found, address, name) in &last.uses {
+                let (sent, received) = if found.sent { (count, 0) } else { (0, count) };
+                tallies[*address as usize].add(Some(&found.name), at, sent, received);
+                *times.entry((*address, *name, at)).or_default() += count;
+            }
         }
     }
 
@@ -296,23 +473,8 @@ pub(crate) fn rebuild_account_address_history(
         params![account_id],
     )?;
     {
-        let mut upsert = transaction.prepare(
-            r#"
-            INSERT INTO address_history(
-                account_id, address, display_name, sent_count, received_count,
-                mirror_last_used_at, mirror_named_at
-            )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-            ON CONFLICT(account_id, address) DO UPDATE SET
-                display_name = CASE WHEN excluded.display_name = ''
-                    THEN address_history.display_name ELSE excluded.display_name END,
-                sent_count = excluded.sent_count,
-                received_count = excluded.received_count,
-                mirror_last_used_at = excluded.mirror_last_used_at,
-                mirror_named_at = excluded.mirror_named_at
-            "#,
-        )?;
-        for (address, tally) in &tallies {
+        let mut upsert = transaction.prepare(UPSERT_MIRROR_COUNTS)?;
+        for (address, tally) in addresses.values.iter().zip(&tallies) {
             upsert.execute(params![
                 account_id,
                 address,
@@ -331,6 +493,8 @@ pub(crate) fn rebuild_account_address_history(
         "#,
         params![account_id],
     )?;
+
+    write_time_counts(transaction, account_id, &addresses, &names, times)?;
     transaction.execute(
         "DELETE FROM app_settings WHERE key = ?1",
         params![stale_key(account_id)],
@@ -340,24 +504,171 @@ pub(crate) fn rebuild_account_address_history(
     Ok(())
 }
 
+/// One row of `address_history_times` as the rebuild works it out: the
+/// address's and the name's places in sorted order, whether there is a
+/// name, the time as written, and the number of uses.
+struct TimeRow {
+    address: u32,
+    address_rank: u32,
+    name: u32,
+    name_rank: u32,
+    named: bool,
+    used_at: String,
+    uses: i64,
+}
+
+/// A [`TimeRow`]'s key in `address_history_times`.
+fn time_key<'a>(
+    addresses: &'a Interner,
+    names: &'a Interner,
+    row: &'a TimeRow,
+) -> (&'a str, bool, &'a str, &'a str) {
+    (
+        addresses.values[row.address as usize].as_str(),
+        row.named,
+        row.used_at.as_str(),
+        names.values[row.name as usize].as_str(),
+    )
+}
+
+/// Brings an account's `address_history_times` to the rebuild's `times`,
+/// writing only the rows that differ: the stored rows are read in the
+/// order of the table's key and compared with the new ones sorted the
+/// same way. After a change to the account's own addresses most rows
+/// stay as they were, so the rebuild reads the table rather than
+/// rewriting all of it; the first rebuild after the upgrade that adds
+/// the table writes every row, in key order.
+fn write_time_counts(
+    transaction: &Transaction<'_>,
+    account_id: i64,
+    addresses: &Interner,
+    names: &Interner,
+    times: HashMap<TimedUse, i64>,
+) -> Result<()> {
+    let address_ranks = addresses.ranks();
+    let name_ranks = names.ranks();
+    let mut rows: Vec<TimeRow> = times
+        .into_iter()
+        .map(|((address, name, at), uses)| TimeRow {
+            address,
+            address_rank: address_ranks[address as usize],
+            name,
+            name_rank: name_ranks[name as usize],
+            named: !names.values[name as usize].is_empty(),
+            used_at: format_utc(at).unwrap_or_default(),
+            uses,
+        })
+        .collect();
+    // Strings sort here as SQLite's BINARY collation sorts them, byte by
+    // byte, and the ranks follow the strings, so this is the key's order.
+    rows.sort_unstable_by(|left, right| {
+        (left.address_rank, left.named, &left.used_at, left.name_rank).cmp(&(
+            right.address_rank,
+            right.named,
+            &right.used_at,
+            right.name_rank,
+        ))
+    });
+
+    // The rows to insert or update (by their place in `rows`), and the
+    // stored keys to delete.
+    let mut write: Vec<usize> = Vec::new();
+    let mut delete: Vec<(String, bool, String, String)> = Vec::new();
+    {
+        let mut statement = transaction.prepare(
+            r#"
+            SELECT address, named, used_at, name, uses FROM address_history_times
+            WHERE account_id = ?1
+            ORDER BY address, named, used_at, name
+            "#,
+        )?;
+        let mut stored = statement.query(params![account_id])?;
+        let mut next = 0;
+        while let Some(row) = stored.next()? {
+            let old = (
+                row.get_ref(0)?.as_str()?,
+                row.get::<_, bool>(1)?,
+                row.get_ref(2)?.as_str()?,
+                row.get_ref(3)?.as_str()?,
+            );
+            while next < rows.len() && time_key(addresses, names, &rows[next]) < old {
+                write.push(next);
+                next += 1;
+            }
+            if next < rows.len() && time_key(addresses, names, &rows[next]) == old {
+                if rows[next].uses != row.get::<_, i64>(4)? {
+                    write.push(next);
+                }
+                next += 1;
+            } else {
+                delete.push((old.0.to_owned(), old.1, old.2.to_owned(), old.3.to_owned()));
+            }
+        }
+        write.extend(next..rows.len());
+    }
+
+    let mut drop_time = transaction.prepare(
+        r#"
+        DELETE FROM address_history_times
+        WHERE account_id = ?1 AND address = ?2 AND named = ?3 AND used_at = ?4 AND name = ?5
+        "#,
+    )?;
+    for (address, named, used_at, name) in &delete {
+        drop_time.execute(params![account_id, address, named, used_at, name])?;
+    }
+    let mut set_time = transaction.prepare(
+        r#"
+        INSERT INTO address_history_times(account_id, address, named, used_at, name, uses)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        ON CONFLICT(account_id, address, named, used_at, name)
+            DO UPDATE SET uses = excluded.uses
+        "#,
+    )?;
+    for index in write {
+        let row = &rows[index];
+        let (address, named, used_at, name) = time_key(addresses, names, row);
+        set_time.execute(params![account_id, address, named, used_at, name, row.uses])?;
+    }
+    Ok(())
+}
+
+/// Writes an address's mirror counts, last use and newest name, keeping
+/// its display name when the mirror gives it none.
+const UPSERT_MIRROR_COUNTS: &str = r#"
+    INSERT INTO address_history(
+        account_id, address, display_name, sent_count, received_count,
+        mirror_last_used_at, mirror_named_at
+    )
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+    ON CONFLICT(account_id, address) DO UPDATE SET
+        display_name = CASE WHEN excluded.display_name = ''
+            THEN address_history.display_name ELSE excluded.display_name END,
+        sent_count = excluded.sent_count,
+        received_count = excluded.received_count,
+        mirror_last_used_at = excluded.mirror_last_used_at,
+        mirror_named_at = excluded.mirror_named_at
+"#;
+
 #[cfg(test)]
 thread_local! {
     /// Rebuilds run on this thread, for tests that a write did or did not
     /// need one.
     pub(crate) static REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Makes every partial write that changes mail rebuild the history and
-    /// count its mailboxes again, as all of them did before #478, for
-    /// tests that compare the two.
+    /// Makes every write that changes mail rebuild the history, and every
+    /// partial write count its mailboxes again, as all of them did before
+    /// #478 and #629, for tests that compare the two.
     pub(crate) static ALWAYS_REBUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// One message row the history counts: its address headers and when it
-/// was received.
+/// One message row the history counts: its address headers, when it was
+/// received and its Message-ID, so the sent copy of a message from this
+/// device is left out as the rebuild leaves it out.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct AddressUse {
     pub(crate) sender: String,
     pub(crate) recipients: String,
     pub(crate) received_at: String,
+    pub(crate) message_id: Option<String>,
 }
 
 impl AddressUse {
@@ -366,29 +677,35 @@ impl AddressUse {
             sender: message.sender.clone(),
             recipients: message.recipients.clone(),
             received_at: message.received_at.clone(),
+            message_id: message
+                .headers
+                .message_id
+                .clone()
+                .filter(|id| !id.is_empty()),
         }
+    }
+
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            sender: row.get(0)?,
+            recipients: row.get(1)?,
+            received_at: row.get(2)?,
+            message_id: row.get::<_, Option<String>>(3)?.filter(|id| !id.is_empty()),
+        })
     }
 }
 
-/// A message row a partial write added, with its Message-ID, so the sent
-/// copy of a message from this device is left out as the rebuild leaves
-/// it out.
-#[derive(Debug)]
-struct AddedUse {
-    row: AddressUse,
-    message_id: Option<String>,
-}
-
-/// What a partial write did to the mail the history counts: the message
-/// rows it added, or that only a rebuild can follow it.
+/// What a write did to the mail the history counts: the message rows it
+/// added and took away, or that only a rebuild can follow it.
 #[derive(Debug, Default)]
 pub(crate) struct MirrorChanges {
-    added: Vec<AddedUse>,
+    added: Vec<AddressUse>,
+    removed: Vec<AddressUse>,
     rebuild: bool,
 }
 
 impl MirrorChanges {
-    /// Mail left the mirror or changed in a way adding rows cannot
+    /// The write changed mail in a way adding and taking away rows cannot
     /// express.
     pub(crate) fn needs_rebuild(&mut self) {
         self.rebuild = true;
@@ -404,14 +721,29 @@ impl MirrorChanges {
         if junk || self.rebuild {
             return;
         }
-        for message in messages {
-            self.add(AddressUse::of(message), message_id(message));
+        self.added.extend(messages.into_iter().map(AddressUse::of));
+    }
+
+    /// Stored message rows the write took away, or moved into junk. Junk
+    /// was not counted.
+    pub(crate) fn removed(&mut self, junk: bool, rows: impl IntoIterator<Item = AddressUse>) {
+        if junk || self.rebuild {
+            return;
         }
+        self.removed.extend(rows);
+    }
+
+    /// Stored message rows moved out of junk, which now count.
+    pub(crate) fn restored(&mut self, rows: impl IntoIterator<Item = AddressUse>) {
+        if self.rebuild {
+            return;
+        }
+        self.added.extend(rows);
     }
 
     /// A stored conversation rewritten: `stored` are the rows it had and
     /// `messages` the rows it has now. Rows it kept change nothing; a row
-    /// it lost, or one whose addresses or time changed, needs a rebuild.
+    /// it lost is taken away, and a new one added.
     pub(crate) fn rewritten<'a>(
         &mut self,
         junk: bool,
@@ -429,62 +761,77 @@ impl MirrorChanges {
             let row = AddressUse::of(message);
             match kept.get_mut(&row) {
                 Some(count) if *count > 0 => *count -= 1,
-                _ => self.add(row, message_id(message)),
+                _ => self.added.push(row),
             }
         }
-        if kept.values().any(|count| *count > 0) {
-            self.rebuild = true;
+        for (row, count) in kept {
+            self.removed.extend(std::iter::repeat_n(row, count));
         }
     }
-
-    fn add(&mut self, row: AddressUse, message_id: Option<String>) {
-        // Adding a row gives what the rebuild gives when times compare the
-        // same as text and as instants: the rebuild takes the greatest
-        // `received_at` of equal headers as text. That holds for whole
-        // seconds in UTC, which is how the adapters that write partially
-        // (Proton) format them; anything else is left to the rebuild.
-        if is_utc_seconds(&row.received_at) {
-            self.added.push(AddedUse { row, message_id });
-        } else {
-            self.rebuild = true;
-        }
-    }
-}
-
-/// The Message-ID `message` is stored with.
-fn message_id(message: &MessageSnapshot) -> Option<String> {
-    message
-        .headers
-        .message_id
-        .clone()
-        .filter(|id| !id.is_empty())
-}
-
-/// Whether `value` is `YYYY-MM-DDTHH:MM:SS+00:00`.
-fn is_utc_seconds(value: &str) -> bool {
-    value.len() == 25 && value.ends_with("+00:00") && parse_timestamp(value).is_some()
 }
 
 /// The address headers of a mailbox's stored conversation, for
-/// [`MirrorChanges::rewritten`].
+/// [`MirrorChanges::rewritten`] and [`MirrorChanges::removed`].
 pub(crate) fn stored_address_uses(conn: &Connection, thread_id: i64) -> Result<Vec<AddressUse>> {
     conn.prepare_cached(
-        "SELECT sender, recipients, received_at FROM messages WHERE thread_id = ?1",
+        "SELECT sender, recipients, received_at, message_id_header FROM messages \
+         WHERE thread_id = ?1",
     )?
-    .query_map(params![thread_id], |row| {
-        Ok(AddressUse {
-            sender: row.get(0)?,
-            recipients: row.get(1)?,
-            received_at: row.get(2)?,
-        })
-    })?
+    .query_map(params![thread_id], AddressUse::from_row)?
     .collect::<rusqlite::Result<Vec<_>>>()
     .context("failed to load a conversation's address headers")
 }
 
-/// Brings an account's mirror counts up to date after a partial write
-/// that changed mail: adds the rows it added, or rebuilds when it did
-/// more than add, or when the history was already stale.
+/// The address headers of one stored message row, and whether its mailbox
+/// is junk, which the history does not count.
+pub(crate) fn stored_message_use(
+    conn: &Connection,
+    message_id: i64,
+) -> Result<Option<(bool, AddressUse)>> {
+    conn.prepare_cached(
+        r#"
+        SELECT messages.sender, messages.recipients, messages.received_at,
+               messages.message_id_header,
+               lower(COALESCE(mailboxes.role, '')) IN ('junk', 'spam')
+        FROM messages
+        JOIN threads ON threads.id = messages.thread_id
+        JOIN mailboxes ON mailboxes.id = threads.mailbox_id
+        WHERE messages.id = ?1
+        "#,
+    )?
+    .query_row(params![message_id], |row| {
+        Ok((row.get(4)?, AddressUse::from_row(row)?))
+    })
+    .optional()
+    .context("failed to load a message's address headers")
+}
+
+/// The address headers of every message row of a mailbox, for a write
+/// that removes the mailbox.
+pub(crate) fn mailbox_address_uses(conn: &Connection, mailbox_id: i64) -> Result<Vec<AddressUse>> {
+    conn.prepare_cached(
+        r#"
+        SELECT messages.sender, messages.recipients, messages.received_at,
+               messages.message_id_header
+        FROM messages
+        JOIN threads ON threads.id = messages.thread_id
+        WHERE threads.mailbox_id = ?1
+        "#,
+    )?
+    .query_map(params![mailbox_id], AddressUse::from_row)?
+    .collect::<rusqlite::Result<Vec<_>>>()
+    .context("failed to load a mailbox's address headers")
+}
+
+/// Whether the history skips the mail of a mailbox with this role.
+pub(crate) fn is_junk_role(role: Option<&str>) -> bool {
+    role.is_some_and(|role| role.eq_ignore_ascii_case("junk") || role.eq_ignore_ascii_case("spam"))
+}
+
+/// Brings an account's mirror counts up to date after a sync's write that
+/// changed mail: adjusts the addresses of the rows it added and took away,
+/// or rebuilds when the write asked for it, the history was already
+/// stale, or the history turns out not to have counted a row taken away.
 pub(crate) fn apply_mirror_changes(
     transaction: &Transaction<'_>,
     account_id: i64,
@@ -495,119 +842,239 @@ pub(crate) fn apply_mirror_changes(
         rebuild: changes.rebuild || ALWAYS_REBUILD.with(std::cell::Cell::get),
         ..changes
     };
-    if changes.rebuild || is_stale(transaction, account_id)? {
+    if changes.rebuild
+        || is_stale(transaction, account_id)?
+        || !adjust(transaction, account_id, &changes)?
+    {
         return rebuild_account_address_history(transaction, account_id);
-    }
-    if changes.added.is_empty() {
-        return Ok(());
-    }
-
-    let own = own_addresses(transaction, Some(account_id))?;
-    let mut sent_from_here = transaction.prepare_cached(&format!(
-        "SELECT EXISTS(SELECT 1 FROM ({SENT_FROM_HERE}) WHERE message_id_header = ?2)"
-    ))?;
-    let mut tallies: HashMap<String, Tally> = HashMap::new();
-    for AddedUse { row, message_id } in &changes.added {
-        if let Some(message_id) = message_id
-            && sent_from_here.query_row(params![account_id, message_id], |found| found.get(0))?
-        {
-            continue;
-        }
-        let at = parse_utc(&row.received_at);
-        tally_messages(&mut tallies, &own, &row.sender, &row.recipients, at, 1);
-    }
-    // The same row the rebuild would write for the mail before and these
-    // rows together: counts add up, and the last use and the name (with
-    // its time) are the greater of the two. Times are stored as UTC
-    // seconds, so they compare as text.
-    let mut upsert = transaction.prepare_cached(
-        r#"
-        INSERT INTO address_history(
-            account_id, address, display_name, sent_count, received_count,
-            mirror_last_used_at, mirror_named_at
-        )
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-        ON CONFLICT(account_id, address) DO UPDATE SET
-            display_name = CASE
-                WHEN excluded.display_name = '' THEN address_history.display_name
-                WHEN address_history.mirror_named_at IS NULL THEN excluded.display_name
-                WHEN excluded.mirror_named_at IS NULL THEN address_history.display_name
-                WHEN (excluded.mirror_named_at, excluded.display_name)
-                    > (address_history.mirror_named_at, address_history.display_name)
-                    THEN excluded.display_name
-                ELSE address_history.display_name END,
-            mirror_named_at = CASE
-                WHEN excluded.display_name = '' THEN address_history.mirror_named_at
-                ELSE MAX(COALESCE(address_history.mirror_named_at, excluded.mirror_named_at),
-                         COALESCE(excluded.mirror_named_at, address_history.mirror_named_at)) END,
-            sent_count = address_history.sent_count + excluded.sent_count,
-            received_count = address_history.received_count + excluded.received_count,
-            mirror_last_used_at = MAX(
-                COALESCE(address_history.mirror_last_used_at, excluded.mirror_last_used_at),
-                COALESCE(excluded.mirror_last_used_at, address_history.mirror_last_used_at))
-        "#,
-    )?;
-    for (address, tally) in &tallies {
-        upsert.execute(params![
-            account_id,
-            address,
-            tally.display_name,
-            tally.sent,
-            tally.received,
-            format_utc(tally.last_used_at),
-            format_utc(tally.named_at),
-        ])?;
     }
     Ok(())
 }
 
-/// Adds `count` messages with these address headers, the newest received
-/// at `at`, to `tallies`: sent to each recipient when the sender is one of
-/// the account's own addresses, otherwise received from the sender.
-fn tally_messages(
-    tallies: &mut HashMap<String, Tally>,
-    own: &[String],
-    sender: &str,
-    recipients: &str,
-    at: Option<Stamp>,
-    count: i64,
-) {
-    let senders = parse_address_list(sender);
-    let is_outgoing = senders
-        .iter()
-        .any(|participant| own.contains(&participant.key()));
-    if is_outgoing {
-        for recipient in parse_address_list(recipients) {
-            tally(tallies, own, &recipient, at, count, 0);
-        }
-    } else {
-        for sender in senders {
-            tally(tallies, own, &sender, at, 0, count);
-        }
+/// Brings an account's mirror counts up to date after the user's change
+/// (a conversation deleted for good, moved into or out of junk), which
+/// runs on the window's thread: it adjusts the addresses of the rows the
+/// change added or took away, and never rebuilds. A history already stale
+/// is left for the next sync that changes mail to rebuild, and so is one
+/// that turns out not to have counted a row taken away.
+pub(crate) fn follow_local_changes(
+    transaction: &Transaction<'_>,
+    account_id: i64,
+    changes: MirrorChanges,
+) -> Result<()> {
+    #[cfg(test)]
+    if ALWAYS_REBUILD.with(std::cell::Cell::get) {
+        return rebuild_account_address_history(transaction, account_id);
     }
+    if changes.rebuild {
+        return mark_stale(transaction, account_id);
+    }
+    if is_stale(transaction, account_id)? || adjust(transaction, account_id, &changes)? {
+        return Ok(());
+    }
+    mark_stale(transaction, account_id)
 }
 
-/// Adds one use of `participant` to `tallies`, unless it has no address or
-/// is one of the account's own.
-fn tally(
-    tallies: &mut HashMap<String, Tally>,
-    own: &[String],
-    participant: &zmail_core::participants::Participant,
-    at: Option<Stamp>,
-    sent: i64,
-    received: i64,
-) {
-    let Some(email) = participant.email.as_deref().map(str::trim) else {
-        return;
-    };
-    let address = email.to_ascii_lowercase();
-    if !address.contains('@') || own.contains(&address) {
-        return;
+/// A use's time and name, as `address_history_times` keys it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TimeKey {
+    address: String,
+    used_at: String,
+    name: String,
+}
+
+/// Adjusts the history by the rows `changes` added and took away, and
+/// returns whether it could: `false` when a row taken away was not
+/// counted, so the history no longer matches the mirror (its rows may
+/// then be half-adjusted, for the caller's rebuild to replace).
+fn adjust(transaction: &Transaction<'_>, account_id: i64, changes: &MirrorChanges) -> Result<bool> {
+    if changes.added.is_empty() && changes.removed.is_empty() {
+        return Ok(true);
     }
-    tallies
-        .entry(address)
-        .or_default()
-        .add(participant.name.as_deref(), at, sent, received);
+    let own = own_addresses(transaction, Some(account_id))?;
+    let mut sent_from_here = transaction.prepare_cached(&format!(
+        "SELECT EXISTS(SELECT 1 FROM ({SENT_FROM_HERE}) WHERE message_id_header = ?2)"
+    ))?;
+    // Each address's change in sent and received counts, and each time
+    // and name's change in uses.
+    let mut counts: HashMap<String, (i64, i64)> = HashMap::new();
+    let mut times: HashMap<TimeKey, i64> = HashMap::new();
+    for (rows, sign) in [(&changes.added, 1), (&changes.removed, -1)] {
+        for row in rows {
+            if let Some(message_id) = &row.message_id
+                && sent_from_here
+                    .query_row(params![account_id, message_id], |found| found.get(0))?
+            {
+                continue;
+            }
+            let used_at = format_utc(parse_utc(&row.received_at)).unwrap_or_default();
+            for found in uses_of(&own, &row.sender, &row.recipients) {
+                let count = counts.entry(found.address.clone()).or_default();
+                if found.sent {
+                    count.0 += sign;
+                } else {
+                    count.1 += sign;
+                }
+                *times
+                    .entry(TimeKey {
+                        address: found.address,
+                        used_at: used_at.clone(),
+                        name: found.name,
+                    })
+                    .or_default() += sign;
+            }
+        }
+    }
+
+    // A message moved between two mailboxes that both count, such as a
+    // label taken off and another put on, adds and takes away the same
+    // uses: nothing is written for it.
+    let mut touched: HashSet<&str> = HashSet::new();
+    {
+        let mut write_time = transaction.prepare_cached(
+            r#"
+            INSERT INTO address_history_times(account_id, address, named, used_at, name, uses)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(account_id, address, named, used_at, name)
+                DO UPDATE SET uses = uses + excluded.uses
+            RETURNING uses
+            "#,
+        )?;
+        let mut drop_time = transaction.prepare_cached(
+            r#"
+            DELETE FROM address_history_times
+            WHERE account_id = ?1 AND address = ?2 AND named = ?3 AND used_at = ?4 AND name = ?5
+            "#,
+        )?;
+        // In the order of the table's key, so neighbouring rows are
+        // written together.
+        let mut ordered: Vec<(&TimeKey, &i64)> = times.iter().collect();
+        ordered.sort_unstable_by(|(left, _), (right, _)| {
+            (
+                &left.address,
+                !left.name.is_empty(),
+                &left.used_at,
+                &left.name,
+            )
+                .cmp(&(
+                    &right.address,
+                    !right.name.is_empty(),
+                    &right.used_at,
+                    &right.name,
+                ))
+        });
+        for (key, change) in ordered {
+            if *change == 0 {
+                continue;
+            }
+            touched.insert(&key.address);
+            let named = !key.name.is_empty();
+            let uses: i64 = write_time.query_row(
+                params![
+                    account_id,
+                    key.address,
+                    named,
+                    key.used_at,
+                    key.name,
+                    change
+                ],
+                |row| row.get(0),
+            )?;
+            if uses < 0 {
+                return Ok(false);
+            }
+            if uses == 0 {
+                drop_time.execute(params![
+                    account_id,
+                    key.address,
+                    named,
+                    key.used_at,
+                    key.name
+                ])?;
+            }
+        }
+    }
+    touched.extend(
+        counts
+            .iter()
+            .filter(|(_, (sent, received))| *sent != 0 || *received != 0)
+            .map(|(address, _)| address.as_str()),
+    );
+
+    let mut stored = transaction.prepare_cached(
+        r#"
+        SELECT sent_count, received_count, outbox_sent_count FROM address_history
+        WHERE account_id = ?1 AND address = ?2
+        "#,
+    )?;
+    let mut last_unnamed = transaction.prepare_cached(
+        r#"
+        SELECT used_at FROM address_history_times
+        WHERE account_id = ?1 AND address = ?2 AND named = 0
+        ORDER BY used_at DESC LIMIT 1
+        "#,
+    )?;
+    let mut newest_named = transaction.prepare_cached(
+        r#"
+        SELECT used_at, name FROM address_history_times
+        WHERE account_id = ?1 AND address = ?2 AND named = 1
+        ORDER BY used_at DESC, name DESC LIMIT 1
+        "#,
+    )?;
+    let mut upsert = transaction.prepare_cached(UPSERT_MIRROR_COUNTS)?;
+    let mut delete = transaction
+        .prepare_cached("DELETE FROM address_history WHERE account_id = ?1 AND address = ?2")?;
+    for address in touched {
+        let (sent_change, received_change) = counts.get(address).copied().unwrap_or_default();
+        let (sent, received, outbox) = stored
+            .query_row(params![account_id, address], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .optional()?
+            .unwrap_or_default();
+        let (sent, received) = (sent + sent_change, received + received_change);
+        let unnamed: Option<String> = last_unnamed
+            .query_row(params![account_id, address], |row| row.get(0))
+            .optional()?;
+        let named: Option<(String, String)> = newest_named
+            .query_row(params![account_id, address], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?;
+        let counted = sent + received > 0;
+        if sent < 0 || received < 0 || counted != (unnamed.is_some() || named.is_some()) {
+            return Ok(false);
+        }
+        if !counted && outbox == 0 {
+            delete.execute(params![account_id, address])?;
+            continue;
+        }
+        // Times are stored as UTC seconds, so they compare as text; a use
+        // with no time is stored as empty, which every time follows.
+        let last_used = unnamed
+            .into_iter()
+            .chain(named.as_ref().map(|(used_at, _)| used_at.clone()))
+            .max()
+            .filter(|used_at| !used_at.is_empty());
+        let (display_name, named_at) = match named {
+            Some((used_at, name)) => (name, Some(used_at).filter(|used_at| !used_at.is_empty())),
+            None => (String::new(), None),
+        };
+        upsert.execute(params![
+            account_id,
+            address,
+            display_name,
+            sent,
+            received,
+            last_used,
+            named_at,
+        ])?;
+    }
+    Ok(true)
 }
 
 /// Draft `draft_id` stopped sending without being sent (it failed, or
@@ -899,9 +1366,12 @@ mod tests {
             ("2026-10-15T10:42:60.5+05:30", Some("2026-10-15T05:12:60Z")),
             ("1969-12-31T23:59:59Z", Some("1969-12-31T23:59:59Z")),
             ("0000-01-01T00:00:00Z", Some("0000-01-01T00:00:00Z")),
-            ("0000-01-01T00:00:00+01:00", Some("-0001-12-31T23:00:00Z")),
+            // Outside the years 0000 to 9999 a time counts as none (#629);
+            // these were "-0001-12-31T23:00:00Z" and
+            // "+10000-01-01T00:59:59Z", which do not sort as text.
+            ("0000-01-01T00:00:00+01:00", None),
             ("9999-12-31T23:59:59Z", Some("9999-12-31T23:59:59Z")),
-            ("9999-12-31T23:59:59-01:00", Some("+10000-01-01T00:59:59Z")),
+            ("9999-12-31T23:59:59-01:00", None),
             ("2026-10-15T10:42:00", None),
             ("Thu, 15 Oct 2026 10:42:00 +0000", None),
             ("", None),
@@ -914,14 +1384,21 @@ mod tests {
             );
         }
         // Equal instants are equal however they were written, and a leap
-        // second comes after the second before it.
+        // second comes after the second before it. Times count to the
+        // second, as they are written (#629).
         let order = [
             "2026-12-31T23:59:59Z",
-            "2026-12-31T23:59:59.5Z",
             "2026-12-31T23:59:60Z",
-            "2027-01-01T00:59:60.5+01:00",
             "2027-01-01T00:00:00Z",
         ];
+        assert_eq!(
+            super::parse_utc("2026-12-31T23:59:59Z"),
+            super::parse_utc("2026-12-31T23:59:59.5Z")
+        );
+        assert_eq!(
+            super::parse_utc("2026-12-31T23:59:60Z"),
+            super::parse_utc("2027-01-01T00:59:60.5+01:00")
+        );
         for pair in order.windows(2) {
             assert!(
                 super::parse_utc(pair[0]) < super::parse_utc(pair[1]),
@@ -932,34 +1409,6 @@ mod tests {
             super::parse_utc("2026-10-15T10:42:00Z"),
             super::parse_utc("2026-10-15T12:42:00+02:00")
         );
-    }
-
-    #[test]
-    fn whole_utc_seconds_are_recognised_as_before() {
-        let cases = [
-            ("2026-10-15T10:42:00+00:00", true),
-            ("2026-10-15t10:42:00+00:00", true),
-            ("2026-10-15 10:42:00+00:00", true),
-            ("2026-12-31T23:59:60+00:00", true),
-            ("0000-01-01T00:00:00+00:00", true),
-            ("9999-12-31T23:59:59+00:00", true),
-            ("2026-10-15T10:42:00Z", false),
-            ("2026-10-15T10:42:00-00:00", false),
-            ("2026-10-15T10:42:00+01:00", false),
-            ("2026-10-15T10:42:00.000+00:00", false),
-            ("2026-10-15T10:42:0.0+00:00", false),
-            (" 2026-10-15T10:42:00+00:00", false),
-            ("2026-10-15T10:42:61+00:00", false),
-            ("2026-02-30T10:42:00+00:00", false),
-            ("2026-10-15T24:00:00+00:00", false),
-            ("2026-10-15T10:42:00 +00:00", false),
-            ("2026-10-15 10:42:00 +00:00", false),
-            ("not a timestamp at all+00:00", false),
-            ("", false),
-        ];
-        for (value, expected) in cases {
-            assert_eq!(super::is_utc_seconds(value), expected, "{value:?}");
-        }
     }
 
     /// An account whose Inbox has three messages from Alice and one from

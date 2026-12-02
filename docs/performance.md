@@ -1292,3 +1292,126 @@ The worst frame of the scroll with no sync is now gated in CI, like the
 periodic refresh's, at five times the frame budget (41.7 ms), at 100,000
 and at a million. The frames while a sync writes are still reported
 only: they also draw the new mail, and CI's runners are slower.
+
+## Taking mail out of the address history (2026-12-02, #629)
+
+After #624 three writes still rebuilt the address history (recipient
+autocomplete) from every message of the account, holding the store's
+write lock while they did: a conversation deleted for good, one moved
+into or out of Spam (both marked the history stale, and the next sync
+write rebuilt it), and a Proton event that removes mail (which rebuilt
+it at once). A full snapshot, which IMAP and JMAP syncs write, rebuilt
+it too whenever mail changed. At a million messages each of those held
+the lock for 7 to 8.6 s, and a change made in the window meanwhile
+waited for it on the UI thread.
+
+### What changed
+
+- The history's counts are sums, so they move by the message rows a
+  write adds and takes away. Its last use and display name are maxima,
+  which taking a row away can lower, so migration **0050** adds
+  `address_history_times`: for each address, how many of its uses there
+  are at each time (to the second, as the history writes it) under each
+  name. Each address a write touches reads its newest use and newest
+  name back through that table's primary key, two index steps whatever
+  the mirror holds. The history stays exactly what the rebuild gives.
+- Every write hands what it added and took away to the history: a
+  delete for good and a move into or out of Spam in the window
+  (`follow_local_changes`, which never rebuilds on the UI thread), a
+  Proton delta's removed messages and mailboxes, and a full snapshot's
+  pruned conversations and removed mailboxes (`apply_mirror_changes`).
+  The two triggers that marked the history stale on a delete and on a
+  junk move are gone.
+- A delta that removes mail no longer counts the threads of the
+  mailboxes it touched; their counters move by the threads it emptied
+  or changed in whether they have unread messages.
+- What still rebuilds: the first sync write after a change to the
+  account's own addresses, after a send that stopped without being sent,
+  after the account moves to another server, or after a write found a
+  use the history never counted. The migration marks every account
+  stale, so the first sync write after the upgrade rebuilds once and
+  fills the new table. The rebuild now writes only the rows of
+  `address_history_times` that differ.
+- Every store connection waits 30 s for the write lock (#627): the
+  plaintext store opened to encrypt it set 5 s of its own, and now goes
+  through the same constructor.
+
+### Tests
+
+- `merge::incremental_tests::taking_mail_away_costs_the_same_in_a_small_and_a_large_mirror`
+  counts SQLite VM steps in Proton-shaped mirrors of 2,048 and 32,768
+  messages: a delete for good from the Trash, a move into Spam and one
+  out (each with the stretch written after it), and a delta of one
+  message deleted on the server. The larger may take at most a quarter
+  more. After: 1,059,050 against 1,061,796 steps for the delete, and
+  1,475 against 1,475 for the delta. Rebuilding on each of them, as
+  before, takes 1.9 to 2.7 million steps in the smaller mirror and 12.5
+  to 13.2 million in the larger, and the test checks that too.
+- `any_sequence_of_writes_matches_counting_and_rebuilding_every_time`
+  now compares the history, and `address_history_times`, with a store
+  that rebuilds after every write after each step, the user's deletes
+  and Spam moves included (they used to be checked only after the next
+  sync), and requires no rebuild but those a change of the account's
+  addresses asks for.
+- `connection::tests::every_store_connection_waits_as_long_for_the_write_lock`
+  checks the timeout of the store's connections, and that no other code
+  in the crate opens one.
+
+### Numbers
+
+`cargo bench -p zmail-store --bench backfill` with
+`ZMAIL_BACKFILL_SIZES=10000,100000,1000000`, release, AMD Ryzen 5 3600,
+Rust 1.98.1, the same bench (with this change's new table) on `main`
+(bfb9b171) and on this branch, one after the other. Load average 5.5
+falling to 2.8 for the run on `main` (a build had just finished), 5.2
+falling to 1.8 for the branch. Times in ms; for the window's changes,
+the change itself, then the address history phase and the whole of the
+stretch written after it:
+
+| Mirror | Write | before | after |
+|---|---|---|---|
+| 10,000 | delete for good from the Trash: the change / its next stretch | 1.3 / 212 (history 82) | 1.4 / 179 (history 12) |
+| 100,000 | the same | 1.5 / 876 (history 664) | 1.4 / 268 (history 19) |
+| 1,000,000 | the same | 1.5 / 7,404 (history 7,219) | 1.6 / 285 (history 38) |
+| 1,000,000 | move into Spam: the change / its next stretch | 1.6 / 7,462 | 1.8 / 326 |
+| 1,000,000 | move out of Spam: the change / its next stretch | 1.7 / 7,528 | 1.9 / 329 |
+| 10,000 | `apply_mail_delta`, one message deleted on the server | 125 | 2.7 |
+| 100,000 | the same | 775 | 3.4 |
+| 1,000,000 | the same | 8,632 | 3.2 |
+| 10,000 | `replace_account_snapshot`, the whole mirror and one new message | 1,676 (history 110) | 1,549 (history 0.5) |
+| 10,000 | a stretch after an address is added (still rebuilds) | 254 | 319 |
+| 100,000 | the same | 885 | 1,124 |
+| 1,000,000 | the same | 7,341 | 9,882 |
+| 10,000 | `merge_account_snapshot`, a stretch of 1,024 new messages | 190 | 207 |
+| 100,000 | the same | 219 | 280 |
+| 1,000,000 | the same | 202 | 294 |
+| 1,000,000 | `apply_mail_delta`, 1,024 messages new to the mirror | 202 | 314 |
+| 1,000,000 | `apply_mail_delta`, 1,024 messages held, unchanged | 210 | 207 |
+
+The writes that took mail away held the lock for 7.4 to 8.6 s at a
+million messages and now hold it for about a third of a second, of
+which the change is under 4 ms; what is left is the stretch itself.
+The window's change pays for its own share (under 2 ms here). A full
+snapshot no longer rebuilds (110 ms at 10,000 messages, about 0.65 s at
+100,000 and 7 s at a million before, on every IMAP or JMAP sync that
+changed mail).
+
+### What it costs
+
+- **Every write that adds mail records its uses**: one more row written
+  for each address of each new message row, in a table keyed by
+  address, so a stretch dirties about one more page per address it
+  touches. A stretch of 1,024 new messages costs about 60 ms more at
+  100,000 messages and 90 ms more at a million (the address history
+  phase 7 to 48 ms, the commit 70 to 135 ms), and the backfill of a
+  large account takes that much longer per stretch.
+- **The rebuild that is left is slower**: 9.6 s at a million against
+  7.2 s, as it groups the messages by time too and reads the new table
+  to compare. It runs once per account after the upgrade (writing every
+  row of the new table, about 13 s at a million), then only after a
+  change to the account's addresses, a send that stopped without being
+  sent, or a move to another server. The failed send is the one a user
+  can meet without changing settings; it is not changed here.
+- **Disk**: one row per address, time and name, so about one per
+  message row the history counts (some 2 million at a million
+  messages), each the address, the time, the name and a count.

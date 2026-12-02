@@ -137,6 +137,19 @@ impl Stamp {
         self.seconds
     }
 
+    /// This instant to the second, as [`Self::format_utc`] writes it: the
+    /// fraction is dropped, and a leap second stays one.
+    pub fn whole_second(self) -> Self {
+        Self {
+            seconds: self.seconds,
+            nanos: if self.nanos >= 1_000_000_000 {
+                1_000_000_000
+            } else {
+                0
+            },
+        }
+    }
+
     /// Whole seconds from `earlier` to this instant, negative when this
     /// one is the earlier, rounded towards zero.
     pub fn seconds_since(self, earlier: Self) -> i64 {
@@ -665,6 +678,28 @@ mod tests {
 
     fn zone(hours: i32) -> TimeZone {
         TimeZone::fixed(Offset::from_seconds(hours * 3600).expect("valid offset"))
+    }
+
+    #[test]
+    fn a_whole_second_drops_the_fraction_and_keeps_a_leap_second() {
+        let whole = |value: &str| {
+            parse_timestamp(value)
+                .expect("a valid timestamp")
+                .whole_second()
+        };
+        assert_eq!(
+            whole("2026-10-15T10:42:00.999Z"),
+            whole("2026-10-15T10:42:00Z")
+        );
+        assert_eq!(
+            whole("2026-12-31T23:59:60.5Z"),
+            whole("2026-12-31T23:59:60Z")
+        );
+        assert!(whole("2026-12-31T23:59:59.999Z") < whole("2026-12-31T23:59:60Z"));
+        assert_eq!(
+            whole("2026-12-31T23:59:60.5Z").format_utc(),
+            "2026-12-31T23:59:60Z"
+        );
     }
 
     /// The local time `year`-`month`-`day` `hour`:`minute`:`second` in

@@ -14,9 +14,15 @@
 //! mail the mirror does not hold. The store's other calls of one backfill
 //! sync (status, progress, checkpoints) are timed together. Up to
 //! 100,000 messages the whole mirror plus one new message is also written
-//! as a full snapshot, the way IMAP and JMAP syncs write. The tables are
-//! Markdown, for `docs/performance.md`. Not part of CI: the scaling guard
-//! that is lives in the store's tests (`merge::incremental_tests`).
+//! as a full snapshot, the way IMAP and JMAP syncs write. Then the changes
+//! that take mail out of what the address history counts (#629): a
+//! conversation deleted for good from the Trash, one moved into Spam and
+//! back out, each followed by the next stretch, a delta of one message
+//! deleted on the server, and an address added to the account, after which
+//! the next stretch still rebuilds the history (as the first sync after
+//! an upgrade does). The tables are Markdown, for
+//! `docs/performance.md`. Not part of CI: the scaling guard that is lives
+//! in the store's tests (`merge::incremental_tests`).
 
 use std::time::{Duration, Instant};
 
@@ -77,6 +83,19 @@ struct Row {
     label: String,
     wall: Duration,
     profile: MergeProfile,
+}
+
+/// A change that takes mail out of what the address history counts, and
+/// the stretch written after it (#629).
+struct Removal {
+    label: String,
+    change: &'static str,
+    /// The change itself, as the window makes it.
+    wall: Duration,
+    /// The next stretch, which used to rebuild the history the change
+    /// left stale.
+    next: Duration,
+    next_profile: MergeProfile,
 }
 
 fn median(mut samples: Vec<(Duration, MergeProfile)>) -> (Duration, MergeProfile) {
@@ -150,6 +169,7 @@ fn main() {
     let mut relisted_new = Vec::new();
     let mut replaced = Vec::new();
     let mut bookkeeping = Vec::new();
+    let mut removals = Vec::new();
     let mut held = 0usize;
     for size in sizes {
         let seeding = Instant::now();
@@ -221,6 +241,8 @@ fn main() {
         sync_bookkeeping(&store, account_id);
         bookkeeping.push((label.clone(), started.elapsed()));
 
+        held = measure_removals(&store, account_id, held, &label, &mut removals);
+
         if held <= FULL_SNAPSHOT_LIMIT + 5 * PROTON_STRETCH_MESSAGES {
             let snapshot = proton_mirror_stretch(OWN_ADDRESS, 0..held + 1);
             let started = Instant::now();
@@ -253,9 +275,118 @@ fn main() {
         "`replace_account_snapshot`, the whole mirror and one new message",
         &replaced,
     );
+    println!(
+        "\n### Changes that take mail out of the address history, and the stretch after each\n"
+    );
+    println!(
+        "| Mirror | change | the change (ms) | next stretch: address history (ms) | next stretch: total (ms) |"
+    );
+    println!("|---|---|---|---|---|");
+    for removal in &removals {
+        println!(
+            "| {} | {} | {} | {} | {} |",
+            removal.label,
+            removal.change,
+            millis(removal.wall),
+            millis(removal.next_profile.phase(MergePhase::AddressHistory)),
+            millis(removal.next),
+        );
+    }
     println!("\n### The other store calls of one backfill sync\n");
     println!("| Mirror | total (ms) |\n|---|---|");
     for (label, wall) in bookkeeping {
         println!("| {label} | {} |", millis(wall));
     }
+}
+
+/// One of the changes [`measure_removals`] times.
+type Change<'a> = Box<dyn Fn() + 'a>;
+
+/// Times each change of #629 and the stretch written after it, and returns
+/// the positions now held. The conversations are taken from the top of
+/// their mailboxes, so each change takes the newest use of its addresses.
+fn measure_removals(
+    store: &LocalStore,
+    account_id: i64,
+    mut held: usize,
+    label: &str,
+    removals: &mut Vec<Removal>,
+) -> usize {
+    let role = |role: &str| {
+        store
+            .mailbox_id_by_role(account_id, role)
+            .expect("the mailbox lookup works")
+            .expect("the mailbox exists")
+    };
+    let (inbox, trash, spam) = (role("inbox"), role("trash"), role("junk"));
+    let top = |mailbox: i64| {
+        store
+            .list_threads(mailbox, 0..1)
+            .expect("the mailbox lists")
+            .first()
+            .expect("the mailbox holds mail")
+            .id
+    };
+    let moved = top(inbox);
+    let deleted = format!("proton-message-{}", held / 2);
+    let changes: [(&'static str, Change<'_>); 5] = [
+        (
+            "a conversation deleted for good from the Trash",
+            Box::new(move || store.delete_thread(top(trash)).expect("delete works")),
+        ),
+        (
+            "a conversation moved into Spam",
+            Box::new(move || store.move_thread(moved, spam).expect("move works")),
+        ),
+        (
+            "the same conversation moved back out of Spam",
+            Box::new(move || store.move_thread(moved, inbox).expect("move works")),
+        ),
+        (
+            "`apply_mail_delta`, one message deleted on the server",
+            Box::new(move || {
+                let delta = zmail_core::MailDelta {
+                    message_ids: vec![deleted.clone()],
+                    ..zmail_core::MailDelta::default()
+                };
+                store.apply_mail_delta(account_id, &delta).expect("delta");
+            }),
+        ),
+        (
+            "an address added to the account, which still rebuilds",
+            Box::new(move || {
+                store
+                    .add_identity(
+                        account_id,
+                        &format!("alias-{held}@proton.zmail.dev"),
+                        &zmail_core::identity_sync::IdentityValues {
+                            name: "Alias".to_owned(),
+                            reply_to: String::new(),
+                            signature: String::new(),
+                        },
+                    )
+                    .expect("the identity is added");
+            }),
+        ),
+    ];
+    for (change, run) in changes {
+        let started = Instant::now();
+        run();
+        let wall = started.elapsed();
+        let stretch = proton_mirror_stretch(OWN_ADDRESS, held..held + PROTON_STRETCH_MESSAGES);
+        let started = Instant::now();
+        let (result, next_profile) =
+            profile_merge(|| store.merge_account_snapshot(account_id, &stretch));
+        let next = started.elapsed();
+        result.expect("the stretch should merge");
+        held += PROTON_STRETCH_MESSAGES;
+        removals.push(Removal {
+            label: label.to_owned(),
+            change,
+            wall,
+            next,
+            next_profile,
+        });
+    }
+    held
 }

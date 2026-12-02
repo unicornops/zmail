@@ -320,6 +320,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0049_thread_list_changes",
         list_anchors::THREAD_LIST_CHANGES_SCHEMA,
     ),
+    (
+        "0050_address_history_times",
+        address_history::ADDRESS_HISTORY_TIMES_SCHEMA,
+    ),
 ];
 
 /// Failed background body fetches after which a message is skipped by the
@@ -3505,10 +3509,21 @@ impl LocalStore {
         let existing_mailboxes = load_account_mailbox_ids(&transaction, account_id)?;
         let pending_remote_ids = load_pending_op_remote_ids(&transaction, account_id)?;
         let mut mail_changed = snapshot.identities.is_some();
+        // What the snapshot adds to and takes away from the mail the
+        // address history counts, so the history follows the change
+        // instead of being rebuilt from the whole mirror (#629).
+        let mut history = address_history::MirrorChanges::default();
 
         for (sort_order, mailbox) in snapshot.mailboxes.iter().enumerate() {
+            let junk = address_history::is_junk_role(mailbox.role.as_deref());
             let mailbox_id = match existing_mailboxes.get(&mailbox.name) {
                 Some(existing) => {
+                    // A mailbox that becomes junk, or stops being junk,
+                    // changes whether all of its mail counts.
+                    if address_history::is_junk_role(existing.role.as_deref()) != junk {
+                        history.needs_rebuild();
+                        mail_changed = true;
+                    }
                     if existing.role.as_deref() != mailbox.role.as_deref()
                         || existing.sort_order != sort_order as i64
                         || existing.delimiter != mailbox.delimiter
@@ -3564,11 +3579,16 @@ impl LocalStore {
                 &identity_map,
                 fallback_identity_id,
                 &pending_remote_ids,
-                None,
+                PartialMerge {
+                    stored_threads: None,
+                    junk,
+                    changes: &mut history,
+                },
             )?;
             let threads_changed = merged.changed;
             let mut lap = Lap::start();
-            let pruned = prune_mailbox_threads(&transaction, mailbox_id, &merged.kept)?;
+            let pruned =
+                prune_mailbox_threads(&transaction, mailbox_id, &merged.kept, junk, &mut history)?;
             lap.mark(MergePhase::Leave);
             mail_changed |= threads_changed || pruned;
             if threads_changed || pruned {
@@ -3598,6 +3618,10 @@ impl LocalStore {
             .collect();
         for (name, existing) in &existing_mailboxes {
             if !snapshot_names.contains(name.as_str()) {
+                history.removed(
+                    address_history::is_junk_role(existing.role.as_deref()),
+                    address_history::mailbox_address_uses(&transaction, existing.id)?,
+                );
                 transaction
                     .execute("DELETE FROM mailboxes WHERE id = ?1", params![existing.id])
                     .with_context(|| {
@@ -3607,11 +3631,11 @@ impl LocalStore {
             }
         }
 
-        // Autocomplete follows the mail: the history is rebuilt from the
-        // mirror whenever the snapshot changed it.
+        // Autocomplete follows the mail: the history takes what the
+        // snapshot added and took away, or is rebuilt when it was stale.
         let mut lap = Lap::start();
         if mail_changed {
-            address_history::rebuild_account_address_history(&transaction, account_id)?;
+            address_history::apply_mirror_changes(&transaction, account_id, history)?;
         }
         lap.mark(MergePhase::AddressHistory);
         flush_search_index(&transaction)?;
@@ -6123,6 +6147,8 @@ struct ThreadLocation {
     mailbox_id: i64,
     message_count: usize,
     unread_count: usize,
+    /// Whether the mailbox is junk, which the address history skips.
+    junk: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -6139,7 +6165,8 @@ fn thread_location(conn: &Connection, thread_id: i64) -> Result<Option<ThreadLoc
             mailboxes.account_id,
             threads.mailbox_id,
             threads.message_count,
-            threads.unread_count
+            threads.unread_count,
+            mailboxes.role
         FROM threads
         JOIN mailboxes ON mailboxes.id = threads.mailbox_id
         WHERE threads.id = ?1
@@ -6151,6 +6178,7 @@ fn thread_location(conn: &Connection, thread_id: i64) -> Result<Option<ThreadLoc
                 mailbox_id: row.get(1)?,
                 message_count: row.get::<_, usize>(2)?,
                 unread_count: row.get::<_, usize>(3)?,
+                junk: address_history::is_junk_role(row.get::<_, Option<String>>(4)?.as_deref()),
             })
         },
     )
@@ -6297,12 +6325,31 @@ fn move_thread_in_transaction(
     thread_id: i64,
     location: &ThreadLocation,
     destination_mailbox_id: i64,
-    _destination_role: Option<&str>,
+    destination_role: Option<&str>,
 ) -> Result<()> {
+    // Junk is not counted in the address history, so a move into it takes
+    // the conversation's mail out, and a move out of it puts it back; a
+    // move between two mailboxes that both count changes nothing (#624,
+    // #629).
+    let history = if location.junk != address_history::is_junk_role(destination_role) {
+        let rows = address_history::stored_address_uses(transaction, thread_id)?;
+        let mut changes = address_history::MirrorChanges::default();
+        if location.junk {
+            changes.restored(rows);
+        } else {
+            changes.removed(false, rows);
+        }
+        Some(changes)
+    } else {
+        None
+    };
     transaction.execute(
         "UPDATE threads SET mailbox_id = ?2 WHERE id = ?1",
         params![thread_id, destination_mailbox_id],
     )?;
+    if let Some(changes) = history {
+        address_history::follow_local_changes(transaction, location.account_id, changes)?;
+    }
     transaction.execute(
         r#"
         UPDATE mailboxes
@@ -6782,12 +6829,13 @@ fn load_account_mailbox_ids(
     Ok(pairs.into_iter().collect())
 }
 
-/// What a partial write hands [`merge_mailbox_threads`], so merging a few
+/// What a write hands [`merge_mailbox_threads`] to follow its changes in
+/// the address history, and for a partial write, so merging a few
 /// conversations into a large mailbox reads only those (#478).
 struct PartialMerge<'a> {
     /// The stored thread of each incoming conversation that has one, by
-    /// remote thread id.
-    stored_threads: std::collections::HashMap<String, i64>,
+    /// remote thread id; a full snapshot's are read from the mailbox.
+    stored_threads: Option<std::collections::HashMap<String, i64>>,
     /// Whether the mailbox is junk, which the address history skips.
     junk: bool,
     /// Collects what the merge does to the mail the address history
@@ -6813,7 +6861,7 @@ struct MergedThreads {
 /// a queued write-back operation; everywhere else the server snapshot is
 /// authoritative, so changes made by other clients become visible.
 ///
-/// A full snapshot (`partial` is `None`) is matched against every thread
+/// A full snapshot (no `stored_threads`) is matched against every thread
 /// of the mailbox, read in one pass.
 fn merge_mailbox_threads(
     transaction: &Transaction<'_>,
@@ -6822,14 +6870,13 @@ fn merge_mailbox_threads(
     identity_map: &std::collections::HashMap<String, i64>,
     fallback_identity_id: i64,
     pending_remote_ids: &HashSet<String>,
-    mut partial: Option<PartialMerge<'_>>,
+    mut partial: PartialMerge<'_>,
 ) -> Result<MergedThreads> {
     let mut lap = Lap::start();
-    let mut existing_threads: std::collections::HashMap<String, i64> = partial
-        .as_mut()
-        .map(|partial| std::mem::take(&mut partial.stored_threads))
-        .unwrap_or_default();
-    if partial.is_none() {
+    let stored_threads = partial.stored_threads.take();
+    let full = stored_threads.is_none();
+    let mut existing_threads = stored_threads.unwrap_or_default();
+    if full {
         let mut statement = transaction
             .prepare("SELECT id, remote_thread_id FROM threads WHERE mailbox_id = ?1")?;
         let rows = statement.query_map(params![mailbox_id], |row| {
@@ -6929,17 +6976,6 @@ fn merge_mailbox_threads(
         changed = true;
         new_threads += i64::from(existing_thread_id.is_none());
         unread_threads += i64::from(unread_count > 0) - i64::from(was_unread);
-        if let Some(partial) = partial.as_mut() {
-            match existing_thread_id {
-                Some(existing_id) => partial.changes.rewritten(
-                    partial.junk,
-                    address_history::stored_address_uses(transaction, existing_id)?,
-                    &thread.messages,
-                ),
-                None => partial.changes.added(partial.junk, &thread.messages),
-            }
-        }
-
         // Lazy adapters sync headers without bodies, and hydration is local
         // state the server snapshot cannot re-supply. When a changed thread is
         // rewritten, the stored bodies, previews, attachment metadata and
@@ -6961,6 +6997,16 @@ fn merge_mailbox_threads(
             Some(_) => thread.messages.clone(),
             None => thread.messages.clone(),
         };
+        // The address history follows the rows as they are written, with
+        // the headers re-attached above (a Message-ID among them).
+        match existing_thread_id {
+            Some(existing_id) => partial.changes.rewritten(
+                partial.junk,
+                address_history::stored_address_uses(transaction, existing_id)?,
+                &write_messages,
+            ),
+            None => partial.changes.added(partial.junk, &write_messages),
+        }
         let merged_messages: Vec<(MessageSnapshot, bool, bool, i64)> = write_messages
             .into_iter()
             .zip(merged_messages)
@@ -7444,11 +7490,14 @@ fn load_stored_messages(
         .context("failed to load the stored messages for the merge comparison")
 }
 
-/// Removes threads of a mailbox that the snapshot no longer contains.
+/// Removes threads of a mailbox that the snapshot no longer contains, and
+/// takes their mail out of `history` (`junk` is whether the mailbox is).
 fn prune_mailbox_threads(
     transaction: &Transaction<'_>,
     mailbox_id: i64,
     kept_thread_ids: &HashSet<i64>,
+    junk: bool,
+    history: &mut address_history::MirrorChanges,
 ) -> Result<bool> {
     let stale_ids: Vec<i64> = {
         let mut statement = transaction.prepare("SELECT id FROM threads WHERE mailbox_id = ?1")?;
@@ -7462,6 +7511,12 @@ fn prune_mailbox_threads(
 
     let pruned = !stale_ids.is_empty();
     for thread_id in stale_ids {
+        if !junk {
+            history.removed(
+                false,
+                address_history::stored_address_uses(transaction, thread_id)?,
+            );
+        }
         transaction
             .execute("DELETE FROM threads WHERE id = ?1", params![thread_id])
             .context("failed to remove a thread missing from the snapshot merge")?;

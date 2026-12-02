@@ -13,10 +13,10 @@
 //! What a partial write costs depends on what it holds, not on how much
 //! mail the mirror has (#478): stored conversations are found one by one
 //! through the index, a mailbox's counters move by what was added, and
-//! the address history takes the added messages' addresses. Only a write
-//! that removes mail (a delta whose messages leave a place, a removed
-//! mailbox) counts its mailboxes again and rebuilds the history, as a
-//! full snapshot does. The `incremental_tests` hold it to that.
+//! the address history adjusts the addresses of the message rows added
+//! and taken away, and a mailbox's counters move by the threads a delta's
+//! messages emptied or changed in whether they have unread messages
+//! (#629). The `incremental_tests` hold it to that.
 
 use std::collections::{HashMap, HashSet};
 
@@ -110,7 +110,9 @@ impl LocalStore {
         }
         let mut lap = Lap::start();
         let mut changed = Changed::default();
-        for mailbox_id in apply_mailbox_changes(&transaction, account_id, delta)? {
+        for mailbox_id in
+            apply_mailbox_changes(&transaction, account_id, delta, &mut changed.history)?
+        {
             changed.removed_from(mailbox_id);
         }
         let context = MergeContext::load(&transaction, account_id)?;
@@ -156,6 +158,11 @@ impl LocalStore {
                     keep.contains(&(row.mailbox_name.as_str(), row.remote_thread_id.as_str()))
                 });
                 if !stays {
+                    if let Some((junk, row)) =
+                        address_history::stored_message_use(&transaction, row.message_id)?
+                    {
+                        changed.history.removed(junk, [row]);
+                    }
                     transaction
                         .execute(
                             "DELETE FROM messages WHERE id = ?1",
@@ -163,12 +170,12 @@ impl LocalStore {
                         )
                         .context("failed to remove a message during the mail delta")?;
                     touched_threads.insert(row.thread_id);
-                    changed.removed_from(row.mailbox_id);
                 }
             }
         }
         for thread_id in touched_threads {
-            settle_thread(&transaction, thread_id)?;
+            let (mailbox_id, threads, unread) = settle_thread(&transaction, thread_id)?;
+            changed.counters_move(mailbox_id, threads, unread);
         }
         lap.mark(MergePhase::Leave);
 
@@ -194,12 +201,13 @@ impl LocalStore {
 }
 
 /// Renames and removes the delta's mailboxes, and returns the ids of the
-/// removed ones (for the counters and the address history, which follow
-/// the mail).
+/// removed ones (for the counters, which follow the mail). The removed
+/// mailboxes' mail is taken out of `history`.
 fn apply_mailbox_changes(
     transaction: &Transaction<'_>,
     account_id: i64,
     delta: &MailDelta,
+    history: &mut MirrorChanges,
 ) -> Result<HashSet<i64>> {
     let mut removed = HashSet::new();
     if delta.renamed.is_empty() && delta.removed.is_empty() {
@@ -214,6 +222,10 @@ fn apply_mailbox_changes(
         .collect();
     let mut remove = |name: &str| -> Result<()> {
         if let Some(mailbox) = existing.get(name) {
+            history.removed(
+                address_history::is_junk_role(mailbox.role.as_deref()),
+                address_history::mailbox_address_uses(transaction, mailbox.id)?,
+            );
             transaction
                 .execute("DELETE FROM mailboxes WHERE id = ?1", params![mailbox.id])
                 .with_context(|| format!("failed to remove the {name} mailbox"))?;
@@ -306,7 +318,8 @@ struct Changed {
 
 /// How a changed mailbox's thread counters are brought up to date.
 enum Counters {
-    /// Mail left the mailbox: its threads are counted again.
+    /// The mailbox was removed: its threads are counted again, which
+    /// finds none.
     Count,
     /// Threads were only added or rewritten: the counters move by this
     /// many threads, and threads with unread messages.
@@ -314,14 +327,15 @@ enum Counters {
 }
 
 impl Changed {
-    /// Mail was removed from the mailbox, or the mailbox itself was.
+    /// The mailbox itself was removed. The rows it took away are in
+    /// `history` already.
     fn removed_from(&mut self, mailbox_id: i64) {
         self.mailboxes.insert(mailbox_id, Counters::Count);
-        self.history.needs_rebuild();
     }
 
-    /// Threads were merged into the mailbox.
-    fn merged_into(&mut self, mailbox_id: i64, new_threads: i64, unread_threads: i64) {
+    /// Threads were merged into the mailbox, or left it, or changed in
+    /// whether they have unread messages.
+    fn counters_move(&mut self, mailbox_id: i64, new_threads: i64, unread_threads: i64) {
         match self.mailboxes.entry(mailbox_id).or_insert(Counters::Move {
             threads: 0,
             unread: 0,
@@ -335,11 +349,6 @@ impl Changed {
     }
 }
 
-/// Whether the address history skips a mailbox with this role.
-fn is_junk(role: Option<&str>) -> bool {
-    role.is_some_and(|role| role.eq_ignore_ascii_case("junk") || role.eq_ignore_ascii_case("spam"))
-}
-
 /// Merges partial mailboxes into the mirror, creating missing mailboxes,
 /// and records what changed in `changed`.
 fn merge_mailboxes(
@@ -350,7 +359,7 @@ fn merge_mailboxes(
 ) -> Result<()> {
     for (sort_order, mailbox) in mailboxes.iter().enumerate() {
         let existing = context.existing_mailboxes.get(&mailbox.name);
-        let junk = is_junk(match existing {
+        let junk = address_history::is_junk_role(match existing {
             Some(existing) => existing.role.as_deref(),
             None => mailbox.role.as_deref(),
         });
@@ -401,14 +410,14 @@ fn merge_mailboxes(
             &context.identity_map,
             context.fallback_identity_id,
             &context.pending_remote_ids,
-            Some(PartialMerge {
-                stored_threads,
+            PartialMerge {
+                stored_threads: Some(stored_threads),
                 junk,
                 changes: &mut changed.history,
-            }),
+            },
         )?;
         if merged.changed {
-            changed.merged_into(mailbox_id, merged.new_threads, merged.unread_threads);
+            changed.counters_move(mailbox_id, merged.new_threads, merged.unread_threads);
         }
     }
     Ok(())
@@ -467,7 +476,6 @@ struct StoredPlace {
     message_id: i64,
     thread_id: i64,
     remote_thread_id: String,
-    mailbox_id: i64,
     mailbox_name: String,
     has_body: bool,
     headers_captured: bool,
@@ -483,7 +491,7 @@ fn stored_places(
         .prepare_cached(
             r#"
             SELECT messages.id, threads.id, COALESCE(threads.remote_thread_id, ''),
-                   mailboxes.id, mailboxes.name,
+                   mailboxes.name,
                    messages.body_text IS NOT NULL OR messages.sanitized_html IS NOT NULL,
                    messages.headers_captured
             FROM messages
@@ -498,10 +506,9 @@ fn stored_places(
                 message_id: row.get(0)?,
                 thread_id: row.get(1)?,
                 remote_thread_id: row.get(2)?,
-                mailbox_id: row.get(3)?,
-                mailbox_name: row.get(4)?,
-                has_body: row.get(5)?,
-                headers_captured: row.get(6)?,
+                mailbox_name: row.get(3)?,
+                has_body: row.get(4)?,
+                headers_captured: row.get(5)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()
@@ -578,14 +585,27 @@ fn load_hydration(transaction: &Transaction<'_>, message_id: i64) -> Result<Hydr
 
 /// Removes a thread that lost its last message, or works out its counts,
 /// latest time, subject and participants again from the messages left.
-fn settle_thread(transaction: &Transaction<'_>, thread_id: i64) -> Result<()> {
+///
+/// Returns the thread's mailbox and how its counters move: by one thread
+/// less when the thread went, and by the change in whether it has unread
+/// messages, so a delta that removes mail does not count the mailbox's
+/// threads again (#629).
+fn settle_thread(transaction: &Transaction<'_>, thread_id: i64) -> Result<(i64, i64, i64)> {
+    let (mailbox_id, was_unread): (i64, bool) = transaction
+        .query_row(
+            "SELECT mailbox_id, unread_count > 0 FROM threads WHERE id = ?1",
+            params![thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .context("failed to load a thread during the mail delta")?;
     let messages = thread_message_snapshots(transaction, thread_id)?;
     let Some(newest) = messages.last() else {
         transaction
             .execute("DELETE FROM threads WHERE id = ?1", params![thread_id])
             .context("failed to remove an emptied thread during the mail delta")?;
-        return Ok(());
+        return Ok((mailbox_id, -1, -i64::from(was_unread)));
     };
+    let unread = messages.iter().filter(|message| !message.is_read).count();
     transaction
         .execute(
             r#"
@@ -609,12 +629,12 @@ fn settle_thread(transaction: &Transaction<'_>, thread_id: i64) -> Result<()> {
                 newest_first_senders(&messages),
                 messages.iter().any(|message| message.is_flagged),
                 messages.len() as i64,
-                messages.iter().filter(|message| !message.is_read).count() as i64,
+                unread as i64,
                 newest.received_at,
             ],
         )
         .context("failed to update a thread during the mail delta")?;
-    Ok(())
+    Ok((mailbox_id, 0, i64::from(unread > 0) - i64::from(was_unread)))
 }
 
 /// The distinct senders of messages sorted oldest first, newest first.

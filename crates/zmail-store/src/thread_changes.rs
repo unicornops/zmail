@@ -15,9 +15,9 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use zmail_core::{MessageFlagState, PendingOpKind, ThreadState};
 
 use crate::{
-    LocalStore, enqueue_message_op, enqueue_thread_ops, flush_search_index, mailbox_id_by_role,
-    mailbox_identity, mailbox_name, move_thread_in_transaction, thread_location,
-    update_mailbox_unread_threads,
+    LocalStore, address_history, enqueue_message_op, enqueue_thread_ops, flush_search_index,
+    mailbox_id_by_role, mailbox_identity, mailbox_name, move_thread_in_transaction,
+    thread_location, update_mailbox_unread_threads,
 };
 
 /// Conversation changes made in one write transaction
@@ -468,8 +468,14 @@ fn delete_thread(transaction: &Transaction<'_>, thread_id: i64) -> Result<()> {
         );
     }
 
-    // Without a trash mailbox the local rows are removed; the server
-    // operation mirrors that intent once write-back completes.
+    // Without a trash mailbox, or from the Trash itself, the local rows
+    // are removed for good; the server operation mirrors that intent once
+    // write-back completes. Their mail leaves the address history (#629).
+    let mut changes = address_history::MirrorChanges::default();
+    changes.removed(
+        location.junk,
+        address_history::stored_address_uses(transaction, thread_id)?,
+    );
     enqueue_thread_ops(
         transaction,
         location.account_id,
@@ -479,6 +485,7 @@ fn delete_thread(transaction: &Transaction<'_>, thread_id: i64) -> Result<()> {
         None,
     )?;
     transaction.execute("DELETE FROM threads WHERE id = ?1", params![thread_id])?;
+    address_history::follow_local_changes(transaction, location.account_id, changes)?;
     transaction.execute(
         r#"
         UPDATE mailboxes

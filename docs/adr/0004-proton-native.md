@@ -212,26 +212,34 @@ a million messages that was about nine seconds for each stretch of
 - stored conversations are found one at a time through the
   `(mailbox, remote thread id)` index;
 - a mailbox's counters move by the threads the write added and by the
-  threads that gained or lost unread mail; a mailbox that mail left is
-  counted again;
-- the address history takes the addresses of the message rows the write
-  added. Its counts are sums and its last use and display name are
-  maxima, so adding rows gives exactly what the rebuild from the whole
-  mirror gives. A write that removes or changes mail still rebuilds, as
-  every full snapshot does, and so does the first write after something
-  else changed what the rebuild would find: a conversation deleted in
-  Zmail or moved into or out of junk, or a change to the account's own
-  addresses. Triggers mark the account's history stale for those
-  (`crates/zmail-store/src/address_history.rs`). A move between two
-  mailboxes the history counts, such as an Archive, changes nothing it
-  counts; until #624 it marked the history stale too, so the sync write
-  after an Archive rebuilt it.
+  threads that gained or lost unread mail, and since #629 by the threads
+  a delta's messages emptied; only a removed mailbox is counted again;
+- the address history adjusts the addresses of the message rows the
+  write added and, since #629, took away. Its counts are sums, so they
+  move by what was added and taken away. Its last use and display name
+  are maxima, which taking a row away can lower, so
+  `address_history_times` (migration 0050) keeps how many uses each
+  address has at each time under each name, and each touched address
+  reads its newest use and name back through that table's key. The
+  result is what the rebuild from the whole mirror gives. The same goes
+  for the user's changes, at once: a conversation deleted for good in
+  Zmail, or moved into or out of junk, and for a full snapshot. What
+  still rebuilds is the first write after a change to the account's own
+  addresses, or after a send that stopped without being sent; triggers
+  mark the account's history stale for those
+  (`crates/zmail-store/src/address_history.rs`). Until #629 a write that
+  removed mail rebuilt too, about 7 s at a million messages, and so did
+  the first write after a delete or a move into or out of junk. A move
+  between two mailboxes the history counts, such as an Archive, changes
+  nothing it counts; until #624 it marked the history stale too, so the
+  sync write after an Archive rebuilt it.
 
 `docs/performance.md` has the measurements. The store's tests compare
 random sequences of stretches, event batches, resyncs and local changes
 against counting and rebuilding after every write, and fail if writing a
-stretch into a mirror sixteen times larger takes more than a quarter
-more work (`crates/zmail-store/src/merge/incremental_tests.rs`).
+stretch, or taking mail away, in a mirror sixteen times larger takes
+more than a quarter more work
+(`crates/zmail-store/src/merge/incremental_tests.rs`).
 
 The write is a small part of a stretch: the requests are the rest. Each
 stretch keeps what it cost in the checkpoint (`StretchCost`: its

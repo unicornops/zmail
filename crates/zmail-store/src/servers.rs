@@ -383,6 +383,9 @@ fn forget_synced_mail(
             params![account_id],
         )
         .context("failed to remove the mail synced from the old server")?;
+    // The address history counted that mail: the first sync from the new
+    // server rebuilds it.
+    crate::address_history::mark_stale(transaction, account_id)?;
     transaction
         .execute(
             "DELETE FROM pending_ops WHERE account_id = ?1",
