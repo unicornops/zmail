@@ -22,6 +22,17 @@ now (a short last word waits for a longer pause). It prints the
 machine's load average with each size. Its numbers are in
 [`docs/performance.md`](../docs/performance.md) too.
 
+A fourth, `cargo bench -p zmail-store --bench snapshot`
+(`crates/zmail-store/benches/snapshot.rs`), writes the full snapshot an
+IMAP or JMAP sync writes into IMAP-shaped mirrors of 10,000, 100,000 and
+(with `ZMAIL_SNAPSHOT_SIZES=10000,100000,1000000`) a million
+conversations: the first sync, a sync that finds nothing new, and one
+that finds changes, while another thread makes a change every 10 ms as
+the window does. It prints where the time goes, the write
+transactions, the longest of them, and how long the window's changes
+waited (#629). Its numbers are in
+[`docs/performance.md`](../docs/performance.md).
+
 ## What is measured
 
 - `snapshot_first_apply` — applying a snapshot to a fresh store (the

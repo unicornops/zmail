@@ -411,7 +411,7 @@ fn merge_mailboxes(
             context.fallback_identity_id,
             &context.pending_remote_ids,
             PartialMerge {
-                stored_threads: Some(stored_threads),
+                stored_threads,
                 junk,
                 changes: &mut changed.history,
             },
@@ -774,6 +774,8 @@ fn combine(
         messages,
     }
 }
+
+mod snapshot;
 
 #[cfg(test)]
 mod incremental_tests;

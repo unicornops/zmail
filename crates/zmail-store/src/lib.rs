@@ -3438,6 +3438,14 @@ impl LocalStore {
     /// id, and messages by their remote id. Rows new to the snapshot are
     /// inserted, rows missing from the snapshot are removed, and locally
     /// changed read or flag state is preserved on rows that still exist.
+    ///
+    /// The write is made in many short transactions, each consistent on
+    /// its own (`merge/snapshot.rs`, #629): conversations are added and
+    /// changed first, then those missing from the snapshot are removed,
+    /// then mailboxes missing from it. A write that stops part way leaves
+    /// a consistent mirror that the next snapshot finishes, and a
+    /// conversation the user moves or deletes while it is written stays
+    /// as the user left it until the next sync.
     pub fn replace_account_snapshot(
         &self,
         account_id: i64,
@@ -3468,187 +3476,9 @@ impl LocalStore {
         source: Option<(&str, &str)>,
         snapshot: &AccountSyncSnapshot,
     ) -> Result<()> {
-        let mut conn = self.connection()?;
-        let transaction = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .context("failed to begin the snapshot transaction")?;
-
-        if let Some((endpoint, username)) = source {
-            let current = transaction
-                .query_row(
-                    "SELECT protocol_kind, endpoint, username FROM accounts WHERE id = ?1",
-                    params![account_id],
-                    |row| {
-                        Ok((
-                            protocol_from_db(row.get::<_, String>(0)?)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                        ))
-                    },
-                )
-                .optional()
-                .context("failed to read the account's server")?;
-            let same = current.is_some_and(|(protocol, current_endpoint, current_username)| {
-                servers::same_login(
-                    protocol,
-                    (endpoint, username),
-                    (&current_endpoint, &current_username),
-                )
-            });
-            if !same {
-                bail!(
-                    "the account's server settings changed during the sync, so the mail it read from the old server was not kept"
-                );
-            }
-        }
-
-        if let Some(identities) = &snapshot.identities {
-            replace_account_identities(&transaction, account_id, identities)?;
-        }
-
-        let identity_map = identity_id_map(&transaction, account_id)?;
-        let fallback_identity_id = primary_identity_id(&transaction, account_id)?
-            .context("cannot apply a mailbox snapshot without identities")?;
-
-        let existing_mailboxes = load_account_mailbox_ids(&transaction, account_id)?;
-        let pending_remote_ids = load_pending_op_remote_ids(&transaction, account_id)?;
-        let mut mail_changed = snapshot.identities.is_some();
-        // What the snapshot adds to and takes away from the mail the
-        // address history counts, so the history follows the change
-        // instead of being rebuilt from the whole mirror (#629).
-        let mut history = address_history::MirrorChanges::default();
-
-        for (sort_order, mailbox) in snapshot.mailboxes.iter().enumerate() {
-            let junk = address_history::is_junk_role(mailbox.role.as_deref());
-            let mailbox_id = match existing_mailboxes.get(&mailbox.name) {
-                Some(existing) => {
-                    // A mailbox that becomes junk, or stops being junk,
-                    // changes whether all of its mail counts.
-                    if address_history::is_junk_role(existing.role.as_deref()) != junk {
-                        history.needs_rebuild();
-                        mail_changed = true;
-                    }
-                    if existing.role.as_deref() != mailbox.role.as_deref()
-                        || existing.sort_order != sort_order as i64
-                        || existing.delimiter != mailbox.delimiter
-                        || existing.parent != mailbox.parent
-                    {
-                        transaction
-                            .execute(
-                                r#"
-                                UPDATE mailboxes
-                                SET role = ?2, sort_order = ?3, delimiter = ?4, parent_name = ?5
-                                WHERE id = ?1
-                                "#,
-                                params![
-                                    existing.id,
-                                    mailbox.role,
-                                    sort_order as i64,
-                                    mailbox.delimiter,
-                                    mailbox.parent
-                                ],
-                            )
-                            .context("failed to update the mailbox during the snapshot merge")?;
-                    }
-                    existing.id
-                }
-                None => {
-                    transaction
-                        .execute(
-                            r#"
-                        INSERT INTO mailboxes(
-                            account_id, name, role, sort_order, delimiter, parent_name,
-                            total_threads, unread_threads
-                        )
-                        VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0)
-                        "#,
-                            params![
-                                account_id,
-                                mailbox.name,
-                                mailbox.role,
-                                sort_order as i64,
-                                mailbox.delimiter,
-                                mailbox.parent
-                            ],
-                        )
-                        .context("failed to insert the mailbox during the snapshot merge")?;
-                    transaction.last_insert_rowid()
-                }
-            };
-
-            let merged = merge_mailbox_threads(
-                &transaction,
-                mailbox_id,
-                mailbox,
-                &identity_map,
-                fallback_identity_id,
-                &pending_remote_ids,
-                PartialMerge {
-                    stored_threads: None,
-                    junk,
-                    changes: &mut history,
-                },
-            )?;
-            let threads_changed = merged.changed;
-            let mut lap = Lap::start();
-            let pruned =
-                prune_mailbox_threads(&transaction, mailbox_id, &merged.kept, junk, &mut history)?;
-            lap.mark(MergePhase::Leave);
-            mail_changed |= threads_changed || pruned;
-            if threads_changed || pruned {
-                transaction
-                    .execute(
-                        r#"
-                UPDATE mailboxes
-                SET
-                    total_threads = (SELECT COUNT(*) FROM threads WHERE mailbox_id = mailboxes.id),
-                    unread_threads = (
-                        SELECT COUNT(*) FROM threads
-                        WHERE mailbox_id = mailboxes.id AND unread_count > 0
-                    )
-                WHERE id = ?1
-                "#,
-                        params![mailbox_id],
-                    )
-                    .context("failed to refresh the mailbox counters during the snapshot merge")?;
-            }
-            lap.mark(MergePhase::Counters);
-        }
-
-        let snapshot_names: HashSet<&str> = snapshot
-            .mailboxes
-            .iter()
-            .map(|mailbox| mailbox.name.as_str())
-            .collect();
-        for (name, existing) in &existing_mailboxes {
-            if !snapshot_names.contains(name.as_str()) {
-                history.removed(
-                    address_history::is_junk_role(existing.role.as_deref()),
-                    address_history::mailbox_address_uses(&transaction, existing.id)?,
-                );
-                transaction
-                    .execute("DELETE FROM mailboxes WHERE id = ?1", params![existing.id])
-                    .with_context(|| {
-                        format!("failed to remove the {name} mailbox missing from the snapshot")
-                    })?;
-                mail_changed = true;
-            }
-        }
-
-        // Autocomplete follows the mail: the history takes what the
-        // snapshot added and took away, or is rebuilt when it was stale.
-        let mut lap = Lap::start();
-        if mail_changed {
-            address_history::apply_mirror_changes(&transaction, account_id, history)?;
-        }
-        lap.mark(MergePhase::AddressHistory);
-        flush_search_index(&transaction)?;
-        lap.mark(MergePhase::SearchIndex);
-        transaction
-            .commit()
-            .context("failed to commit the snapshot transaction")?;
-        lap.mark(MergePhase::Commit);
-        Ok(())
+        // In short transactions, so a change made in the window meanwhile
+        // waits for one of them, not for the whole snapshot (#629).
+        self.write_snapshot_in_chunks(account_id, source, snapshot)
     }
 
     /// Stores a checkpoint in the middle of a sync, once a write it
@@ -5950,7 +5780,7 @@ fn apply_default_signature(body: &str, signature: &str) -> String {
 /// Remote ids of a thread's messages whose sender warning was dismissed.
 fn dismissed_sender_warnings(conn: &Connection, thread_id: i64) -> Result<HashSet<String>> {
     let mut statement = conn
-        .prepare(
+        .prepare_cached(
             "SELECT remote_id FROM messages \
              WHERE thread_id = ?1 AND sender_warning_dismissed = 1 AND remote_id <> ''",
         )
@@ -6839,13 +6669,14 @@ fn load_account_mailbox_ids(
     Ok(pairs.into_iter().collect())
 }
 
-/// What a write hands [`merge_mailbox_threads`] to follow its changes in
-/// the address history, and for a partial write, so merging a few
-/// conversations into a large mailbox reads only those (#478).
+/// What a partial write hands [`merge_mailbox_threads`]: the stored
+/// thread of each incoming conversation that has one, so merging a few
+/// conversations into a large mailbox reads only those (#478), and where
+/// to follow its changes in the address history.
 struct PartialMerge<'a> {
     /// The stored thread of each incoming conversation that has one, by
-    /// remote thread id; a full snapshot's are read from the mailbox.
-    stored_threads: Option<std::collections::HashMap<String, i64>>,
+    /// remote thread id.
+    stored_threads: std::collections::HashMap<String, i64>,
     /// Whether the mailbox is junk, which the address history skips.
     junk: bool,
     /// Collects what the merge does to the mail the address history
@@ -6855,8 +6686,6 @@ struct PartialMerge<'a> {
 
 /// What [`merge_mailbox_threads`] did to a mailbox.
 struct MergedThreads {
-    /// The row ids of the snapshot's threads.
-    kept: HashSet<i64>,
     /// Whether any thread was written.
     changed: bool,
     /// Threads added to the mailbox.
@@ -6865,14 +6694,8 @@ struct MergedThreads {
     unread_threads: i64,
 }
 
-/// Merges the snapshot threads for one mailbox.
-///
-/// Locally changed read and flag state is preserved only for messages with
-/// a queued write-back operation; everywhere else the server snapshot is
-/// authoritative, so changes made by other clients become visible.
-///
-/// A full snapshot (no `stored_threads`) is matched against every thread
-/// of the mailbox, read in one pass.
+/// Merges a partial write's threads into one mailbox, each with
+/// [`merge_thread`].
 fn merge_mailbox_threads(
     transaction: &Transaction<'_>,
     mailbox_id: i64,
@@ -6880,163 +6703,226 @@ fn merge_mailbox_threads(
     identity_map: &std::collections::HashMap<String, i64>,
     fallback_identity_id: i64,
     pending_remote_ids: &HashSet<String>,
-    mut partial: PartialMerge<'_>,
+    partial: PartialMerge<'_>,
 ) -> Result<MergedThreads> {
     let mut lap = Lap::start();
-    let stored_threads = partial.stored_threads.take();
-    let full = stored_threads.is_none();
-    let mut existing_threads = stored_threads.unwrap_or_default();
-    if full {
-        let mut statement = transaction
-            .prepare("SELECT id, remote_thread_id FROM threads WHERE mailbox_id = ?1")?;
-        let rows = statement.query_map(params![mailbox_id], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
-        })?;
-        for row in rows {
-            let (thread_id, remote_thread_id) =
-                row.context("failed to load the existing threads during the snapshot merge")?;
-            if let Some(remote_thread_id) = remote_thread_id
-                && !remote_thread_id.is_empty()
-            {
-                existing_threads.insert(remote_thread_id, thread_id);
-            }
-        }
-    }
-
-    lap.mark(MergePhase::Match);
-
-    let mut kept_thread_ids: HashSet<i64> = HashSet::new();
-    let mut changed = false;
-    let mut new_threads = 0i64;
-    let mut unread_threads = 0i64;
+    let context = ThreadMerge {
+        identity_map,
+        fallback_identity_id,
+        pending_remote_ids,
+        junk: partial.junk,
+    };
+    let mut merged = MergedThreads {
+        changed: false,
+        new_threads: 0,
+        unread_threads: 0,
+    };
     for thread in &mailbox.threads {
         if thread.messages.is_empty() {
             continue;
         }
+        let existing = partial
+            .stored_threads
+            .get(&thread.remote_thread_id)
+            .copied();
+        let outcome = merge_thread(
+            transaction,
+            mailbox_id,
+            thread,
+            existing,
+            &context,
+            partial.changes,
+        )?;
+        if outcome.written {
+            merged.changed = true;
+            merged.new_threads += i64::from(outcome.new);
+            merged.unread_threads += outcome.unread_change;
+        }
+    }
+    lap.mark(MergePhase::Write);
+    Ok(merged)
+}
 
-        let existing_thread_id = existing_threads.get(&thread.remote_thread_id).copied();
-        let mut was_unread = false;
-        let (thread_flagged, thread_had_attachments, message_flags) = match existing_thread_id {
-            Some(existing_id) => {
-                let stored_thread = load_stored_thread(transaction, existing_id)?
-                    .context("the stored thread vanished during the snapshot merge")?;
-                let had_attachments = stored_thread.has_attachments;
-                was_unread = stored_thread.unread_count > 0;
-                (
-                    load_thread_flag(transaction, existing_id)?,
-                    had_attachments,
-                    load_message_flags(transaction, existing_id)?,
-                )
-            }
-            None => (thread.is_flagged, false, std::collections::HashMap::new()),
-        };
-        let thread_has_attachments = thread.has_attachments || thread_had_attachments;
+/// What every thread of a write shares: the account's identities, the
+/// messages whose local read and flag state a queued write-back protects,
+/// and whether the mailbox is junk, which the address history skips.
+struct ThreadMerge<'a> {
+    identity_map: &'a std::collections::HashMap<String, i64>,
+    fallback_identity_id: i64,
+    pending_remote_ids: &'a HashSet<String>,
+    junk: bool,
+}
 
-        // Locally changed state survives only while its write-back
-        // operation is still queued; the server is authoritative elsewhere
-        // so changes from other clients become visible.
-        let mut thread_has_pending_op = false;
-        let mut unread_count = 0usize;
-        let mut merged_messages = Vec::with_capacity(thread.messages.len());
-        for message in &thread.messages {
-            let identity_id = identity_map
-                .get(message.identity_email.as_str())
+/// What [`merge_thread`] did with one incoming thread.
+struct MergedThread {
+    /// Whether the thread was written: inserted, or its stored copy
+    /// rewritten because it differed.
+    written: bool,
+    /// Whether it was new to the mailbox.
+    new: bool,
+    /// The change in whether it has unread messages: -1, 0 or 1.
+    unread_change: i64,
+    /// Message rows read and written, the measure a chunked write keeps
+    /// each transaction within (#629).
+    rows: usize,
+}
+
+/// Merges one incoming thread into a mailbox: into its stored copy
+/// `existing` when it has one, rewriting the copy only when it differs,
+/// else as a new thread.
+///
+/// Locally changed read and flag state is preserved only for messages with
+/// a queued write-back operation; everywhere else the server snapshot is
+/// authoritative, so changes made by other clients become visible.
+fn merge_thread(
+    transaction: &Transaction<'_>,
+    mailbox_id: i64,
+    thread: &ThreadSnapshot,
+    existing_thread_id: Option<i64>,
+    context: &ThreadMerge<'_>,
+    changes: &mut address_history::MirrorChanges,
+) -> Result<MergedThread> {
+    // The stored thread and its messages are read once, for the state a
+    // write-back protects and for the comparison (#629).
+    let stored = match existing_thread_id {
+        Some(existing_id) => Some((
+            load_stored_thread(transaction, existing_id)?
+                .context("the stored thread vanished during the snapshot merge")?,
+            load_stored_messages(transaction, existing_id)?,
+        )),
+        None => None,
+    };
+    let mut rows =
+        thread.messages.len() + stored.as_ref().map_or(0, |(_, messages)| messages.len());
+    let (thread_flagged, thread_had_attachments, was_unread) = match &stored {
+        Some((stored_thread, _)) => (
+            stored_thread.is_flagged,
+            stored_thread.has_attachments,
+            stored_thread.unread_count > 0,
+        ),
+        None => (thread.is_flagged, false, false),
+    };
+    let message_flags: std::collections::HashMap<&str, (bool, bool)> = stored
+        .iter()
+        .flat_map(|(_, messages)| messages)
+        .filter(|message| !message.remote_id.is_empty())
+        .map(|message| {
+            (
+                message.remote_id.as_str(),
+                (message.is_read, message.is_flagged),
+            )
+        })
+        .collect();
+    let thread_has_attachments = thread.has_attachments || thread_had_attachments;
+
+    // Locally changed state survives only while its write-back
+    // operation is still queued; the server is authoritative elsewhere
+    // so changes from other clients become visible.
+    let mut thread_has_pending_op = false;
+    let mut unread_count = 0usize;
+    let mut merged_messages = Vec::with_capacity(thread.messages.len());
+    for message in &thread.messages {
+        let identity_id = context
+            .identity_map
+            .get(message.identity_email.as_str())
+            .copied()
+            .unwrap_or(context.fallback_identity_id);
+        let has_pending_op = !message.remote_id.is_empty()
+            && context.pending_remote_ids.contains(&message.remote_id);
+        thread_has_pending_op |= has_pending_op;
+        let (is_read, is_flagged) = if has_pending_op {
+            message_flags
+                .get(message.remote_id.as_str())
                 .copied()
-                .unwrap_or(fallback_identity_id);
-            let has_pending_op =
-                !message.remote_id.is_empty() && pending_remote_ids.contains(&message.remote_id);
-            thread_has_pending_op |= has_pending_op;
-            let (is_read, is_flagged) = if has_pending_op {
-                message_flags
-                    .get(&message.remote_id)
-                    .map(|(is_read, is_flagged)| (*is_read, *is_flagged))
-                    .unwrap_or((message.is_read, message.is_flagged))
-            } else {
-                (message.is_read, message.is_flagged)
-            };
-            unread_count += usize::from(!is_read);
-            merged_messages.push((message, is_read, is_flagged, identity_id));
-        }
-
-        // The thread flag also follows the server unless a queued
-        // operation still protects the local change.
-        let thread_flagged = if thread_has_pending_op {
-            thread_flagged
+                .unwrap_or((message.is_read, message.is_flagged))
         } else {
-            thread.is_flagged
+            (message.is_read, message.is_flagged)
         };
+        unread_count += usize::from(!is_read);
+        merged_messages.push((message, is_read, is_flagged, identity_id));
+    }
 
-        // Steady-state syncs re-apply identical snapshots; comparing the
-        // merged values against the stored rows skips the rewrite and
-        // keeps the search index untouched for unchanged threads.
-        if let Some(existing_id) = existing_thread_id
-            && stored_thread_matches(
-                transaction,
-                existing_id,
-                thread,
-                thread_flagged,
-                thread_has_attachments,
-                unread_count,
-                &merged_messages,
-            )?
+    // The thread flag also follows the server unless a queued
+    // operation still protects the local change.
+    let thread_flagged = if thread_has_pending_op {
+        thread_flagged
+    } else {
+        thread.is_flagged
+    };
+
+    // Steady-state syncs re-apply identical snapshots; comparing the
+    // merged values against the stored rows skips the rewrite and
+    // keeps the search index untouched for unchanged threads.
+    if let Some((stored_thread, stored_messages)) = &stored
+        && stored_thread_matches(
+            transaction,
+            stored_thread,
+            stored_messages,
+            thread,
+            thread_flagged,
+            thread_has_attachments,
+            unread_count,
+            &merged_messages,
+        )?
+    {
+        return Ok(MergedThread {
+            written: false,
+            new: false,
+            unread_change: 0,
+            rows,
+        });
+    }
+    // Lazy adapters sync headers without bodies, and hydration is local
+    // state the server snapshot cannot re-supply. When a changed thread is
+    // rewritten, the stored bodies, previews, attachment metadata and
+    // headers read from the message are re-attached first so the rewrite
+    // cannot drop them.
+    let write_messages: Vec<MessageSnapshot> = match existing_thread_id {
+        Some(existing_id)
+            if thread.messages.iter().any(|message| {
+                (message.body_text.is_none() && message.sanitized_html.is_none())
+                    || !message.headers.captured
+            }) || (thread_had_attachments
+                && thread
+                    .messages
+                    .iter()
+                    .any(|message| message.attachments.is_empty())) =>
         {
-            kept_thread_ids.insert(existing_id);
-            continue;
+            materialize_stored_state(transaction, existing_id, thread, thread_had_attachments)?
         }
-        changed = true;
-        new_threads += i64::from(existing_thread_id.is_none());
-        unread_threads += i64::from(unread_count > 0) - i64::from(was_unread);
-        // Lazy adapters sync headers without bodies, and hydration is local
-        // state the server snapshot cannot re-supply. When a changed thread is
-        // rewritten, the stored bodies, previews, attachment metadata and
-        // headers read from the message are re-attached first so the rewrite
-        // cannot drop them.
-        let write_messages: Vec<MessageSnapshot> = match existing_thread_id {
-            Some(existing_id)
-                if thread.messages.iter().any(|message| {
-                    (message.body_text.is_none() && message.sanitized_html.is_none())
-                        || !message.headers.captured
-                }) || (thread_had_attachments
-                    && thread
-                        .messages
-                        .iter()
-                        .any(|message| message.attachments.is_empty())) =>
-            {
-                materialize_stored_state(transaction, existing_id, thread, thread_had_attachments)?
-            }
-            Some(_) => thread.messages.clone(),
-            None => thread.messages.clone(),
-        };
-        // The address history follows the rows as they are written, with
-        // the headers re-attached above (a Message-ID among them).
-        match existing_thread_id {
-            Some(existing_id) => partial.changes.rewritten(
-                partial.junk,
-                address_history::stored_address_uses(transaction, existing_id)?,
-                &write_messages,
-            ),
-            None => partial.changes.added(partial.junk, &write_messages),
-        }
-        let merged_messages: Vec<(MessageSnapshot, bool, bool, i64)> = write_messages
-            .into_iter()
-            .zip(merged_messages)
-            .map(|(message, (_, is_read, is_flagged, identity_id))| {
-                (message, is_read, is_flagged, identity_id)
-            })
-            .collect();
+        Some(_) => thread.messages.clone(),
+        None => thread.messages.clone(),
+    };
+    // The address history follows the rows as they are written, with
+    // the headers re-attached above (a Message-ID among them).
+    match existing_thread_id {
+        Some(existing_id) => changes.rewritten(
+            context.junk,
+            address_history::stored_address_uses(transaction, existing_id)?,
+            &write_messages,
+        ),
+        None => changes.added(context.junk, &write_messages),
+    }
+    let merged_messages: Vec<(MessageSnapshot, bool, bool, i64)> = write_messages
+        .into_iter()
+        .zip(merged_messages)
+        .map(|(message, (_, is_read, is_flagged, identity_id))| {
+            (message, is_read, is_flagged, identity_id)
+        })
+        .collect();
 
-        // "Looks safe" on a sender warning is local state the server
-        // cannot re-supply; carry it over by remote id.
-        let dismissed_warnings = match existing_thread_id {
-            Some(existing_id) => dismissed_sender_warnings(transaction, existing_id)?,
-            None => HashSet::new(),
-        };
+    // "Looks safe" on a sender warning is local state the server
+    // cannot re-supply; carry it over by remote id.
+    let dismissed_warnings = match existing_thread_id {
+        Some(existing_id) => dismissed_sender_warnings(transaction, existing_id)?,
+        None => HashSet::new(),
+    };
 
-        let thread_row_id = match existing_thread_id {
-            Some(existing_id) => {
-                transaction
-                    .execute(
-                        r#"
+    let thread_row_id = match existing_thread_id {
+        Some(existing_id) => {
+            transaction
+                .prepare_cached(
+                    r#"
                     UPDATE threads
                     SET
                         subject = ?2,
@@ -7050,31 +6936,29 @@ fn merge_mailbox_threads(
                         latest_message_id = 0
                     WHERE id = ?1
                     "#,
-                        params![
-                            existing_id,
-                            thread.subject,
-                            thread.participants,
-                            thread.preview,
-                            thread_flagged,
-                            thread_has_attachments,
-                            thread.messages.len() as i64,
-                            unread_count as i64,
-                            thread.latest_message_at,
-                        ],
-                    )
-                    .context("failed to update the thread during the snapshot merge")?;
-                transaction
-                    .execute(
-                        "DELETE FROM messages WHERE thread_id = ?1",
-                        params![existing_id],
-                    )
-                    .context("failed to replace the thread messages during the snapshot merge")?;
-                existing_id
-            }
-            None => {
-                transaction
-                    .execute(
-                        r#"
+                )?
+                .execute(params![
+                    existing_id,
+                    thread.subject,
+                    thread.participants,
+                    thread.preview,
+                    thread_flagged,
+                    thread_has_attachments,
+                    thread.messages.len() as i64,
+                    unread_count as i64,
+                    thread.latest_message_at,
+                ])
+                .context("failed to update the thread during the snapshot merge")?;
+            transaction
+                .prepare_cached("DELETE FROM messages WHERE thread_id = ?1")?
+                .execute(params![existing_id])
+                .context("failed to replace the thread messages during the snapshot merge")?;
+            existing_id
+        }
+        None => {
+            transaction
+                .prepare_cached(
+                    r#"
                     INSERT INTO threads(
                         mailbox_id,
                         remote_thread_id,
@@ -7090,160 +6974,153 @@ fn merge_mailbox_threads(
                     )
                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0)
                     "#,
-                        params![
-                            mailbox_id,
-                            thread.remote_thread_id,
-                            thread.subject,
-                            thread.participants,
-                            thread.preview,
-                            thread_flagged,
-                            thread_has_attachments,
-                            thread.messages.len() as i64,
-                            unread_count as i64,
-                            thread.latest_message_at,
-                        ],
-                    )
-                    .context("failed to insert the thread during the snapshot merge")?;
-                transaction.last_insert_rowid()
-            }
-        };
+                )?
+                .execute(params![
+                    mailbox_id,
+                    thread.remote_thread_id,
+                    thread.subject,
+                    thread.participants,
+                    thread.preview,
+                    thread_flagged,
+                    thread_has_attachments,
+                    thread.messages.len() as i64,
+                    unread_count as i64,
+                    thread.latest_message_at,
+                ])
+                .context("failed to insert the thread during the snapshot merge")?;
+            transaction.last_insert_rowid()
+        }
+    };
 
-        let mut latest_message_id = None;
-        for (message, is_read, is_flagged, identity_id) in merged_messages {
-            let headers = HeaderColumns::of(&message.headers);
-            // Prepared once per connection rather than for every message,
-            // which also compiled the `draft_copies` trigger every time
-            // (#629).
+    let mut latest_message_id = None;
+    for (message, is_read, is_flagged, identity_id) in merged_messages {
+        let headers = HeaderColumns::of(&message.headers);
+        // Prepared once per connection rather than for every message,
+        // which also compiled the `draft_copies` trigger every time
+        // (#629).
+        transaction
+            .prepare_cached(
+                r#"
+            INSERT INTO messages(
+                thread_id,
+                remote_id,
+                identity_id,
+                sender,
+                reply_to,
+                recipients,
+                subject,
+                body_preview,
+                body_text,
+                sanitized_html,
+                has_remote_content,
+                is_read,
+                is_flagged,
+                received_at,
+                sender_warning_dismissed,
+                raw_html,
+                message_id_header,
+                in_reply_to,
+                references_header,
+                cc,
+                delivered_to,
+                headers_captured,
+                authentication_results,
+                list_unsubscribe,
+                list_unsubscribe_post
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                    ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
+            "#,
+            )?
+            .execute(params![
+                thread_row_id,
+                message.remote_id,
+                identity_id,
+                message.sender,
+                message.reply_to,
+                message.recipients,
+                message.subject,
+                message.body_preview,
+                message.body_text,
+                message.sanitized_html,
+                message.has_remote_content,
+                is_read,
+                is_flagged,
+                message.received_at,
+                !message.remote_id.is_empty() && dismissed_warnings.contains(&message.remote_id),
+                message.raw_html,
+                headers.message_id,
+                headers.in_reply_to,
+                headers.references,
+                headers.cc,
+                headers.delivered_to,
+                headers.captured,
+                headers.authentication_results,
+                headers.list_unsubscribe,
+                headers.list_unsubscribe_post,
+            ])
+            .context("failed to insert the message during the snapshot merge")?;
+        let message_row_id = transaction.last_insert_rowid();
+        for attachment in &message.attachments {
             transaction
                 .prepare_cached(
                     r#"
-                INSERT INTO messages(
-                    thread_id,
-                    remote_id,
-                    identity_id,
-                    sender,
-                    reply_to,
-                    recipients,
-                    subject,
-                    body_preview,
-                    body_text,
-                    sanitized_html,
-                    has_remote_content,
-                    is_read,
-                    is_flagged,
-                    received_at,
-                    sender_warning_dismissed,
-                    raw_html,
-                    message_id_header,
-                    in_reply_to,
-                    references_header,
-                    cc,
-                    delivered_to,
-                    headers_captured,
-                    authentication_results,
-                    list_unsubscribe,
-                    list_unsubscribe_post
+                INSERT INTO message_attachments(
+                    message_id,
+                    filename,
+                    content_type,
+                    size_bytes,
+                    storage_path,
+                    content_id,
+                    inline_only
                 )
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                        ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                 "#,
                 )?
                 .execute(params![
-                    thread_row_id,
-                    message.remote_id,
-                    identity_id,
-                    message.sender,
-                    message.reply_to,
-                    message.recipients,
-                    message.subject,
-                    message.body_preview,
-                    message.body_text,
-                    message.sanitized_html,
-                    message.has_remote_content,
-                    is_read,
-                    is_flagged,
-                    message.received_at,
-                    !message.remote_id.is_empty()
-                        && dismissed_warnings.contains(&message.remote_id),
-                    message.raw_html,
-                    headers.message_id,
-                    headers.in_reply_to,
-                    headers.references,
-                    headers.cc,
-                    headers.delivered_to,
-                    headers.captured,
-                    headers.authentication_results,
-                    headers.list_unsubscribe,
-                    headers.list_unsubscribe_post,
+                    message_row_id,
+                    attachment.filename,
+                    attachment.content_type,
+                    attachment.size_bytes as i64,
+                    attachment.storage_path,
+                    attachment.content_id,
+                    attachment.inline_only,
                 ])
-                .context("failed to insert the message during the snapshot merge")?;
-            let message_row_id = transaction.last_insert_rowid();
-            for attachment in &message.attachments {
-                transaction
-                    .execute(
-                        r#"
-                    INSERT INTO message_attachments(
-                        message_id,
-                        filename,
-                        content_type,
-                        size_bytes,
-                        storage_path,
-                        content_id,
-                        inline_only
-                    )
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                    "#,
-                        params![
-                            message_row_id,
-                            attachment.filename,
-                            attachment.content_type,
-                            attachment.size_bytes as i64,
-                            attachment.storage_path,
-                            attachment.content_id,
-                            attachment.inline_only,
-                        ],
-                    )
-                    .context("failed to insert the message attachment during the snapshot merge")?;
-            }
-            latest_message_id = Some(message_row_id);
+                .context("failed to insert the message attachment during the snapshot merge")?;
         }
-
-        if let Some(latest_message_id) = latest_message_id {
-            transaction
-                .execute(
-                    "UPDATE threads SET latest_message_id = ?2 WHERE id = ?1",
-                    params![thread_row_id, latest_message_id],
-                )
-                .context("failed to record the latest message during the snapshot merge")?;
-        }
-        kept_thread_ids.insert(thread_row_id);
+        latest_message_id = Some(message_row_id);
     }
-    lap.mark(MergePhase::Write);
+    // A rewrite deletes and inserts the rows, so it weighs more than a
+    // comparison.
+    rows += 2 * thread.messages.len();
 
-    Ok(MergedThreads {
-        kept: kept_thread_ids,
-        changed,
-        new_threads,
-        unread_threads,
+    if let Some(latest_message_id) = latest_message_id {
+        transaction
+            .prepare_cached("UPDATE threads SET latest_message_id = ?2 WHERE id = ?1")?
+            .execute(params![thread_row_id, latest_message_id])
+            .context("failed to record the latest message during the snapshot merge")?;
+    }
+    Ok(MergedThread {
+        written: true,
+        new: existing_thread_id.is_none(),
+        unread_change: i64::from(unread_count > 0) - i64::from(was_unread),
+        rows,
     })
 }
 
 /// Returns `true` when the stored thread already matches the merged
 /// snapshot values exactly, so the merge can skip rewriting it.
+#[allow(clippy::too_many_arguments)]
 fn stored_thread_matches(
     transaction: &Transaction<'_>,
-    thread_id: i64,
+    stored_thread: &StoredThread,
+    stored_messages: &[StoredMessage],
     thread: &ThreadSnapshot,
     thread_flagged: bool,
     thread_has_attachments: bool,
     unread_count: usize,
     merged_messages: &[(&MessageSnapshot, bool, bool, i64)],
 ) -> Result<bool> {
-    let stored_thread = match load_stored_thread(transaction, thread_id)? {
-        Some(stored) => stored,
-        None => return Ok(false),
-    };
-
     if stored_thread.subject != thread.subject
         || stored_thread.participants != thread.participants
         || stored_thread.preview != thread.preview
@@ -7256,7 +7133,6 @@ fn stored_thread_matches(
         return Ok(false);
     }
 
-    let stored_messages = load_stored_messages(transaction, thread_id)?;
     if stored_messages.len() != merged_messages.len() {
         return Ok(false);
     }
@@ -7378,7 +7254,7 @@ fn load_stored_message_attachments(
     transaction: &Transaction<'_>,
     message_id: i64,
 ) -> Result<Vec<StoredAttachment>> {
-    let mut statement = transaction.prepare(
+    let mut statement = transaction.prepare_cached(
         r#"
         SELECT filename, content_type, size_bytes, storage_path, content_id, inline_only
         FROM message_attachments
@@ -7440,27 +7316,26 @@ fn load_stored_thread(
     thread_id: i64,
 ) -> Result<Option<StoredThread>> {
     transaction
-        .query_row(
+        .prepare_cached(
             r#"
             SELECT subject, participants, preview, is_flagged, has_attachments,
                    message_count, unread_count, latest_message_at
             FROM threads
             WHERE id = ?1
             "#,
-            params![thread_id],
-            |row| {
-                Ok(StoredThread {
-                    subject: row.get(0)?,
-                    participants: row.get(1)?,
-                    preview: row.get(2)?,
-                    is_flagged: row.get(3)?,
-                    has_attachments: row.get(4)?,
-                    message_count: row.get::<_, usize>(5)?,
-                    unread_count: row.get::<_, usize>(6)?,
-                    latest_message_at: row.get(7)?,
-                })
-            },
-        )
+        )?
+        .query_row(params![thread_id], |row| {
+            Ok(StoredThread {
+                subject: row.get(0)?,
+                participants: row.get(1)?,
+                preview: row.get(2)?,
+                is_flagged: row.get(3)?,
+                has_attachments: row.get(4)?,
+                message_count: row.get::<_, usize>(5)?,
+                unread_count: row.get::<_, usize>(6)?,
+                latest_message_at: row.get(7)?,
+            })
+        })
         .optional()
         .context("failed to load the stored thread for the merge comparison")
 }
@@ -7470,7 +7345,7 @@ fn load_stored_messages(
     transaction: &Transaction<'_>,
     thread_id: i64,
 ) -> Result<Vec<StoredMessage>> {
-    let mut statement = transaction.prepare(&format!(
+    let mut statement = transaction.prepare_cached(&format!(
         r#"
         SELECT id, COALESCE(remote_id, ''), identity_id, sender, reply_to, recipients, subject,
                body_preview, body_text, sanitized_html, has_remote_content,
@@ -7501,51 +7376,6 @@ fn load_stored_messages(
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
         .context("failed to load the stored messages for the merge comparison")
-}
-
-/// Removes threads of a mailbox that the snapshot no longer contains, and
-/// takes their mail out of `history` (`junk` is whether the mailbox is).
-fn prune_mailbox_threads(
-    transaction: &Transaction<'_>,
-    mailbox_id: i64,
-    kept_thread_ids: &HashSet<i64>,
-    junk: bool,
-    history: &mut address_history::MirrorChanges,
-) -> Result<bool> {
-    let stale_ids: Vec<i64> = {
-        let mut statement = transaction.prepare("SELECT id FROM threads WHERE mailbox_id = ?1")?;
-        let rows = statement.query_map(params![mailbox_id], |row| row.get::<_, i64>(0))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .context("failed to list the threads during the snapshot merge")?
-            .into_iter()
-            .filter(|thread_id| !kept_thread_ids.contains(thread_id))
-            .collect()
-    };
-
-    let pruned = !stale_ids.is_empty();
-    for thread_id in stale_ids {
-        if !junk {
-            history.removed(
-                false,
-                address_history::stored_address_uses(transaction, thread_id)?,
-            );
-        }
-        transaction
-            .execute("DELETE FROM threads WHERE id = ?1", params![thread_id])
-            .context("failed to remove a thread missing from the snapshot merge")?;
-    }
-    Ok(pruned)
-}
-
-/// Loads the locally set flag state of a thread.
-fn load_thread_flag(transaction: &Transaction<'_>, thread_id: i64) -> Result<bool> {
-    transaction
-        .query_row(
-            "SELECT is_flagged FROM threads WHERE id = ?1",
-            params![thread_id],
-            |row| row.get::<_, bool>(0),
-        )
-        .context("failed to load the thread flag during the snapshot merge")
 }
 
 /// Removes a backup database and any transient SQLite sidecar files
@@ -7801,34 +7631,6 @@ fn insert_pending_op(
     Ok(())
 }
 
-/// Loads the locally set read and flag state of a thread's messages.
-fn load_message_flags(
-    transaction: &Transaction<'_>,
-    thread_id: i64,
-) -> Result<std::collections::HashMap<String, (bool, bool)>> {
-    let mut statement = transaction.prepare(
-        r#"
-        SELECT remote_id, is_read, is_flagged
-        FROM messages
-        WHERE thread_id = ?1 AND remote_id IS NOT NULL
-        "#,
-    )?;
-    let rows = statement.query_map(params![thread_id], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, bool>(1)?,
-            row.get::<_, bool>(2)?,
-        ))
-    })?;
-    let pairs = rows
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .context("failed to load the message state during the snapshot merge")?;
-    Ok(pairs
-        .into_iter()
-        .map(|(remote_id, is_read, is_flagged)| (remote_id, (is_read, is_flagged)))
-        .collect())
-}
-
 /// Re-attaches the stored hydrated state to a lazy snapshot's messages.
 ///
 /// Called only for threads whose rows are about to be rewritten: bodies and
@@ -7850,7 +7652,7 @@ fn materialize_stored_state(
                 |row| row.get::<_, bool>(0),
             )
             .context("failed to look for stored parts during the snapshot merge")?;
-    let mut statement = transaction.prepare(&format!(
+    let mut statement = transaction.prepare_cached(&format!(
         r#"
         SELECT id, COALESCE(remote_id, ''),
                body_text, sanitized_html, has_remote_content, body_preview, raw_html,

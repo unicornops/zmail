@@ -1537,3 +1537,215 @@ one slow sample; the retry did no history work there.
   row a sync writes, and building it at the upgrade would read every
   message's bodies.
 
+## A full snapshot in short transactions (2026-12-02, #629)
+
+IMAP and JMAP syncs write the whole mailbox listing with
+`replace_account_snapshot`, and it was one transaction: the store's
+write lock was held for the whole of it, about 4 s at 100,000
+conversations for a sync that found nothing new and 42 s at a million,
+while a change made in the window (mark read, archive) waited for it on
+the UI thread. Past the 30 s busy timeout the change failed with
+"database is locked".
+
+### What changed
+
+- **Short transactions** (`crates/zmail-store/src/merge/snapshot.rs`).
+  The snapshot is planned in a read transaction, which takes no lock:
+  the stored threads of each listed mailbox, matched to the snapshot's
+  by remote thread id. Then the identities and mailboxes are written in
+  one small transaction, the threads are compared and written chunk by
+  chunk, then the planned threads the snapshot does not hold are
+  removed, then the mailboxes it does not list, their threads first.
+  Each transaction aims to hold the lock for 16 ms, a 60 Hz frame, commit
+  included: it takes as many rows as the last ones took 16 ms for,
+  between 32 and 16,000, as a thread rewritten costs far more than one
+  compared, and more in a larger mirror.
+- **Consistent between transactions.** Each one moves its mailboxes'
+  counters by the threads it added, removed or changed in whether they
+  are unread, adjusts the address history by the rows it wrote and
+  removed (the incremental history of #706 made this possible), and
+  re-indexes its threads for search; the list-anchor triggers of 0049
+  see each row as it is written. Additions come before removals, so a
+  conversation the server moved between two mailboxes is briefly in
+  both, never in neither.
+- **Stopping part way.** A sync that fails or is quit part way leaves a
+  consistent mirror with some of the snapshot applied and nothing
+  removed. The next sync writes its snapshot again: what is already
+  written compares equal, and the removals are planned again from what
+  is stored then.
+- **Other writers between transactions.** The queued write-backs and
+  identities are read again in every transaction, so a conversation the
+  user marks read meanwhile keeps its state. A conversation that was in
+  a mailbox when the snapshot began and is gone from it when its turn
+  comes was moved or deleted by the user: it is not written back. Only
+  the threads planned at the start are removed, and only from the
+  mailbox they were in, so one the user moved in meanwhile stays. The
+  next sync, after the write-back, brings it up to date. The server
+  settings are checked in every transaction (#469).
+- **Letting the window in.** SQLite's lock is not fair, and its busy
+  timeout tried again after 1, 2, 5, 10 ... then every 100 ms, so a
+  writer committing and beginning again at once kept it. Every store
+  connection now polls for the lock every millisecond (still giving up
+  after 30 s) and counts its waits; a snapshot transaction that sees a
+  wait ends at the next thread, and the next one begins only once the
+  waiting connection has had the lock. This works within the process
+  (the window and the sync share it); a second process, such as a
+  terminal UI open beside the window, has only the polling.
+- **Checkpoints off the lock.** The snapshot's connection checkpoints
+  the write-ahead log itself after a commit, when it holds 1,000 frames
+  as SQLite would, so a transaction's time is its lock's alone, and
+  before letting a waiting change in, so the change's commit has none to
+  make. When changes come between nearly every transaction the log
+  cannot start again from its beginning; at 4,000 frames the checkpoint
+  takes the lock without waiting for it, for a few milliseconds, so the
+  log starts again.
+- **Cheaper comparisons.** Each stored thread and its messages are read
+  once per comparison instead of three times, and every statement of the
+  merge is prepared once per connection (each connection keeps 64, up
+  from SQLite's 16). That is most of why a sync that finds nothing new
+  is four times faster.
+
+### Tests
+
+- `incremental_tests::any_sequence_of_writes_matches_counting_and_rebuilding_every_time`
+  writes every full snapshot in transactions of five rows, and compares
+  the whole store (mailboxes and counters, threads, messages with their
+  read and flag state, queued write-backs, the address history) after
+  every step with a store that writes each snapshot in one transaction.
+  Half of the snapshots are first stopped after a random number of
+  transactions and then written again whole, as the next sync does.
+  Every other store test also writes its snapshots five rows at a time.
+- `merge::snapshot::tests::a_change_made_between_transactions_stands`:
+  over random sessions, the user marks read, moves or deletes a
+  conversation between two random transactions of a full snapshot.
+  After every transaction the counters are the threads counted and the
+  history is what a rebuild gives. The result is that of the snapshot
+  then the change, or the change then the snapshot, each in one
+  transaction, except that a conversation moved or deleted before the
+  snapshot reached it keeps what it held and is where the user put it;
+  after the next sync every store is the same. Across the seeds, 56
+  changes, 53 of them made during the snapshot, 3 of them a conversation
+  that kept what it held.
+- `the_largest_transaction_of_a_snapshot_does_not_grow_with_the_mirror`
+  counts SQLite VM steps of the largest write transaction in mirrors of
+  400 and 6,400 conversations (the first sync, nothing new, a fifth
+  changed): at most 9,866, 1,647 and 9,811 steps in the smaller and
+  13,257, 1,647 and 11,106 in the larger, with 60 rows a transaction.
+  The search index merges a little more for each level a larger index
+  has (9,866, 10,555, 13,257 and 20,226 steps for the first sync of
+  400, 1,600, 6,400 and 25,600), so the bound is 1.5 times. In
+  one transaction, as before, the larger mirror takes about 15 times the
+  steps (297,055 against 4,517,020 for the first sync), which the test
+  checks too.
+- `a_window_change_does_not_wait_for_the_whole_snapshot`: a change made
+  between two transactions is saved before the snapshot goes on, and
+  one made in the middle of a transaction ends it early and is saved
+  before the next, with well over a hundred to go.
+- `connection::tests` check that every store connection polls for the
+  lock (and gives up after 30 s).
+
+### Numbers
+
+`cargo bench -p zmail-store --bench snapshot` (new, `benches/README.md`)
+with `ZMAIL_SNAPSHOT_SIZES=10000,100000,1000000`, release, AMD Ryzen 5
+3600, Rust 1.98.1, encrypted store on disk. The same bench on `main`
+(143f36b7) and on this branch, one after the other; load average 6.5
+falling to 2.2 for the run on `main` (other work on the machine), 2.4
+to 4.4 for the branch. The mirror is IMAP-shaped (headers and previews,
+an Inbox, Archive and Sent, one conversation in five of two to four
+messages, 2,000 correspondents); a million conversations are 1.4
+million messages.
+
+The write alone (`ZMAIL_SNAPSHOT_CHANGE_MS=0`), in ms, with the
+branch's transactions and the longest of them:
+
+| Conversations | snapshot | `main` | branch | transactions | longest (ms) |
+|---|---|---|---|---|---|
+| 10,000 | first sync | 668 | 1,200 | 53 | 31 |
+| 10,000 | nothing new | 409 | 66 | 7 | 14 |
+| 10,000 | 1% read changed, 0.1% gone, 0.1% new | 452 | 120 | 9 | 26 |
+| 100,000 | first sync | 8,251 | 20,683 | 781 | 61 |
+| 100,000 | nothing new | 4,100 | 858 | 51 | 16 |
+| 100,000 | 1% read changed, 0.1% gone, 0.1% new | 4,986 | 1,635 | 78 | 46 |
+| 1,000,000 | first sync | 89,199 | 266,375 | 9,506 | 172 |
+| 1,000,000 | nothing new | 41,750 | 9,410 | 495 | 16 |
+| 1,000,000 | 1% read changed, 0.1% gone, 0.1% new | 51,320 | 18,328 | 774 | 123 |
+
+With a window change every 10 ms (marking a conversation of another
+account read or unread, as the window does): how long the longest
+change took, and the median. On `main` the change waits for the whole
+write; past 30 s it fails with "database is locked".
+
+| Conversations | snapshot | `main`: longest / median change (ms) | branch: longest / median change (ms) | branch: longest transaction (ms) |
+|---|---|---|---|---|
+| 10,000 | first sync | 630 / 0.48 | 31 / 9.2 | 32 |
+| 10,000 | nothing new | 430 / 430 | 3.4 / 1.7 | 9.8 |
+| 10,000 | 1% read changed, 0.1% gone, 0.1% new | 530 / 530 | 11 / 1.7 | 19 |
+| 100,000 | first sync | 7,634 / 0.50 | 178 / 8.4 | 175 |
+| 100,000 | nothing new | 4,133 / 4,133 | 3.6 / 1.8 | 10 |
+| 100,000 | 1% read changed, 0.1% gone, 0.1% new | 4,833 / 0.51 | 36 / 3.0 | 37 |
+| 1,000,000 | first sync | failed after 30 s (2 changes) / 0.52 | 414 / 9.3 | 415 |
+| 1,000,000 | nothing new | failed after 30 s / 11,737 | 17 / 1.8 | 16 |
+| 1,000,000 | 1% read changed, 0.1% gone, 0.1% new | failed after 30 s / 0.56 | 131 / 3.1 | 128 |
+
+A sync that finds nothing new, the usual case, now holds the lock for
+at most about 16 ms at any size, and is four to six times faster in
+all (0.86 s against 4.1 s at 100,000, 9.4 s against 42 s at a million),
+mostly from reading each stored thread once with prepared statements;
+a window change made meanwhile took at most 17 ms. A sync with changes
+is about three times faster, and a window change waited at most 36 ms
+at 100,000 conversations and 131 ms at a million, where it waited 4.8 s
+and then failed. On `main` the medians are low because most of the
+changes were made before or after the one long write; on the branch
+every change was made during it (1,855 at a million), and the median
+change took 2 to 9 ms. A change in the middle of a transaction ends it
+at the next thread, so the first sync made 17,182 transactions with
+changes every 10 ms against 9,506 alone, and took 413 s against 266 s.
+
+### What it costs
+
+- **The first sync of a large account takes longer to write**: 1.8
+  times at 10,000 conversations (1.2 s against 0.67 s), 2.5 times at
+  100,000 (21 s against 8.3 s) and 3 times at a million (266 s against
+  89 s). A transaction rewrites the index pages its rows land on, and
+  in a large mirror rows land on different pages each time: the address
+  history (keyed by address), its times and the search index's segments
+  above all, so commits write many more pages in all than one
+  transaction did (`commit` is 210 s of the 266, against 9 s). Changes
+  every 10 ms in the window, each ending a transaction early, make it
+  take up to half as long again (413 s). That is once per account (and after a
+  move to another server), and for the IMAP download of a million
+  headers, which takes far longer, the write is the smaller part.
+- **Some transactions are still long.** Most are near 16 ms, but the
+  longest first sync transaction was 61 to 175 ms at 100,000
+  conversations and 172 to 415 ms at a million, and a sync with changes
+  at a million had one of 123 to 128 ms: an occasional commit that is
+  much slower than the rest, which the pace cannot foresee. Not yet
+  pinned down; turning off the search index's automatic merging made
+  them worse (227 ms at 100,000), so it is not that alone, and the
+  disk here is shared.
+- **Partial writes are visible.** A conversation the server moved is
+  for a moment in both mailboxes (Unified views can show it twice);
+  a sync that stops part way leaves the mirror part updated until the
+  next sync. A conversation the user moves or deletes during the write
+  keeps what it held until the next sync.
+- **Busy polling**: a connection waiting for the lock wakes every
+  millisecond instead of backing off to every 100 ms; for a stuck lock
+  that is 30,000 wake-ups before it gives up.
+
+### What is left
+
+- **A rebuild of the address history** still runs in one transaction:
+  after a change to the account's own addresses, a move to another
+  server, or the one-off fill after #706's upgrade (9.6 s at a million
+  messages). Moving to another server also removes the old mirror in
+  one transaction.
+- **Proton writes** (a stretch of 1,024 messages, about 0.2 to 0.3 s;
+  an event batch) are still one transaction each.
+- **Another process** (a terminal UI open beside the window) is not
+  seen waiting, so its change only has the polling; it gets the lock
+  when a commit and the next transaction leave a gap, such as a
+  checkpoint.
+- **The window still writes on the UI thread** (part 3): a change waits
+  for the transaction in progress, and a large change of its own (500
+  conversations into Spam, about a second) holds the lock itself.

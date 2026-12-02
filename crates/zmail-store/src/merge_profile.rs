@@ -62,10 +62,13 @@ impl MergePhase {
     }
 }
 
-/// How long each phase of the profiled writes took.
+/// How long each phase of the profiled writes took, and how long they
+/// held the store's write lock.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MergeProfile {
     phases: [Duration; MergePhase::ALL.len()],
+    transactions: usize,
+    longest_transaction: Duration,
 }
 
 impl MergeProfile {
@@ -77,6 +80,19 @@ impl MergeProfile {
     /// The time spent in every phase together.
     pub fn total(&self) -> Duration {
         self.phases.iter().sum()
+    }
+
+    /// The write transactions a full snapshot committed (#629); other
+    /// writes are not counted.
+    pub fn transactions(&self) -> usize {
+        self.transactions
+    }
+
+    /// The longest of those transactions, from taking the write lock to
+    /// committing: the longest a change made in the window meanwhile
+    /// could wait for it.
+    pub fn longest_transaction(&self) -> Duration {
+        self.longest_transaction
     }
 }
 
@@ -117,4 +133,14 @@ impl Lap {
         });
         self.0 = Some(now);
     }
+}
+
+/// Notes a write transaction that held the lock for `held`.
+pub(crate) fn record_transaction(held: Duration) {
+    ACTIVE.with(|active| {
+        if let Some(profile) = active.borrow_mut().as_mut() {
+            profile.transactions += 1;
+            profile.longest_transaction = profile.longest_transaction.max(held);
+        }
+    });
 }

@@ -23,7 +23,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex, PoisonError, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -341,10 +341,10 @@ fn checked_key_literal(literal: Zeroizing<String>) -> Result<Zeroizing<String>, 
 /// here rather than at the first query.
 pub(crate) fn open_keyed(path: &Path, key: &StoreKey) -> Result<Connection> {
     sqlcipher_ready()?;
-    let conn =
+    let mut conn =
         Connection::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     apply_key(&conn, key)?;
-    configure_connection(&conn).map_err(|error| {
+    configure_connection(&mut conn).map_err(|error| {
         if is_not_a_database(&error) {
             error.context(format!(
                 "{} can't be decrypted with the store key",
@@ -361,14 +361,14 @@ pub(crate) fn open_keyed(path: &Path, key: &StoreKey) -> Result<Connection> {
 /// same wait for another connection's write lock as every keyed one.
 /// `ATTACH` inherits its flags, and it has to create the encrypted copy.
 pub(crate) fn open_plaintext(path: &Path) -> Result<Connection> {
-    let conn = Connection::open_with_flags(
+    let mut conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .with_context(|| format!("failed to open {}", path.display()))?;
-    set_busy_timeout(&conn)?;
+    set_busy_handler(&mut conn)?;
     Ok(conn)
 }
 
@@ -385,27 +385,113 @@ pub(crate) fn apply_key(conn: &Connection, key: &StoreKey) -> Result<()> {
 /// up with "database is locked".
 ///
 /// The window's changes (archive, flag, a draft) and the sync runtime
-/// write from separate connections, and some sync writes hold the lock
-/// for seconds: a full snapshot of a 100,000-conversation IMAP account
-/// took 6.4 s, and a Proton write that rebuilt the address history about
-/// 6 s at a million conversations (#624; since #629 only a change to the
-/// account's own addresses rebuilds it). The window waited for them
-/// already; at 5 s it then failed instead of saving the change. This
-/// leaves room for the longest of those; a lock held past it is taken to
-/// be stuck. Every connection to a store file has it, the plaintext one
-/// opened to encrypt a store too (#629).
+/// write from separate connections. Some sync writes held the lock for
+/// seconds: a full snapshot of a 100,000-conversation IMAP account took
+/// 6.4 s, and a Proton write that rebuilt the address history about 6 s
+/// at a million conversations (#624). A full snapshot is now written in
+/// short transactions and only a change to the account's own addresses
+/// rebuilds the history (#629), but the window still waits for whatever
+/// holds the lock; at 5 s it used to fail instead of saving the change.
+/// This leaves room for the longest of those; a lock held past it is
+/// taken to be stuck. Every connection to a store file has it, the
+/// plaintext one opened to encrypt a store too (#629).
 const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Sets [`BUSY_TIMEOUT`] on a store connection. Every connection to a
-/// store file is opened by [`open_keyed`] or [`open_plaintext`], which
-/// call this; `connection_tests` holds the crate to that (#629).
-fn set_busy_timeout(conn: &Connection) -> Result<()> {
-    conn.busy_timeout(BUSY_TIMEOUT)
-        .context("failed to configure SQLite busy timeout")
+/// How often a connection waiting for the write lock tries again.
+///
+/// SQLite's own busy timeout tries again after 1, 2, 5, 10, 15, 20, 25,
+/// 25, 25, 50, 50 and then every 100 ms, so a change made in the window
+/// woke up to 100 ms after the lock was free, and a sync writing in short
+/// transactions back to back took it again first (#629).
+const LOCK_POLL: Duration = Duration::from_millis(1);
+
+/// How many times this process's store connections have found the write
+/// lock taken and waited. A writer that holds the lock compares it before
+/// and after, to know that someone waited for it
+/// ([`let_waiting_writers_in`]).
+static LOCK_WAITS: AtomicU64 = AtomicU64::new(0);
+
+/// [`LOCK_WAITS`] now.
+pub(crate) fn lock_waits() -> u64 {
+    LOCK_WAITS.load(Ordering::Relaxed)
 }
 
-fn configure_connection(conn: &Connection) -> Result<()> {
-    set_busy_timeout(conn)?;
+/// Pauses after a commit that another connection of this process waited
+/// for, until it has taken the lock: a pause of two polls, repeated while
+/// connections are still waiting, at most eight times (16 ms). SQLite's
+/// lock is not fair, so a writer that begins its next transaction at once
+/// takes it again before a waiting connection wakes up.
+pub(crate) fn let_waiting_writers_in() {
+    let mut seen = lock_waits();
+    for _ in 0..8 {
+        thread::sleep(2 * LOCK_POLL);
+        let now = lock_waits();
+        if now == seen {
+            return;
+        }
+        seen = now;
+    }
+}
+
+/// Whether a connection that has waited `waited` for the write lock
+/// keeps waiting.
+fn keeps_waiting(waited: Duration) -> bool {
+    waited < BUSY_TIMEOUT
+}
+
+/// The busy handler of every store connection: polls for the write lock
+/// every [`LOCK_POLL`] until [`BUSY_TIMEOUT`], counting each wait in
+/// [`LOCK_WAITS`]. `attempts` is how many times it was called before for
+/// the same lock, 0 when a wait begins.
+fn wait_for_write_lock(attempts: i32) -> bool {
+    thread_local! {
+        static WAITING_SINCE: std::cell::Cell<Option<Instant>> =
+            const { std::cell::Cell::new(None) };
+    }
+    let now = Instant::now();
+    let since = WAITING_SINCE.with(|since| match since.get() {
+        Some(started) if attempts > 0 => started,
+        _ => {
+            since.set(Some(now));
+            now
+        }
+    });
+    if !keeps_waiting(now.saturating_duration_since(since)) {
+        return false;
+    }
+    LOCK_WAITS.fetch_add(1, Ordering::Relaxed);
+    thread::sleep(LOCK_POLL);
+    true
+}
+
+/// Sets [`wait_for_write_lock`] as a store connection's busy handler.
+/// Every connection to a store file is opened by [`open_keyed`] or
+/// [`open_plaintext`], which call this; `connection_tests` holds the
+/// crate to that (#629).
+fn set_busy_handler(conn: &mut Connection) -> Result<()> {
+    conn.busy_handler(Some(wait_for_write_lock))
+        .context("failed to configure the SQLite busy handler")
+}
+
+/// Runs `call` on `conn` with no wait for the lock: what finds it taken
+/// fails at once with "database is locked" (or does what it can, as a
+/// checkpoint does), then the store's wait is set again.
+pub(crate) fn without_waiting<T>(
+    conn: &mut Connection,
+    call: impl FnOnce(&Connection) -> T,
+) -> Result<T> {
+    conn.busy_handler(None::<fn(i32) -> bool>)
+        .context("failed to stop waiting for the lock")?;
+    let result = call(conn);
+    set_busy_handler(conn)?;
+    Ok(result)
+}
+
+fn configure_connection(conn: &mut Connection) -> Result<()> {
+    set_busy_handler(conn)?;
+    // The snapshot merge alone runs some 25 statements per thread; with
+    // SQLite's default of 16 kept, each would be prepared again (#629).
+    conn.set_prepared_statement_cache_capacity(64);
     conn.execute_batch(
         r#"
         PRAGMA foreign_keys = ON;
@@ -508,10 +594,34 @@ mod tests {
         assert!(exports);
     }
 
-    /// The busy timeout a connection was opened with, in milliseconds.
-    fn busy_timeout_ms(conn: &Connection) -> u128 {
-        conn.query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))
-            .expect("the busy timeout reads") as u128
+    /// Whether `conn` waits for the write lock with the store's busy
+    /// handler: `holder`, another connection to the same file, holds the
+    /// lock for 30 ms, and `conn` takes it once it is free, having polled
+    /// for it ([`super::lock_waits`]). Without a handler it fails at once;
+    /// with SQLite's own it does not count its waits.
+    fn waits_for_the_lock(conn: &rusqlite::Connection, holder: rusqlite::Connection) -> bool {
+        holder
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("the holder takes the lock");
+        let before = super::lock_waits();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                holder.execute_batch("COMMIT").expect("the holder commits");
+            });
+            let took = conn.execute_batch("BEGIN IMMEDIATE; COMMIT").is_ok();
+            took && super::lock_waits() > before
+        })
+    }
+
+    #[test]
+    fn a_waiting_connection_gives_up_after_the_busy_timeout() {
+        assert!(super::keeps_waiting(std::time::Duration::ZERO));
+        assert!(super::keeps_waiting(
+            BUSY_TIMEOUT - std::time::Duration::from_millis(1)
+        ));
+        assert!(!super::keeps_waiting(BUSY_TIMEOUT));
+        assert_eq!(BUSY_TIMEOUT, std::time::Duration::from_secs(30));
     }
 
     /// The code of `source` outside its inline test modules, which come
@@ -544,28 +654,38 @@ mod tests {
         }
     }
 
-    /// #629: every connection to a store file waits [`BUSY_TIMEOUT`] for
-    /// another's write lock, so a window change made during a long sync
-    /// write waits for it instead of failing with "database is locked".
-    /// The connections the store hands out and the plaintext store opened
-    /// for encrypting have it, and no other code in the crate opens a
-    /// connection or sets a timeout of its own: a new one has to go
-    /// through [`open_keyed`] or [`super::open_plaintext`].
+    /// #629: every connection to a store file waits up to
+    /// [`BUSY_TIMEOUT`] for another's write lock, polling for it every
+    /// millisecond, so a window change made during a sync write waits for
+    /// it instead of failing with "database is locked", and takes the lock
+    /// as soon as it is free. The connections the store hands out and the
+    /// plaintext store opened for encrypting have it, and no other code in
+    /// the crate opens a connection or sets a wait of its own: a new one
+    /// has to go through [`open_keyed`] or [`super::open_plaintext`].
     #[test]
     fn every_store_connection_waits_as_long_for_the_write_lock() {
         let store = LocalStore::open_ephemeral().expect("store opens");
-        let conn = store.connection().expect("connection");
-        assert_eq!(busy_timeout_ms(&conn), BUSY_TIMEOUT.as_millis());
+        let holder = || open_keyed(store.path(), store.store_key()).expect("opens");
+        {
+            let conn = store.connection().expect("connection");
+            assert!(waits_for_the_lock(&conn, holder()));
+        }
         let keyed = open_keyed(store.path(), store.store_key()).expect("opens");
-        assert_eq!(busy_timeout_ms(&keyed), BUSY_TIMEOUT.as_millis());
+        assert!(waits_for_the_lock(&keyed, holder()));
         let plaintext_path = store
             .path()
             .with_file_name(format!("plaintext-{}.sqlite3", std::process::id()));
         {
             let plaintext = super::open_plaintext(&plaintext_path).expect("opens");
-            assert_eq!(busy_timeout_ms(&plaintext), BUSY_TIMEOUT.as_millis());
+            plaintext
+                .execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE IF NOT EXISTS t (x);")
+                .expect("the plaintext store is written");
+            let other = super::open_plaintext(&plaintext_path).expect("opens");
+            assert!(waits_for_the_lock(&plaintext, other));
         }
-        let _ = std::fs::remove_file(&plaintext_path);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", plaintext_path.display()));
+        }
 
         let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = Vec::new();
@@ -581,7 +701,12 @@ mod tests {
                 continue;
             }
             let text = std::fs::read_to_string(&file).expect("the source reads");
-            for opening in ["Connection::open", "open_with_flags", ".busy_timeout("] {
+            for opening in [
+                "Connection::open",
+                "open_with_flags",
+                ".busy_timeout(",
+                ".busy_handler(",
+            ] {
                 if non_test_code(&text).contains(opening) {
                     offenders.push(format!("{} uses {opening}", file.display()));
                 }

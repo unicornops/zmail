@@ -22,6 +22,7 @@ use zmail_test_support::{
     PROTON_STRETCH_MESSAGES, SyntheticMailboxSpec, proton_mirror_relist, proton_mirror_stretch,
 };
 
+use super::snapshot::{CHUNK_EVENTS, CHUNK_ROWS_FOR_TESTS, ChunkEvent};
 use crate::{
     LocalStore,
     address_history::{ALWAYS_REBUILD, REBUILDS, rebuild_account_address_history},
@@ -56,10 +57,10 @@ const PEOPLE: &[&str] = &[
 /// Who the outbox's drafts go to.
 const OUTBOX_TO: &[&str] = &["ann@example.com", "bea@example.com", "cy@example.org"];
 
-struct Random(u64);
+pub(super) struct Random(pub(super) u64);
 
 impl Random {
-    fn below(&mut self, bound: usize) -> usize {
+    pub(super) fn below(&mut self, bound: usize) -> usize {
         self.0 = self
             .0
             .wrapping_mul(6_364_136_223_846_793_005)
@@ -67,14 +68,14 @@ impl Random {
         ((self.0 >> 33) % bound.max(1) as u64) as usize
     }
 
-    fn chance(&mut self, percent: usize) -> bool {
+    pub(super) fn chance(&mut self, percent: usize) -> bool {
         self.below(100) < percent
     }
 }
 
 /// A message as the server has it.
 #[derive(Clone)]
-struct ServerMessage {
+pub(super) struct ServerMessage {
     conversation: String,
     sender: String,
     recipients: String,
@@ -162,7 +163,7 @@ impl ServerMessage {
 
 /// The mailboxes holding `messages`, each in all of its places, as the
 /// Proton adapter builds them.
-fn mailboxes_of<'a>(
+pub(super) fn mailboxes_of<'a>(
     messages: impl IntoIterator<Item = (&'a String, &'a ServerMessage)>,
 ) -> Vec<MailboxSnapshot> {
     let mut placed: BTreeMap<&str, BTreeMap<&str, Vec<MessageSnapshot>>> = BTreeMap::new();
@@ -217,7 +218,7 @@ fn mailboxes_of<'a>(
         .collect()
 }
 
-fn snapshot(mailboxes: Vec<MailboxSnapshot>) -> AccountSyncSnapshot {
+pub(super) fn snapshot(mailboxes: Vec<MailboxSnapshot>) -> AccountSyncSnapshot {
     AccountSyncSnapshot {
         checkpoint: "checkpoint".to_owned(),
         detail: "detail".to_owned(),
@@ -227,7 +228,7 @@ fn snapshot(mailboxes: Vec<MailboxSnapshot>) -> AccountSyncSnapshot {
 }
 
 /// One write to the store, as a sync or the user makes it.
-enum Write {
+pub(super) enum Write {
     Merge(AccountSyncSnapshot),
     Delta(MailDelta),
     Replace(AccountSyncSnapshot),
@@ -244,7 +245,7 @@ enum Write {
 /// What the outbox does with draft number `n` of a session, which goes
 /// with the Message-ID [`outbox_message_id`] gives it.
 #[derive(Clone, Copy)]
-enum OutboxStep {
+pub(super) enum OutboxStep {
     /// A new draft to someone is queued and starts sending.
     Send(usize),
     /// Its send fails for good.
@@ -269,7 +270,7 @@ enum OutboxPhase {
 /// The outbox of a session: how many drafts it has sent or tried to, and
 /// the one not yet sent, if any. One at a time, so each claim takes it.
 #[derive(Default)]
-struct Outbox {
+pub(super) struct Outbox {
     drafts: usize,
     active: Option<(usize, OutboxPhase)>,
 }
@@ -281,17 +282,38 @@ fn outbox_message_id(n: usize) -> String {
 
 /// A store with one Proton account. `counting` makes every partial write
 /// count its mailboxes and rebuild the history, as before #478.
-struct Mirror {
-    store: LocalStore,
-    account_id: i64,
+pub(super) struct Mirror {
+    pub(super) store: LocalStore,
+    pub(super) account_id: i64,
     counting: bool,
     rebuilds: usize,
+    /// Writes a full snapshot in one transaction, as before #629.
+    pub(super) single_transaction: bool,
+    /// Stops the next full snapshot after this many transactions, before
+    /// writing it whole.
+    interrupt: Option<usize>,
+    /// Full snapshots stopped part way.
+    interrupted: usize,
     /// Each outbox draft's id and its job's.
     outbox: Vec<(i64, i64)>,
 }
 
 impl Mirror {
-    fn new(counting: bool) -> Self {
+    /// A view of `account_id` in `store`, for reading what it holds.
+    pub(super) fn view(store: LocalStore, account_id: i64) -> Self {
+        Self {
+            store,
+            account_id,
+            counting: false,
+            rebuilds: 0,
+            single_transaction: false,
+            interrupt: None,
+            interrupted: 0,
+            outbox: Vec::new(),
+        }
+    }
+
+    pub(super) fn new(counting: bool) -> Self {
         let store = LocalStore::open_ephemeral().expect("store should open");
         let account_id = store
             .create_demo_account(ProtocolKind::Proton)
@@ -301,6 +323,9 @@ impl Mirror {
             account_id,
             counting,
             rebuilds: 0,
+            single_transaction: false,
+            interrupt: None,
+            interrupted: 0,
             outbox: Vec::new(),
         }
     }
@@ -326,7 +351,7 @@ impl Mirror {
             .map(|stored| stored.id)
     }
 
-    fn apply(&mut self, write: &Write) {
+    pub(super) fn apply(&mut self, write: &Write) {
         ALWAYS_REBUILD.with(|always| always.set(self.counting));
         let before = REBUILDS.with(std::cell::Cell::get);
         match write {
@@ -339,10 +364,37 @@ impl Mirror {
                     .apply_mail_delta(self.account_id, delta)
                     .expect("delta");
             }
-            Write::Replace(snapshot) => self
-                .store
-                .replace_account_snapshot(self.account_id, snapshot)
-                .expect("replace"),
+            Write::Replace(snapshot) => {
+                if let Some(stop_after) = self.interrupt.take() {
+                    // A sync that stops part way, then the next sync
+                    // writing the same snapshot again (#629).
+                    let mut committed = 0;
+                    CHUNK_EVENTS.with(|hook| {
+                        *hook.borrow_mut() = Some(Box::new(move |event| {
+                            if event == ChunkEvent::Committed {
+                                committed += 1;
+                                if committed > stop_after {
+                                    anyhow::bail!("interrupted");
+                                }
+                            }
+                            Ok(())
+                        }));
+                    });
+                    let interrupted = self
+                        .store
+                        .replace_account_snapshot(self.account_id, snapshot);
+                    CHUNK_EVENTS.with(|hook| *hook.borrow_mut() = None);
+                    if interrupted.is_err() {
+                        self.interrupted += 1;
+                    }
+                }
+                let rows = self.single_transaction.then_some(usize::MAX);
+                CHUNK_ROWS_FOR_TESTS.with(|limit| limit.set(rows));
+                self.store
+                    .replace_account_snapshot(self.account_id, snapshot)
+                    .expect("replace");
+                CHUNK_ROWS_FOR_TESTS.with(|limit| limit.set(None));
+            }
             Write::Delete(mailbox, conversation) => {
                 if let Some(thread_id) = self.thread_id(mailbox, conversation) {
                     self.store.delete_thread(thread_id).expect("delete");
@@ -461,7 +513,7 @@ impl Mirror {
     }
 
     /// Every address history row of the account.
-    fn history(&self) -> Vec<String> {
+    pub(super) fn history(&self) -> Vec<String> {
         let conn = self.store.connection().expect("connection");
         let mut statement = conn
             .prepare(
@@ -479,7 +531,7 @@ impl Mirror {
     }
 
     /// Every `address_history_times` row of the account (#629).
-    fn times(&self) -> Vec<String> {
+    pub(super) fn times(&self) -> Vec<String> {
         let conn = self.store.connection().expect("connection");
         let mut statement = conn
             .prepare(
@@ -496,7 +548,7 @@ impl Mirror {
     }
 
     /// Each mailbox's stored counters.
-    fn counters(&self) -> Vec<(String, usize, usize)> {
+    pub(super) fn counters(&self) -> Vec<(String, usize, usize)> {
         let mut counters: Vec<(String, usize, usize)> = self
             .store
             .list_mailboxes(self.account_id)
@@ -509,7 +561,7 @@ impl Mirror {
     }
 
     /// Each mailbox's threads, counted.
-    fn counted(&self) -> Vec<(String, usize, usize)> {
+    pub(super) fn counted(&self) -> Vec<(String, usize, usize)> {
         let conn = self.store.connection().expect("connection");
         let mut statement = conn
             .prepare(
@@ -530,7 +582,7 @@ impl Mirror {
     }
 
     /// The history after rebuilding it from the mirror.
-    fn rebuilt_history(&self) -> Vec<String> {
+    pub(super) fn rebuilt_history(&self) -> Vec<String> {
         {
             let mut conn = self.store.connection().expect("connection");
             let transaction = conn.transaction().expect("transaction");
@@ -539,13 +591,90 @@ impl Mirror {
         }
         self.history()
     }
+
+    /// The history a rebuild from the mirror gives, without keeping it.
+    pub(super) fn rebuilt_history_unkept(&self) -> Vec<String> {
+        let mut conn = self.store.connection().expect("connection");
+        let transaction = conn.transaction().expect("transaction");
+        rebuild_account_address_history(&transaction, self.account_id).expect("rebuild");
+        let mut statement = transaction
+            .prepare(
+                "SELECT address || '|' || display_name || '|' || sent_count || '|' \
+                 || received_count || '|' || COALESCE(mirror_last_used_at, '-') || '|' \
+                 || COALESCE(mirror_named_at, '-') || '|' || outbox_sent_count \
+                 FROM address_history WHERE account_id = ?1 ORDER BY address",
+            )
+            .expect("statement");
+        statement
+            .query_map(params![self.account_id], |row| row.get(0))
+            .expect("rows")
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .expect("history")
+    }
+
+    /// Everything the account's mirror holds that a reader sees, without
+    /// row ids: each mailbox and its counters, each thread, each message
+    /// with its local state, the queued write-backs, and the address
+    /// history. Two stores with the same dump hold the same mail.
+    pub(super) fn dump(&self) -> Vec<String> {
+        let conn = self.store.connection().expect("connection");
+        let rows = |sql: &str| -> Vec<String> {
+            let mut statement = conn.prepare(sql).expect("statement");
+            let mut rows = statement
+                .query_map(params![self.account_id], |row| row.get::<_, String>(0))
+                .expect("rows")
+                .collect::<rusqlite::Result<Vec<String>>>()
+                .expect("dump");
+            rows.sort();
+            rows
+        };
+        let mut dump = rows(
+            "SELECT 'mailbox|' || name || '|' || COALESCE(role, '-') || '|' || sort_order \
+               || '|' || total_threads || '|' || unread_threads \
+             FROM mailboxes WHERE account_id = ?1",
+        );
+        dump.extend(rows(
+            "SELECT 'thread|' || mailboxes.name || '|' || COALESCE(threads.remote_thread_id, '-') \
+               || '|' || threads.subject || '|' || threads.participants || '|' || threads.preview \
+               || '|' || threads.is_flagged || '|' || threads.has_attachments \
+               || '|' || threads.message_count || '|' || threads.unread_count \
+               || '|' || threads.latest_message_at \
+               || '|' || COALESCE((SELECT remote_id FROM messages \
+                                   WHERE messages.id = threads.latest_message_id), '-') \
+             FROM threads JOIN mailboxes ON mailboxes.id = threads.mailbox_id \
+             WHERE mailboxes.account_id = ?1",
+        ));
+        dump.extend(rows(
+            "SELECT 'message|' || mailboxes.name || '|' || COALESCE(threads.remote_thread_id, '-') \
+               || '|' || COALESCE(messages.remote_id, '-') || '|' || messages.sender \
+               || '|' || messages.recipients || '|' || messages.subject \
+               || '|' || messages.received_at || '|' || messages.is_read \
+               || '|' || messages.is_flagged || '|' || COALESCE(messages.message_id_header, '-') \
+             FROM messages JOIN threads ON threads.id = messages.thread_id \
+             JOIN mailboxes ON mailboxes.id = threads.mailbox_id \
+             WHERE mailboxes.account_id = ?1",
+        ));
+        dump.extend(rows(
+            "SELECT 'op|' || op || '|' || COALESCE(source_mailbox, '-') || '|' || remote_id \
+               || '|' || COALESCE(target_mailbox, '-') || '|' || state \
+             FROM pending_ops WHERE account_id = ?1",
+        ));
+        drop(conn);
+        dump.extend(
+            self.history()
+                .into_iter()
+                .map(|row| format!("history|{row}")),
+        );
+        dump.extend(self.times().into_iter().map(|row| format!("times|{row}")));
+        dump
+    }
 }
 
 /// The next write of a random session: a backfill stretch, an event
 /// batch (new mail, moves, deletions, read changes, a message back under
 /// a new id, a changed sender, mailbox and address changes), a full
 /// resync, or something the user does.
-fn next_write(
+pub(super) fn next_write(
     random: &mut Random,
     server: &mut BTreeMap<String, ServerMessage>,
     listed: &mut BTreeSet<String>,
@@ -761,12 +890,19 @@ fn next_outbox_write(
 /// stops without being sent or starts again after its copy synced,
 /// change the history at once (#629). Only a change to the account's
 /// own addresses rebuilds it.
+///
+/// A full snapshot is written in transactions of five rows (#629), and
+/// gives exactly the store that writing it in one transaction gives;
+/// one in two is first stopped after a random number of transactions,
+/// as a sync that fails part way, and then written again whole, as the
+/// next sync does, with the same result.
 #[test]
 fn any_sequence_of_writes_matches_counting_and_rebuilding_every_time() {
     let mut saved_rebuilds = 0;
     // Sends that stopped or started again with a copy the history counts
     // or will.
     let mut copies_followed = 0;
+    let mut interrupted = 0;
     for seed in 0..8 {
         // A new account's history starts stale, and a change to its own
         // addresses marks it stale: those rebuild, nothing else does.
@@ -774,6 +910,8 @@ fn any_sequence_of_writes_matches_counting_and_rebuilding_every_time() {
         let mut random = Random(seed * 7_919 + 1);
         let mut incremental = Mirror::new(false);
         let mut counting = Mirror::new(true);
+        let mut single = Mirror::new(false);
+        single.single_transaction = true;
         let mut server = BTreeMap::new();
         let mut listed = BTreeSet::new();
         let mut next_number = 0;
@@ -801,8 +939,17 @@ fn any_sequence_of_writes_matches_counting_and_rebuilding_every_time() {
             {
                 copies_followed += 1;
             }
+            if matches!(write, Write::Replace(_)) && random.chance(50) {
+                incremental.interrupt = Some(random.below(8));
+            }
             incremental.apply(&write);
             counting.apply(&write);
+            single.apply(&write);
+            assert_eq!(
+                incremental.dump(),
+                single.dump(),
+                "the store, seed {seed} step {step}"
+            );
             assert_eq!(
                 incremental.history(),
                 counting.history(),
@@ -835,7 +982,10 @@ fn any_sequence_of_writes_matches_counting_and_rebuilding_every_time() {
             incremental.rebuilds
         );
         saved_rebuilds += counting.rebuilds - incremental.rebuilds;
+        interrupted += incremental.interrupted;
     }
+    eprintln!("{interrupted} full snapshots stopped part way and written again");
+    assert!(interrupted > 3, "{interrupted} snapshots stopped part way");
     eprintln!("{saved_rebuilds} rebuilds saved, {copies_followed} sends with copies followed");
     assert!(copies_followed > 10, "{copies_followed} sends with copies");
     // Every write that changes mail rebuilt before; now only the few that
@@ -1364,13 +1514,7 @@ fn the_sync_write_after_an_archive_costs_what_any_other_does() {
         assert_eq!(rebuilt, 0, "the stretch after {name} rebuilt the history");
     }
 
-    let mirror = Mirror {
-        store,
-        account_id,
-        counting: false,
-        rebuilds: 0,
-        outbox: Vec::new(),
-    };
+    let mirror = Mirror::view(store, account_id);
     assert_eq!(mirror.history(), mirror.rebuilt_history());
 }
 
@@ -1432,13 +1576,7 @@ fn removal_steps(messages: usize) -> [u64; 4] {
             "nothing rebuilt the history"
         );
     }
-    let mirror = Mirror {
-        store,
-        account_id,
-        counting: false,
-        rebuilds: 0,
-        outbox: Vec::new(),
-    };
+    let mirror = Mirror::view(store, account_id);
     assert_eq!(mirror.history(), mirror.rebuilt_history());
     removed
 }
@@ -1572,13 +1710,7 @@ fn failed_send_steps(messages: usize) -> [u64; 2] {
             "nothing rebuilt the history"
         );
     }
-    let mirror = Mirror {
-        store,
-        account_id,
-        counting: false,
-        rebuilds: 0,
-        outbox: Vec::new(),
-    };
+    let mirror = Mirror::view(store, account_id);
     assert_eq!(mirror.history(), mirror.rebuilt_history());
     changed
 }

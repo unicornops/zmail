@@ -14,7 +14,9 @@ test-support = ["rusqlite/hooks"]
 
 [dependencies]
 anyhow.workspace = true
-rusqlite.workspace = true
+# `hooks`: the WAL hook, with which a full snapshot written in short
+# transactions checkpoints on its own thread (src/merge/snapshot.rs, #629).
+rusqlite = { workspace = true, features = ["hooks"] }
 serde_json.workspace = true
 thiserror.workspace = true
 url.workspace = true
@@ -58,4 +60,8 @@ harness = false
 
 [[bench]]
 name = "search_index"
+harness = false
+
+[[bench]]
+name = "snapshot"
 harness = false
