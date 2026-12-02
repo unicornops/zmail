@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.65.0](https://github.com/unicornops/zmail/compare/v0.64.0...v0.65.0) (2026-12-02)
+
+
+### Features
+
+* **outbox:** warn before forgetting saved keys, and forget them from the terminal UI ([#654](https://github.com/unicornops/zmail/issues/654)) ([e44affa](https://github.com/unicornops/zmail/commit/e44affa0b856880b0e30759d20d8227cd57c8118))
+
 ## [0.64.0](https://github.com/unicornops/zmail/compare/v0.63.1...v0.64.0) (2026-12-02)
 
 
