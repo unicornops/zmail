@@ -49,6 +49,18 @@ use zeroize::Zeroizing;
 
 use crate::{boolean::api_bool, cert, response::Error};
 
+/// rPGP's RSA private-key operations are blinded (#681). `rsa` blinds
+/// `PrivateKey::decrypt`, which rPGP decrypts every RSA session key and
+/// key token with, and PKCS#1 v1.5 signing, with the operating system's
+/// RNG only when its `getrandom` feature is on. rPGP turns `rsa`'s
+/// default features off; the workspace turns that one back on, and
+/// feature unification gives rPGP's `rsa` the same build. `pss_sign` is
+/// behind the same feature, so naming it here turns losing the feature
+/// into a build error instead of a silent return to unblinded RSA (ADR
+/// 0004, "RUSTSEC-2023-0071").
+const _: fn(&rsa::PrivateKey, &[u8]) -> rsa::Result<Vec<u8>> =
+    rsa::PrivateKey::pss_sign::<rsa::sha2::Sha256>;
+
 /// Key flags (go-proton-api's `KeyState`, a bit set).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
@@ -917,6 +929,16 @@ pub(crate) mod tests {
             message.extend_from_slice(&body);
         }
         message
+    }
+
+    /// An RSA key still signs, verifies and decrypts with blinding on
+    /// (#681): `check_key` signs with the fixture's primary key and
+    /// decrypts a message to its encryption subkey, both through `rsa`'s
+    /// blinded private-key operation.
+    #[test]
+    fn an_rsa_key_signs_and_decrypts_with_blinding_on() {
+        let (key, _) = SignedSecretKey::from_string(RSA_KEY).expect("key");
+        check_key(&key).expect("the RSA key signs and decrypts");
     }
 
     /// GHSA-v7wh-x8v3-vgrv: a PKESK whose RSA plaintext is too short for

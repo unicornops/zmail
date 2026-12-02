@@ -539,11 +539,33 @@ implicit rejection, so an invalid padding decrypts to deterministic
 synthetic plaintext instead of an error, and the padding check no longer
 leaks through timing. The advisory now lists `>= 0.10.0` as patched.
 Since #638 Zmail builds rPGP with `rsa` 0.10.0, so `deny.toml` and the
-`cargo audit` step in CI no longer ignore it. One part of the old picture
-remains: rPGP turns off `rsa`'s default `getrandom` feature, so its RSA
-decryption is still unblinded (the exponentiation itself is constant-time
-since the move to `crypto-bigint`). The design rules below stay, as
-defence in depth.
+`cargo audit` step in CI no longer ignore it.
+
+RSA private-key operations are also blinded since #681. `rsa` 0.10 blinds
+`PrivateKey::decrypt` (the call rPGP decrypts every RSA session key and
+address-key token with) and PKCS#1 v1.5 signing with the operating
+system's RNG when its `getrandom` feature is on: a random base factor, a
+random multiple of the totient added to each exponent, and each CRT prime
+multiplied by a random odd factor for the exponentiation. Without the
+feature it passes no RNG and does none of that (the exponentiation itself
+is constant-time since the move to `crypto-bigint`). rPGP turns `rsa`'s
+default features off, and with them `getrandom`. zmail-proton-api
+depends on `rsa` with that one feature (through the workspace
+`Cargo.toml`), and feature unification gives rPGP's `rsa` the same build,
+so rPGP's own code needs no change. The feature adds no crates: `getrandom`
+0.4 and `rand_core` 0.10 were already in the tree. zmail-proton-api's
+keyring names `rsa::PrivateKey::pss_sign`, which exists only with the
+feature, so losing it is a build error rather than a silent return to
+unblinded RSA.
+
+Blinding costs a little per private-key operation. Measured on the
+development machine (release build, PKCS#1 v1.5 decryption of one session
+key): 2048-bit RSA goes from 1.1 ms to 2.0 ms, 3072-bit from 3.2 ms to
+5.0 ms and 4096-bit from 7.1 ms to 10.5 ms. That is once per message or
+attachment encrypted to an RSA key, on the local decryption task, and
+nothing for Curve25519 keys.
+
+The design rules below stay, as defence in depth.
 
 How Zmail uses RSA: Proton accounts created before Curve25519 became
 the default (2019 to 2021) still have RSA user and address keys. Zmail
@@ -589,8 +611,8 @@ and in the `cargo audit` step of CI from October 2026 until `rsa` 0.10.0
 reached Zmail (#638). Users with RSA keys can also migrate to Curve25519
 keys in Proton's settings. Writing Zmail's own RSA code instead would be
 riskier than the residual risk above. **Keep the rules if Zmail ever
-exposes decryption results to a network peer; that would also be the time
-to have rPGP blind RSA decryption.**
+exposes decryption results to a network peer**, and keep `rsa`'s
+`getrandom` feature on for as long as rPGP leaves it off.
 
 ## Risks
 

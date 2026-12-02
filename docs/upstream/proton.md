@@ -93,7 +93,11 @@ source.
 decrypts to deterministic synthetic plaintext instead of an error), which
 RustSec counts as the fix for RUSTSEC-2023-0071 (Marvin), so `deny.toml`
 and CI no longer ignore that advisory. rPGP enables `rsa` without its
-`getrandom` feature, so RSA decryption is still unblinded; see ADR 0004.
+`getrandom` feature, which would leave RSA decryption and signing
+unblinded; Zmail's workspace `Cargo.toml` turns it on and feature
+unification applies it to rPGP's `rsa` (#681, ADR 0004). Keep that entry
+when moving back to a crates.io `pgp`, unless the release turns the
+feature on itself.
 
 Zmail hands rPGP (and the proton-srp fork below) a `rand` 0.10 RNG;
 the workspace `rand` is 0.10 throughout.

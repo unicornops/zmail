@@ -122,6 +122,12 @@ ratatui-textarea = { version = "0.9.4", default-features = false, features = ["c
 # Autoconfig XML. Already in the tree through GPUI (usvg); it never fetches
 # external entities, and zmail-autodiscover also turns DTDs off.
 roxmltree = "0.21.1"
+# RSA (RustCrypto), only to turn on its `getrandom` feature (#681): rPGP
+# builds `rsa` with default features off, and so without it, which leaves its
+# RSA decryption and signing unblinded. Feature unification gives rPGP's
+# `rsa` the same build. zmail-proton-api's keyring fails to compile if it is
+# ever lost; see ADR 0004, "RUSTSEC-2023-0071".
+rsa = { version = "0.10.0", default-features = false, features = ["getrandom"] }
 # No root store of its own (`rustls-tls-manual-roots`): Zmail's clients get
 # the shared TLS configuration (`zmail_security::tls`, ADR 0009) through
 # `use_preconfigured_tls`, and Proton's its pinned one. A crate that wants

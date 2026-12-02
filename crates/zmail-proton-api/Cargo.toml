@@ -19,6 +19,7 @@ pgp.workspace = true
 proton-srp.workspace = true
 rand.workspace = true
 reqwest.workspace = true
+rsa.workspace = true
 rustls-native-certs.workspace = true
 rustls-webpki.workspace = true
 serde.workspace = true
