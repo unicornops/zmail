@@ -32,11 +32,14 @@ pub enum MergePhase {
     SearchIndex,
     /// Committing the transaction.
     Commit,
+    /// Copying the write-ahead log into the database, which a full
+    /// snapshot does itself between its transactions (#629).
+    Checkpoint,
 }
 
 impl MergePhase {
     /// Every phase, in the order they run.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Context,
         Self::Leave,
         Self::Match,
@@ -45,6 +48,7 @@ impl MergePhase {
         Self::AddressHistory,
         Self::SearchIndex,
         Self::Commit,
+        Self::Checkpoint,
     ];
 
     /// A short name for tables.
@@ -58,6 +62,7 @@ impl MergePhase {
             Self::AddressHistory => "address history",
             Self::SearchIndex => "search index",
             Self::Commit => "commit",
+            Self::Checkpoint => "checkpoint",
         }
     }
 }
@@ -69,6 +74,9 @@ pub struct MergeProfile {
     phases: [Duration; MergePhase::ALL.len()],
     transactions: usize,
     longest_transaction: Duration,
+    longest_transaction_commit: Duration,
+    restarts: usize,
+    longest_restart: Duration,
 }
 
 impl MergeProfile {
@@ -93,6 +101,17 @@ impl MergeProfile {
     /// could wait for it.
     pub fn longest_transaction(&self) -> Duration {
         self.longest_transaction
+    }
+
+    /// How much of [`Self::longest_transaction`] was its commit.
+    pub fn longest_transaction_commit(&self) -> Duration {
+        self.longest_transaction_commit
+    }
+
+    /// The checkpoints a full snapshot made that took the write lock to
+    /// have the log start again, and the longest of them.
+    pub fn restarts(&self) -> (usize, Duration) {
+        (self.restarts, self.longest_restart)
     }
 }
 
@@ -135,12 +154,27 @@ impl Lap {
     }
 }
 
-/// Notes a write transaction that held the lock for `held`.
-pub(crate) fn record_transaction(held: Duration) {
+/// Notes a write transaction that held the lock for `held`, `commit` of
+/// it committing.
+pub(crate) fn record_transaction(held: Duration, commit: Duration) {
     ACTIVE.with(|active| {
         if let Some(profile) = active.borrow_mut().as_mut() {
             profile.transactions += 1;
-            profile.longest_transaction = profile.longest_transaction.max(held);
+            if held > profile.longest_transaction {
+                profile.longest_transaction = held;
+                profile.longest_transaction_commit = commit;
+            }
+        }
+    });
+}
+
+/// Notes a checkpoint that held the lock for `held` to have the log
+/// start again.
+pub(crate) fn record_restart(held: Duration) {
+    ACTIVE.with(|active| {
+        if let Some(profile) = active.borrow_mut().as_mut() {
+            profile.restarts += 1;
+            profile.longest_restart = profile.longest_restart.max(held);
         }
     });
 }

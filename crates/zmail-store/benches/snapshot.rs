@@ -11,7 +11,7 @@
 //! previews, no bodies, in an Inbox (half the conversations), an Archive
 //! (two fifths) and Sent; one conversation in five has two to four
 //! messages. At each size three snapshots are written into an encrypted
-//! store on disk, one after the other: the first sync into an empty
+//! store on disk (in the temporary folder), one after the other: the first sync into an empty
 //! mirror, the same snapshot again (a sync that finds nothing new), and
 //! one in which 1% of the conversations changed in whether they are read,
 //! 0.1% are gone and 0.1% are new.
@@ -20,6 +20,9 @@
 //! way the window does (marking a conversation of another account read or
 //! unread, which takes the write lock) and records how long each took.
 //! Its longest wait is what a window action can freeze for.
+//! `ZMAIL_SNAPSHOT_CHANGER=process` makes the changes from another
+//! process, as a terminal UI open beside the window would, whose wait for
+//! the lock this process cannot see.
 //! `ZMAIL_SNAPSHOT_CHANGE_MS` sets how often (0: never, to time the
 //! write alone: a change in the middle of a transaction ends it early,
 //! so changes every 10 ms make the write take more transactions). Without
@@ -34,6 +37,7 @@ use std::{
 use zmail_core::{
     AccountSyncSnapshot, MailboxSnapshot, MessageSnapshot, ProtocolKind, ThreadSnapshot,
 };
+use zmail_security::vault::{KeyId, StoreKey};
 use zmail_store::{
     LocalStore,
     merge_profile::{MergePhase, MergeProfile, profile_merge},
@@ -177,48 +181,143 @@ struct Row {
     profile: MergeProfile,
 }
 
-/// Writes `snapshot` while another thread makes a window change every
-/// [`change_every`] on `thread_id` (another account's conversation).
+/// Where the window's stand-in runs: a thread of this process (the
+/// window beside the sync), or with `ZMAIL_SNAPSHOT_CHANGER=process`
+/// another process (a terminal UI beside the window), whose wait for the
+/// lock this one cannot see.
+fn in_another_process() -> bool {
+    std::env::var("ZMAIL_SNAPSHOT_CHANGER").is_ok_and(|changer| changer == "process")
+}
+
+/// The benchmark's store key, so that another process can open the
+/// store too. Not a secret: it only ever encrypts these stores.
+fn bench_key() -> StoreKey {
+    StoreKey::from_fixture(KeyId::from_bytes([0x29; 16]), [0x62; 32])
+}
+
+/// Makes a change every `every` on `thread_id`, while `writing` says a
+/// write is going on, until `done`; returns how long each change made
+/// during the write took, and whether it was saved. A change that waited
+/// out the busy timeout fails with "database is locked"; it is counted,
+/// as the window would report it.
+fn make_changes(
+    store: &LocalStore,
+    thread_id: i64,
+    every: Duration,
+    writing: impl Fn() -> bool,
+    done: impl Fn() -> bool,
+) -> Vec<(Duration, bool)> {
+    let mut changes = Vec::new();
+    let mut read = false;
+    while !done() {
+        std::thread::sleep(every);
+        read = !read;
+        let during = writing();
+        let started = Instant::now();
+        let saved = store.set_thread_read(thread_id, read).is_ok();
+        if during || !saved {
+            changes.push((started.elapsed(), saved));
+        }
+    }
+    changes
+}
+
+/// The other process of `ZMAIL_SNAPSHOT_CHANGER=process`: opens the store
+/// named in `ZMAIL_SNAPSHOT_CHILD` (`path;thread id;ms;folder`), makes
+/// changes while the file `writing` is in the folder, until the file
+/// `done` is, and prints each as microseconds and whether it was saved.
+fn child(spec: &str) {
+    let parts: Vec<&str> = spec.split(';').collect();
+    let store = LocalStore::open(parts[0], bench_key()).expect("the store opens");
+    let thread_id: i64 = parts[1].parse().expect("a thread id");
+    let every = Duration::from_millis(parts[2].parse().expect("an interval"));
+    let folder = std::path::PathBuf::from(parts[3]);
+    std::fs::write(folder.join("ready"), "").expect("ready");
+    let changes = make_changes(
+        &store,
+        thread_id,
+        every,
+        || folder.join("writing").exists(),
+        || folder.join("done").exists(),
+    );
+    for (took, saved) in changes {
+        println!("{} {saved}", took.as_micros());
+    }
+}
+
+/// Writes `snapshot` while a thread or another process makes a window
+/// change every [`change_every`] on `thread_id` (another account's
+/// conversation).
 fn write_with_changes(
     store: &LocalStore,
     account_id: i64,
     snapshot: &AccountSyncSnapshot,
     thread_id: i64,
 ) -> (Duration, Vec<(Duration, bool)>, MergeProfile) {
-    let writing = AtomicBool::new(true);
-    let every = change_every();
-    std::thread::scope(|scope| {
-        let changer = scope.spawn(|| {
-            let mut changes = Vec::new();
-            let mut read = false;
-            let Some(every) = every else {
-                return changes;
-            };
-            while writing.load(Ordering::Relaxed) {
-                std::thread::sleep(every);
-                read = !read;
-                let during = writing.load(Ordering::Relaxed);
-                let started = Instant::now();
-                // A change that waited out the busy timeout fails with
-                // "database is locked"; it is counted, as the window
-                // would report it.
-                let saved = store.set_thread_read(thread_id, read).is_ok();
-                if during || !saved {
-                    changes.push((started.elapsed(), saved));
-                }
-            }
-            changes
-        });
-        // Let the changer start.
-        if let Some(every) = every {
-            std::thread::sleep(2 * every);
-        }
+    let write = || {
         let started = Instant::now();
         let (result, profile) =
             profile_merge(|| store.replace_account_snapshot(account_id, snapshot));
         let wall = started.elapsed();
-        writing.store(false, Ordering::Relaxed);
         result.expect("the snapshot applies");
+        (wall, profile)
+    };
+    let Some(every) = change_every() else {
+        let (wall, profile) = write();
+        return (wall, Vec::new(), profile);
+    };
+    if in_another_process() {
+        let folder = store.path().with_extension("changer");
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).expect("the changer's folder");
+        let child = std::process::Command::new(std::env::current_exe().expect("this bench"))
+            .arg("--bench")
+            .env(
+                "ZMAIL_SNAPSHOT_CHILD",
+                format!(
+                    "{};{thread_id};{};{}",
+                    store.path().display(),
+                    every.as_millis(),
+                    folder.display()
+                ),
+            )
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("the changer starts");
+        while !folder.join("ready").exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::fs::write(folder.join("writing"), "").expect("writing");
+        std::thread::sleep(2 * every);
+        let (wall, profile) = write();
+        std::fs::remove_file(folder.join("writing")).expect("written");
+        std::fs::write(folder.join("done"), "").expect("done");
+        let output = child.wait_with_output().expect("the changer finishes");
+        let changes = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                let (micros, saved) = line.split_once(' ')?;
+                Some((Duration::from_micros(micros.parse().ok()?), saved == "true"))
+            })
+            .collect();
+        let _ = std::fs::remove_dir_all(&folder);
+        return (wall, changes, profile);
+    }
+    let writing = AtomicBool::new(true);
+    std::thread::scope(|scope| {
+        let changer = scope.spawn(|| {
+            make_changes(
+                store,
+                thread_id,
+                every,
+                || writing.load(Ordering::Relaxed),
+                || !writing.load(Ordering::Relaxed),
+            )
+        });
+        // Let the changer start.
+        std::thread::sleep(2 * every);
+        let (wall, profile) = write();
+        writing.store(false, Ordering::Relaxed);
         (wall, changer.join().expect("the changer finishes"), profile)
     })
 }
@@ -265,6 +364,10 @@ fn main() {
     if !std::env::args().any(|arg| arg == "--bench") {
         return;
     }
+    if let Ok(spec) = std::env::var("ZMAIL_SNAPSHOT_CHILD") {
+        child(&spec);
+        return;
+    }
     let sizes: Vec<usize> = std::env::var("ZMAIL_SNAPSHOT_SIZES")
         .unwrap_or_else(|_| "10000,100000".to_owned())
         .split(',')
@@ -273,7 +376,12 @@ fn main() {
 
     let mut rows = Vec::new();
     for size in sizes {
-        let store = LocalStore::open_ephemeral().expect("store should open");
+        let folder = std::env::temp_dir().join(format!(
+            "zmail-snapshot-bench-{}-{size}",
+            std::process::id()
+        ));
+        let store =
+            LocalStore::open(folder.join("store.sqlite3"), bench_key()).expect("store should open");
         let account_id = store
             .create_demo_account(ProtocolKind::Imap)
             .expect("account should be created");
@@ -327,6 +435,8 @@ fn main() {
             thousands(stats.message_count),
             load_average()
         );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     println!("\n### Where the time goes (ms)\n");
@@ -349,31 +459,44 @@ fn main() {
 
     match change_every() {
         Some(every) => println!(
-            "\n### `replace_account_snapshot`, and a window change every {} ms meanwhile\n",
-            every.as_millis()
+            "\n### `replace_account_snapshot`, and a window change every {} ms meanwhile{}\n",
+            every.as_millis(),
+            if in_another_process() {
+                ", from another process"
+            } else {
+                ""
+            }
         ),
         None => println!("\n### `replace_account_snapshot`, alone\n"),
     }
     println!(
-        "| Conversations | snapshot | write (ms) | transactions | longest transaction (ms) | window changes | failed (locked) | longest change (ms) | median change (ms) |"
+        "| Conversations | snapshot | write (ms) | transactions | longest transaction (ms) | its commit (ms) | lock-taking checkpoints, longest (ms) | window changes | failed (locked) | longest change (ms) | 99th percentile (ms) | median change (ms) |"
     );
-    println!("|---|---|---|---|---|---|---|---|---|");
+    println!("|---|---|---|---|---|---|---|---|---|---|---|---|");
     for row in rows {
         let failed = row.changes.iter().filter(|(_, saved)| !saved).count();
         let mut changes: Vec<Duration> = row.changes.iter().map(|(time, _)| *time).collect();
         changes.sort();
         let longest = changes.last().copied().unwrap_or_default();
         let median = changes.get(changes.len() / 2).copied().unwrap_or_default();
+        let p99 = changes
+            .get((changes.len() * 99 / 100).min(changes.len().saturating_sub(1)))
+            .copied()
+            .unwrap_or_default();
         println!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {}, {} | {} | {} | {} | {} | {} |",
             row.size,
             row.write,
             millis(row.wall),
             row.profile.transactions(),
             millis(row.profile.longest_transaction()),
+            millis(row.profile.longest_transaction_commit()),
+            row.profile.restarts().0,
+            millis(row.profile.restarts().1),
             changes.len(),
             failed,
             millis(longest),
+            millis(p99),
             millis(median),
         );
     }

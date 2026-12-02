@@ -5,8 +5,8 @@
 //! the store's write lock for about 4 s at 100,000 conversations, and
 //! past the 30 s busy timeout at a million, while a change made in the
 //! window waited for it on the UI thread (and then failed). It is now
-//! written in many transactions, each holding the lock for about
-//! [`CHUNK_TARGET`], in four steps:
+//! written in many transactions, each holding the lock for a bounded
+//! time, in four steps:
 //!
 //! 1. **Plan**, in a read transaction, which takes no lock: the stored
 //!    threads of each mailbox the snapshot lists, matched to its threads
@@ -53,15 +53,23 @@
 //! What the user changed is brought up to date by the next sync, once its
 //! write-back has reached the server.
 //!
-//! How long a transaction runs: the rows it reads and writes are set from
-//! how long the last ones took ([`Budget::next_pace`]), as a thread
-//! rewritten costs far more than one compared, and more in a larger
-//! mirror. A transaction also ends at the next thread once another
-//! connection of the process has begun to wait for the lock
-//! (`connection::lock_waits`), and the next one begins only after that
-//! connection has had it: SQLite's lock is not fair, and the sync would
-//! otherwise take it again at once. The snapshot checkpoints the
-//! write-ahead log itself, between transactions ([`Writer::checkpoint`]).
+//! How long a transaction runs: about [`CHUNK_TARGET`] (250 ms) while
+//! nobody waits, so that commits, which write every page a transaction
+//! touched, stay few. The rows it takes are set from how long the last
+//! ones took, as a thread rewritten costs far more than one compared, and
+//! more in a larger mirror. A connection of this process that begins to
+//! wait for the lock (`connection::lock_waits`), such as the window's,
+//! does not wait for that: the transaction commits at the next thread,
+//! and the next one begins only after that connection has had the lock,
+//! as SQLite's lock is not fair and the sync would otherwise take it
+//! again at once. For [`WAITED_LATELY`] after such a wait, transactions
+//! aim at [`CHUNK_TARGET_AFTER_WAIT`] (16 ms), as the user is busy. A
+//! connection of another process cannot be seen waiting; a short pause
+//! after every transaction ([`GAP`]) lets it in after one. Nor does a
+//! waiting connection wait for a large commit: a transaction takes no
+//! more rows than the last ones committed in [`COMMIT_TARGET`]. The
+//! snapshot checkpoints the write-ahead log itself, between transactions
+//! ([`Writer::checkpoint`]).
 
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
@@ -86,32 +94,66 @@ use crate::{
 };
 
 /// How long one transaction of a snapshot aims to hold the write lock,
-/// its commit included: a 60 Hz frame. A change made in the window
-/// meanwhile ends the transaction at the next thread, so it waits for
-/// that transaction's commit, and at most for this, before its own write.
-const CHUNK_TARGET: Duration = Duration::from_millis(16);
+/// its commit included, while no connection of this process has waited
+/// for it lately. Long enough that commits, which write every page a
+/// transaction touched, are few: at a million conversations a first sync
+/// in 16 ms transactions spent 210 of its 266 s committing. A change made
+/// in the window meanwhile does not wait for it: the connection's wait is
+/// seen at the next thread and the transaction commits then.
+const CHUNK_TARGET: Duration = Duration::from_millis(250);
+
+/// The same once a connection of this process has waited within
+/// [`WAITED_LATELY`]: a 60 Hz frame. The user is changing things, and the
+/// next change should not wait for a long transaction's commit.
+const CHUNK_TARGET_AFTER_WAIT: Duration = Duration::from_millis(16);
+
+/// The longest a transaction's commit is let take, as far as the last
+/// ones tell: a change made in the window that begins to wait in the
+/// middle of a long transaction ends it at the next thread, then waits
+/// for its commit, which writes every page the transaction changed. A
+/// transaction that only compares commits at once and runs to
+/// [`CHUNK_TARGET`]; one that writes many threads, such as a first
+/// sync, stops sooner.
+const COMMIT_TARGET: Duration = Duration::from_millis(100);
+
+/// How long after a wait transactions stay short.
+const WAITED_LATELY: Duration = Duration::from_secs(2);
+
+/// The pause after each transaction that nobody in this process waited
+/// for, so that a connection of another process (a terminal UI beside
+/// the window), whose wait this process cannot see, finds the lock free
+/// when it next polls for it, every millisecond. It then waits for one
+/// transaction at most.
+const GAP: Duration = Duration::from_millis(2);
 
 /// The message rows the first transaction reads and writes. A thread
 /// compared costs its stored and incoming rows, one rewritten twice its
-/// incoming rows more. Each transaction after it takes as many as the
-/// last ones took [`CHUNK_TARGET`] for, as a rewrite costs a great deal
-/// more than a comparison, and more in a larger mirror.
+/// incoming rows more. Each transaction after it takes as many as fit in
+/// its target at the rate the last ones went, as a rewrite costs a great
+/// deal more than a comparison, and more in a larger mirror.
 const CHUNK_ROWS_FIRST: usize = 1_000;
 
 /// The fewest and the most rows a transaction takes, whatever the last
 /// ones took. Tests write a few rows at a time and nothing else, so every
 /// test's small snapshots cross many transactions, the same ones on every
 /// run.
-const CHUNK_ROWS: std::ops::RangeInclusive<usize> = if cfg!(test) { 5..=5 } else { 32..=16_000 };
+const CHUNK_ROWS: std::ops::RangeInclusive<usize> = if cfg!(test) { 5..=5 } else { 32..=100_000 };
 
-/// The frames of write-ahead log after which the snapshot checkpoints:
-/// SQLite's default for its automatic checkpoint, which every other
-/// connection keeps.
+/// The frames of write-ahead log after which the snapshot checkpoints
+/// before letting a waiting connection in, and at the end: SQLite's
+/// default for its automatic checkpoint, which every other connection
+/// keeps, so that the waiting connection's commit has none to make.
 const CHECKPOINT_FRAMES: i64 = 1_000;
+
+/// The frames after which it checkpoints when nobody waits. A
+/// checkpoint copies each page once however many transactions changed
+/// it, so fewer, larger ones write less: at a million conversations a
+/// first sync spent 48 to 56 s checkpointing at every thousand frames.
+const CHECKPOINT_FRAMES_QUIET: i64 = 8_000;
 
 /// The frames of write-ahead log at which the snapshot's checkpoint makes
 /// the log start again ([`Writer::checkpoint`]).
-const RESTART_FRAMES: i64 = 4 * CHECKPOINT_FRAMES;
+const RESTART_FRAMES: i64 = 32_000;
 
 #[cfg(test)]
 thread_local! {
@@ -235,8 +277,15 @@ struct Writer<'a> {
     /// transaction (#469).
     source: Option<(&'a str, &'a str)>,
     pending: Pending,
-    /// The rows the next transaction takes.
-    pace: usize,
+    /// How long a row has taken lately, lock and commit included; none
+    /// before the first transaction that did any.
+    per_row: Option<Duration>,
+    /// The share of a transaction's time its commit has taken lately.
+    commit_share: f64,
+    /// How long a row's share of the commit has taken lately.
+    commit_per_row: Option<Duration>,
+    /// When a connection of this process last waited for the lock.
+    waited_at: Option<Instant>,
     /// The frames in the write-ahead log after the last commit, as the
     /// WAL hook reports them.
     wal_frames: Arc<AtomicI64>,
@@ -264,7 +313,10 @@ impl<'a> Writer<'a> {
             account_id,
             source,
             pending: Pending::default(),
-            pace: CHUNK_ROWS_FIRST.clamp(*CHUNK_ROWS.start(), *CHUNK_ROWS.end()),
+            per_row: None,
+            commit_share: 0.0,
+            commit_per_row: None,
+            waited_at: None,
             wal_frames,
         })
     }
@@ -280,7 +332,29 @@ impl<'a> Writer<'a> {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .context("failed to begin the snapshot transaction")?;
-        let mut budget = Budget::start(self.pace);
+        let target = if self
+            .waited_at
+            .is_some_and(|waited| waited.elapsed() < WAITED_LATELY)
+        {
+            CHUNK_TARGET_AFTER_WAIT
+        } else {
+            CHUNK_TARGET
+        };
+        let fit = |time: Duration, per_row: Duration| {
+            (time.as_nanos() / per_row.as_nanos().max(1)).min(usize::MAX as u128) as usize
+        };
+        let rows = match (self.per_row, self.commit_per_row) {
+            // As many as fit in the target, and whose commit fits in
+            // COMMIT_TARGET: a change made in the window ends the
+            // transaction early, but waits for that commit.
+            (Some(per_row), Some(commit_per_row)) => {
+                fit(target, per_row).min(fit(COMMIT_TARGET, commit_per_row))
+            }
+            _ => CHUNK_ROWS_FIRST,
+        };
+        // The commit comes after the rows: they stop in time for it.
+        let work = target.mul_f64(1.0 - self.commit_share).max(target / 8);
+        let mut budget = Budget::start(rows.clamp(*CHUNK_ROWS.start(), *CHUNK_ROWS.end()), work);
         #[cfg(test)]
         chunk_event(ChunkEvent::Began)?;
         if let Some((endpoint, username)) = self.source {
@@ -288,25 +362,54 @@ impl<'a> Writer<'a> {
         }
         let result = write(&transaction, &mut self.pending, &mut budget)?;
         let mut lap = merge_profile::Lap::start();
+        let committing = Instant::now();
         transaction
             .commit()
             .context("failed to commit the snapshot transaction")?;
         lap.mark(merge_profile::MergePhase::Commit);
         let held = budget.started.elapsed();
-        merge_profile::record_transaction(held);
-        self.pace = budget.next_pace(self.pace, held);
+        let committed = committing.elapsed();
+        merge_profile::record_transaction(held, committed);
+        if budget.rows > 0 {
+            let share = committed.as_secs_f64() / held.as_secs_f64().max(1e-9);
+            self.commit_share = (self.commit_share + share.min(0.9)) / 2.0;
+            let rate = committed / budget.rows as u32;
+            self.commit_per_row = Some(match self.commit_per_row {
+                Some(last) => (last + rate) / 2,
+                None => rate,
+            });
+            // Averaged with the last, so one slow commit does not halve
+            // the next transaction.
+            let rate = held / budget.rows as u32;
+            self.per_row = Some(match self.per_row {
+                Some(last) => (last + rate) / 2,
+                None => rate,
+            });
+        }
         #[cfg(test)]
         chunk_event(ChunkEvent::Committed)?;
-        self.checkpoint(false)?;
-        if yields() && budget.waited() {
-            connection::let_waiting_writers_in();
+        let waited = yields() && budget.waited();
+        self.checkpoint(if waited {
+            CHECKPOINT_FRAMES
+        } else {
+            CHECKPOINT_FRAMES_QUIET
+        })?;
+        if yields() {
+            if waited {
+                self.waited_at = Some(Instant::now());
+                connection::let_waiting_writers_in();
+            } else {
+                std::thread::sleep(GAP);
+            }
         }
         Ok(result)
     }
 
     /// Copies the write-ahead log into the database once it holds
-    /// [`CHECKPOINT_FRAMES`] frames, or at the end (`last`), as SQLite's
-    /// automatic checkpoint would after the commit. Here rather than in
+    /// `at_frames` frames ([`CHECKPOINT_FRAMES`] before a waiting
+    /// connection is let in, [`CHECKPOINT_FRAMES_QUIET`] otherwise, any
+    /// at the end), as SQLite's automatic checkpoint would after the
+    /// commit. Here rather than in
     /// the commit so that a transaction's time is its lock's alone, and
     /// before a waiting change is let in, so that the change's own commit
     /// has no checkpoint to make (its connection still checkpoints on its
@@ -320,9 +423,9 @@ impl<'a> Writer<'a> {
     /// too, would checkpoint. Once it holds [`RESTART_FRAMES`], the
     /// checkpoint then takes the write lock briefly, as a short
     /// transaction would, and has the log start again.
-    fn checkpoint(&mut self, last: bool) -> Result<()> {
+    fn checkpoint(&mut self, at_frames: i64) -> Result<()> {
         let frames = self.wal_frames.load(Ordering::Relaxed);
-        if frames == 0 || (!last && frames < CHECKPOINT_FRAMES) {
+        if frames == 0 || frames < at_frames {
             return Ok(());
         }
         let mut lap = merge_profile::Lap::start();
@@ -338,9 +441,9 @@ impl<'a> Writer<'a> {
                 conn.query_row("PRAGMA wal_checkpoint(RESTART)", [], |_| Ok(()))
             })?
             .context("failed to checkpoint the snapshot's writes")?;
-            merge_profile::record_transaction(started.elapsed());
+            merge_profile::record_restart(started.elapsed());
         }
-        lap.mark(merge_profile::MergePhase::Commit);
+        lap.mark(merge_profile::MergePhase::Checkpoint);
         self.wal_frames.store(0, Ordering::Relaxed);
         Ok(())
     }
@@ -349,7 +452,7 @@ impl<'a> Writer<'a> {
 impl Drop for Writer<'_> {
     /// Gives the connection back SQLite's automatic checkpoint.
     fn drop(&mut self) {
-        let _ = self.checkpoint(true);
+        let _ = self.checkpoint(1);
         let _ = self
             .conn
             .wal_hook(None::<fn(&mut rusqlite::hooks::Wal, c_int) -> rusqlite::Result<()>>);
@@ -407,18 +510,18 @@ struct Budget {
 }
 
 impl Budget {
-    fn start(pace: usize) -> Self {
+    fn start(rows: usize, time: Duration) -> Self {
         #[cfg(test)]
         let limit = CHUNK_ROWS_FOR_TESTS
             .with(std::cell::Cell::get)
-            .unwrap_or(pace);
+            .unwrap_or(rows);
         #[cfg(not(test))]
-        let limit = pace;
+        let limit = rows;
         Self {
             started: Instant::now(),
             rows: 0,
             limit,
-            time: (!cfg!(test)).then_some(CHUNK_TARGET),
+            time: (!cfg!(test)).then_some(time),
             waits: connection::lock_waits(),
         }
     }
@@ -439,18 +542,6 @@ impl Budget {
     /// lock since the transaction took it.
     fn waited(&self) -> bool {
         connection::lock_waits() != self.waits
-    }
-
-    /// The rows the next transaction takes: as many as this one's rate
-    /// fits in [`CHUNK_TARGET`], averaged with `pace` so one slow commit
-    /// does not halve the next transaction.
-    fn next_pace(&self, pace: usize, held: Duration) -> usize {
-        if cfg!(test) || self.rows == 0 {
-            return pace;
-        }
-        let per_row = held.as_nanos().max(1) / self.rows as u128;
-        let fits = (CHUNK_TARGET.as_nanos() / per_row.max(1)) as usize;
-        (pace / 2 + fits / 2).clamp(*CHUNK_ROWS.start(), *CHUNK_ROWS.end())
     }
 }
 
