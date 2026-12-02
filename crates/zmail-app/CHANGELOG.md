@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.63.1](https://github.com/unicornops/zmail/compare/v0.63.0...v0.63.1) (2026-12-02)
+
+
+### Performance Improvements
+
+* **search:** leave a short last word out of live search until a pause ([#672](https://github.com/unicornops/zmail/issues/672)) ([8267a5a](https://github.com/unicornops/zmail/commit/8267a5a05494a926b8779ac414616ac710b6efbc))
+
 ## [0.63.0](https://github.com/unicornops/zmail/compare/v0.62.2...v0.63.0) (2026-12-02)
 
 
