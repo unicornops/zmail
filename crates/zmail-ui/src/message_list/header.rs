@@ -42,7 +42,16 @@ impl MessageListView {
         self.filtered_total = match selection {
             Some(selection) if self.filter != ThreadFilter::All => {
                 match self.store.filtered_counts(&selection, self.filter) {
-                    Ok(counts) => Some(counts.total_threads),
+                    Ok(mut counts) => {
+                        // As the changes still queued leave it (#629).
+                        self.pending_writes.borrow().patch_counts(
+                            &selection,
+                            self.filter,
+                            &mut counts,
+                            &self.state.mailboxes,
+                        );
+                        Some(counts.total_threads)
+                    }
                     Err(error) => {
                         cx.emit(super::MessageListEvent::Error(error.to_string()));
                         None

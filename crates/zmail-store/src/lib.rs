@@ -75,6 +75,8 @@ mod write_back_scale_tests;
 #[cfg(feature = "test-support")]
 pub use connection::count_vm_steps_on_this_thread;
 use connection::{StoreConnection, StoreToken};
+#[cfg(feature = "test-support")]
+pub use connection::{count_commits_on_this_thread, lock_waits_for_tests};
 pub use encryption::{
     MigrationProgress, MigrationReport, ReplacedStoreError, StoreFileState, StoreOpenError,
     encrypt_plaintext_store, move_replaced_store_aside, move_unreadable_store_aside,

@@ -48,12 +48,22 @@ pub mod templates;
 /// How many undo entries are kept; older ones are dropped.
 pub const UNDO_LIMIT: usize = 50;
 
-/// How many conversations a change writes per store transaction. A
+/// The most conversations a change writes per store transaction. A
 /// select-all change to thousands of conversations is a few
-/// transactions, not one per conversation (#187), and each one is short
-/// enough that a sync waiting for the store's write lock is not held up
-/// for long.
+/// transactions, not one per conversation (#187). A transaction also
+/// ends sooner, once it has held the write lock for about 50 ms or a
+/// sync has begun to wait for it (`ThreadBatch::spent`), and the sync
+/// then has the lock before the next one begins (#629): a Spam move or a
+/// delete for good costs about 2 ms a conversation at a million
+/// conversations, so 200 of them would hold a sync up for 400 ms.
 const THREADS_PER_WRITE: usize = 200;
+
+/// The pause between two transactions of a change that nobody in this
+/// process waited for, so that a connection of another process (a
+/// terminal UI beside the window), whose wait cannot be seen, finds the
+/// lock free when it next polls for it, every millisecond, as #711 has a
+/// snapshot do.
+const PAUSE_BETWEEN_WRITES: Duration = Duration::from_millis(2);
 
 /// How long a conversation stays open before it is marked read, so
 /// skimming past a message does not mark it read. The GUI's reader and the
@@ -1107,9 +1117,11 @@ impl MailActions {
     // -----------------------------------------------------------------------
 
     /// Runs `change` on each of `items` (conversations, or the inverses
-    /// of an undo), [`THREADS_PER_WRITE`] to a store transaction, and adds
-    /// what it did to `done`, passing its events on, once that
-    /// transaction is saved. Stops at the first item that fails: the
+    /// of an undo), up to [`THREADS_PER_WRITE`] to a store transaction,
+    /// and adds what it did to `done`, passing its events on, once that
+    /// transaction is saved. A transaction ends early once it has held the
+    /// write lock long enough or a sync waits for it
+    /// (`ThreadBatch::spent`). Stops at the first item that fails: the
     /// items before it stand, as they would have one at a time.
     fn each_thread<'a, I>(
         &self,
@@ -1118,12 +1130,22 @@ impl MailActions {
         events: &mut impl FnMut(MailEvent),
         mut change: impl FnMut(&ThreadBatch<'_>, &'a I, &mut Change) -> Result<()>,
     ) -> Result<()> {
-        for chunk in items.chunks(THREADS_PER_WRITE) {
+        let mut next = 0;
+        while next < items.len() {
+            if next > 0 {
+                std::thread::sleep(PAUSE_BETWEEN_WRITES);
+            }
             let mut part = Change::default();
             let result = self.store.thread_batch(|batch| {
-                chunk
-                    .iter()
-                    .try_for_each(|item| change(batch, item, &mut part))
+                let first = next;
+                while next < items.len()
+                    && next - first < THREADS_PER_WRITE
+                    && (next == first || !batch.spent())
+                {
+                    change(batch, &items[next], &mut part)?;
+                    next += 1;
+                }
+                Ok::<_, anyhow::Error>(())
             })?;
             done.inverses.append(&mut part.inverses);
             done.destroyed += part.destroyed;

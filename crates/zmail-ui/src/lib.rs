@@ -14,7 +14,7 @@
 //! | `reader` | `ReaderView`: the open conversation and its actions |
 //! | `compose` | `ComposeView`: the draft editor; `ComposeWindow`, one window per draft; `RecipientField` chips |
 //! | `account_setup` | `AccountSetupView`: first-run onboarding and the add-account flow, with autodiscovery; `AddAccountWindow`. What isn't drawing (validation, discovery, storing, Proton's steps) is `zmail-setup`, shared with the terminal UI |
-//! | `mail_actions` | `MailActions`: the GPUI entity over `zmail-actions` (store writes, `MailEvent`s and undo) |
+//! | `mail_actions` | `MailActions`: the GPUI entity over `zmail-actions` (`MailEvent`s and undo); conversation changes written on a background writer and shown at once from `pending` (#629) |
 //! | `attachments` | opening and saving received attachments (Open, Save As, Save All) |
 //! | `drag` | `DraggedThreads`: conversations dragged from the list onto sidebar folders |
 //! | `move_picker` | `MovePicker`: the searchable Move to… folder picker |
@@ -608,6 +608,9 @@ struct WorkspaceView {
     /// The root focus handle (`Workspace` key context).
     focus_handle: FocusHandle,
     mail_actions: Entity<MailActions>,
+    /// The conversation changes queued and not yet written, which every
+    /// read from the store is patched with (`MailActions::pending`, #629).
+    pending_writes: std::rc::Rc<std::cell::RefCell<mail_actions::Pending>>,
     sidebar: Entity<SidebarView>,
     message_list: Entity<MessageListView>,
     reader: Entity<ReaderView>,
@@ -762,6 +765,15 @@ struct WorkspaceView {
     /// The periodic refresh reading the store in the background, if one is
     /// (`WorkspaceView::refresh_in_background`, #625).
     background_refresh: Option<gpui::Task<()>>,
+    /// Changes landed while `background_refresh` read, or what it read
+    /// was dropped: the store is read again in the background when it
+    /// finishes (#629).
+    background_refresh_wanted: bool,
+    /// A queued change that took the selection from a conversation: the
+    /// change, the conversation and its mailbox, and the one selected
+    /// instead, so a change that fails puts the selection back while the
+    /// user has not moved it since (#629).
+    selection_moved_by: Option<(u64, i64, i64, Option<i64>)>,
     /// Test instrumentation: periodic refreshes started.
     #[cfg(test)]
     periodic_refreshes: u64,

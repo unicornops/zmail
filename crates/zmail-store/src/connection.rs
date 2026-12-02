@@ -57,6 +57,55 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
+#[cfg(feature = "test-support")]
+thread_local! {
+    /// Where this thread's connections count their commits, while a test
+    /// counts them ([`count_commits_on_this_thread`]).
+    static COMMITS: RefCell<Option<Arc<std::sync::atomic::AtomicU64>>> =
+        const { RefCell::new(None) };
+}
+
+/// Test support: from now on, every connection this thread takes to any
+/// store adds each transaction it commits to `counter` (one that wrote
+/// nothing is not counted); `None` stops counting. A test holds a thread
+/// to writing nothing with it: the window's UI thread, whose changes a
+/// background writer makes (#629).
+#[cfg(feature = "test-support")]
+pub fn count_commits_on_this_thread(counter: Option<Arc<std::sync::atomic::AtomicU64>>) {
+    let stopped = counter.is_none();
+    COMMITS.with(|commits| *commits.borrow_mut() = counter);
+    if stopped {
+        let _ = KEPT.try_with(|kept| {
+            if let Ok(mut kept) = kept.try_borrow_mut() {
+                for kept in kept.iter_mut() {
+                    let _ = kept.conn.commit_hook(None::<fn() -> bool>);
+                }
+            }
+        });
+    }
+}
+
+/// Points `conn`'s commit count at this thread's counter, if a test
+/// counts.
+#[cfg(feature = "test-support")]
+fn count_commits(conn: &mut Connection) {
+    COMMITS.with(|commits| {
+        if let Some(counter) = commits.borrow().clone() {
+            let _ = conn.commit_hook(Some(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                false
+            }));
+        }
+    });
+}
+
+/// Test support: [`lock_waits`], for a test that waits until another
+/// thread's connection has begun to wait for the write lock.
+#[cfg(feature = "test-support")]
+pub fn lock_waits_for_tests() -> u64 {
+    lock_waits()
+}
+
 /// Test support: from now on, every connection this thread takes to any
 /// store adds each SQLite virtual machine step it runs to `counter`;
 /// `None` stops counting. The count is a measure of a read's work that
@@ -132,6 +181,7 @@ impl StoreConnection {
         let conn = {
             let mut conn = conn;
             count_vm_steps(&mut conn);
+            count_commits(&mut conn);
             conn
         };
         Ok(Self {

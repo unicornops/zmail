@@ -1663,3 +1663,106 @@ fn cancelling_reminders_skips_threads_without_one_and_undoes() {
         .expect("nothing to cancel");
     assert_eq!(actions.undo_entries().len(), depth);
 }
+
+/// #629: a large change is written in several transactions, and a sync
+/// that begins to wait for the store's write lock in the middle of one
+/// has the lock at the next conversation (`ThreadBatch::spent`), not once
+/// the change's transaction of up to 200 conversations is done: the
+/// window's batch and the sync interleave.
+#[test]
+fn a_sync_waiting_in_the_middle_of_a_batch_has_the_lock_at_the_next_conversation() {
+    use std::{
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
+
+    let store = Arc::new(LocalStore::open_ephemeral().expect("store opens"));
+    let account_id = store
+        .create_demo_account(ProtocolKind::Imap)
+        .expect("account is created");
+    let spec = zmail_test_support::SyntheticMailboxSpec {
+        mailbox_count: 1,
+        threads_per_mailbox: 400,
+        messages_per_thread: 1,
+        average_body_bytes: 100,
+    };
+    let mut snapshot = spec.snapshot(3, 0);
+    snapshot.mailboxes[0].role = Some("inbox".to_owned());
+    store
+        .replace_account_snapshot(account_id, &snapshot)
+        .expect("the mail is stored");
+    let inbox = store
+        .mailbox_id_by_role(account_id, "inbox")
+        .expect("lookup")
+        .expect("an Inbox");
+    let ids: Vec<i64> = store
+        .list_threads(inbox, 0..400)
+        .expect("the Inbox lists")
+        .into_iter()
+        .map(|thread| thread.id)
+        .collect();
+    let (batch, synced) = ids.split_at(399);
+    let items: Vec<(usize, i64)> = batch.iter().copied().enumerate().collect();
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let note = |line: String| log.lock().expect("the log").push(line);
+    let mut sync = None;
+    let actions = MailActions::new(store.clone());
+    let mut done = super::Change::default();
+    actions
+        .each_thread(
+            &items,
+            &mut done,
+            &mut ignore,
+            |batch, &(index, thread_id), _| {
+                note(format!("item {index}"));
+                if index == 50 {
+                    // The sync begins to write while the window's
+                    // transaction holds the lock, and waits for it.
+                    let waits = zmail_store::lock_waits_for_tests();
+                    let (store, log, thread_id) = (store.clone(), log.clone(), synced[0]);
+                    sync = Some(std::thread::spawn(move || {
+                        store
+                            .thread_batch(|sync| {
+                                log.lock().expect("the log").push("sync".to_owned());
+                                sync.set_thread_flagged(thread_id, true)
+                            })
+                            .expect("the sync writes")
+                            .expect("the flag is set");
+                    }));
+                    let started = Instant::now();
+                    while zmail_store::lock_waits_for_tests() == waits {
+                        assert!(
+                            started.elapsed() < Duration::from_secs(20),
+                            "the sync waits for the lock"
+                        );
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                batch.set_thread_flagged(thread_id, true)
+            },
+        )
+        .expect("the batch is written");
+    sync.expect("the sync started")
+        .join()
+        .expect("the sync finishes");
+
+    let log = log.lock().expect("the log").clone();
+    let at = |line: &str| log.iter().position(|logged| logged == line);
+    assert_eq!(
+        at("sync"),
+        at("item 50").map(|at| at + 1),
+        "the sync wrote between conversations 50 and 51: {:?}",
+        &log[45..log.len().min(60)]
+    );
+    assert_eq!(log.len(), batch.len() + 1);
+    for thread_id in ids {
+        assert!(
+            store
+                .thread_state(thread_id)
+                .expect("the state reads")
+                .expect("the conversation exists")
+                .is_flagged()
+        );
+    }
+}

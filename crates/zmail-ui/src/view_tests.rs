@@ -69,6 +69,7 @@ mod templates;
 mod text_scale;
 mod unsubscribe;
 mod user_keymap;
+mod writes;
 
 /// What the store holds when the window opens.
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -12,5 +12,10 @@ anyhow.workspace = true
 zmail-core = { path = "../zmail-core" }
 zmail-store = { path = "../zmail-store" }
 
+[dev-dependencies]
+# Watches a sync wait for the write lock (`tests.rs`, #629).
+zmail-store = { path = "../zmail-store", features = ["test-support"] }
+zmail-test-support = { path = "../zmail-test-support" }
+
 [lints]
 workspace = true

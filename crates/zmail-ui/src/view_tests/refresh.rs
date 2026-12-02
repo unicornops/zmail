@@ -339,7 +339,10 @@ fn marking_read_at(row: usize) -> DeepChange {
         messages_per_thread: 1,
         average_body_bytes: 200,
     };
-    let mut snapshot = spec.snapshot(7, 0);
+    // Every body stored, as `flagging_in` does: opening the conversation
+    // would otherwise ask the sync service for its body, and the refresh
+    // after that download would land inside the measured change.
+    let mut snapshot = spec.snapshot(7, 1);
     snapshot.mailboxes[0].name = "INBOX".to_owned();
     snapshot.mailboxes[0].role = Some("inbox".to_owned());
     let (view, cx, harness) = open_workspace_with(

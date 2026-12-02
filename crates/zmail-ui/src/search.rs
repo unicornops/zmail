@@ -534,7 +534,9 @@ impl WorkspaceView {
             return;
         }
         match results {
-            Ok(results) => {
+            Ok(mut results) => {
+                // Changes still queued show in the results too (#629).
+                self.pending_writes.borrow().patch_search_hits(&mut results);
                 self.search_context.has_more =
                     results.len() >= self.search_context.limit.max(SEARCH_PAGE);
                 // A new query's count is read out; more pages of the same

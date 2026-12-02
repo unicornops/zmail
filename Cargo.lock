@@ -10029,6 +10029,7 @@ dependencies = [
  "anyhow",
  "zmail-core",
  "zmail-store",
+ "zmail-test-support",
 ]
 
 [[package]]

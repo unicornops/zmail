@@ -18,7 +18,7 @@ mod row;
 mod selection;
 mod states;
 
-use std::ops::Range;
+use std::{cell::RefCell, ops::Range, rc::Rc};
 
 use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
@@ -29,7 +29,7 @@ use gpui::{
 use std::sync::Arc;
 use zmail_core::{
     AccountColor, DraftSummary, MailboxRole, MailboxSelection, MailboxSummary, OutboxJobSummary,
-    SearchHit, ThreadFilter, ThreadSummary, VirtualMailbox,
+    SearchHit, ThreadCounts, ThreadFilter, ThreadSummary, VirtualMailbox,
     key_change::{
         EncryptionKeyMissing, PinnedKeyChanged, forget_saved_keys_title, forget_saved_keys_warning,
         grouped_fingerprint,
@@ -49,7 +49,7 @@ use crate::actions::{
 };
 use crate::components::{Button, ButtonSize, HitTargetExt, Menu, Modal, ModalState};
 use crate::drag::DraggedThreads;
-use crate::mail_actions::MailActions;
+use crate::mail_actions::{MailActions, Pending, PendingWrite};
 use crate::search::{SearchFilter, SearchHighlighter, SearchScopeState};
 use crate::styles::{
     DensityTokens, TYPE_BODY_STRONG, TYPE_CAPTION, TextScale, TypeStyleExt, UiColors,
@@ -321,6 +321,9 @@ pub(crate) struct MessageListView {
     /// Quick actions change mail through the same service (and undo
     /// stack) as every other command.
     mail_actions: Entity<MailActions>,
+    /// The conversation changes queued and not yet written: rows read
+    /// from the store show as they leave them (#629).
+    pending_writes: Rc<RefCell<Pending>>,
     hour_cycle: HourCycle,
     state: MessageListState,
     /// The header's filter (All, Unread, Flagged, Has attachments). It
@@ -402,6 +405,7 @@ impl MessageListView {
         Self {
             focus_handle: cx.focus_handle(),
             store,
+            pending_writes: mail_actions.read(cx).pending_handle(),
             mail_actions,
             hour_cycle,
             state: MessageListState::default(),
@@ -504,7 +508,13 @@ impl MessageListView {
                 continue;
             };
             match rows {
-                Ok(rows) => {
+                Ok(mut rows) => {
+                    self.pending_writes.borrow().patch_rows(
+                        &spec.selection,
+                        spec.filter,
+                        &mut rows,
+                        &self.state.mailboxes,
+                    );
                     changed |= slot.as_ref().is_none_or(|page| page.rows != rows);
                     *slot = Some(RowPage {
                         selection: spec.selection,
@@ -615,10 +625,14 @@ impl MessageListView {
             .flatten()
         {
             let range = page.start..page.start + page.rows.len().max(1);
-            match self
-                .store
-                .list_filtered_threads(&page.selection, page.filter, range)
-            {
+            match read_rows(
+                &self.store,
+                &self.pending_writes.borrow(),
+                &self.state.mailboxes,
+                &page.selection,
+                page.filter,
+                range,
+            ) {
                 Ok(rows) if rows != page.rows => {
                     page.rows = rows;
                     changed = true;
@@ -668,10 +682,14 @@ impl MessageListView {
             {
                 self.counters.queries += 1;
             }
-            match self
-                .store
-                .list_filtered_threads(&selection, self.filter, start..end)
-            {
+            match read_rows(
+                &self.store,
+                &self.pending_writes.borrow(),
+                &self.state.mailboxes,
+                &selection,
+                self.filter,
+                start..end,
+            ) {
                 Ok(rows) => {
                     let page = RowPage {
                         selection,
@@ -700,6 +718,70 @@ impl MessageListView {
         let from = range.start.saturating_sub(page.start).min(page.rows.len());
         let to = range.end.saturating_sub(page.start).min(page.rows.len());
         page.rows[from..to].to_vec()
+    }
+
+    /// The row at `index` of the list shown, as the changes still queued
+    /// leave it.
+    pub(crate) fn row_at(&mut self, index: usize, cx: &mut Context<Self>) -> Option<ThreadSummary> {
+        self.thread_rows(index..index + 1, cx).into_iter().next()
+    }
+
+    /// Shows queued change `write` in the cached rows at once (#629): a
+    /// row it changes shows as it leaves it, or goes when it takes it out
+    /// of the list, and the filtered count moves with it. `mailbox` is the
+    /// list's mailbox with the counts the change leaves it: the rows
+    /// cached are those of these counts, so the next [`Self::set_state`]
+    /// keeps them rather than reading the page again. Reads nothing.
+    pub(crate) fn show_queued_write(
+        &mut self,
+        write: &PendingWrite,
+        mailbox: Option<ListMailbox>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.mode == ListMode::Mail
+            && let (Some(shown), Some(mailbox)) = (self.state.mailbox.as_mut(), mailbox)
+            && shown.selection == mailbox.selection
+        {
+            *shown = mailbox;
+        }
+        let mut changed = false;
+        let mut removed = false;
+        {
+            let pending = self.pending_writes.borrow();
+            for page in [self.page.as_mut(), self.first_row.as_mut()]
+                .into_iter()
+                .flatten()
+            {
+                let before = page.rows.len();
+                changed |= pending.patch_rows(
+                    &page.selection,
+                    page.filter,
+                    &mut page.rows,
+                    &self.state.mailboxes,
+                );
+                removed |= page.rows.len() != before;
+            }
+        }
+        if removed {
+            self.selected_index_hint = None;
+        }
+        if let (Some(total), Some(mailbox)) = (self.filtered_total, self.state.mailbox.as_ref()) {
+            let mut counts = ThreadCounts {
+                total_threads: total,
+                unread_threads: 0,
+            };
+            write.patch_counts(
+                &mailbox.selection,
+                self.filter,
+                &mut counts,
+                &self.state.mailboxes,
+            );
+            changed |= counts.total_threads != total;
+            self.filtered_total = Some(counts.total_threads);
+        }
+        if changed {
+            cx.notify();
+        }
     }
 
     /// Row geometry for the chosen density and text size.
@@ -1720,6 +1802,29 @@ impl MessageListView {
     fn hide_unless_selected(&self, row: MessageRow, thread_id: i64) -> MessageRow {
         row.hidden_when(self.state.privacy_mode && self.state.selected_thread_id != Some(thread_id))
     }
+}
+
+/// Reads rows `range` of `selection`'s list with `filter` from `store`,
+/// as the changes still queued leave them (#629): the rows they take out
+/// of the list are left out, and as many more are read so the page is
+/// still full. (It is exact when they were at or below the page's first
+/// row, as the rows a change acts on are on screen.)
+fn read_rows(
+    store: &LocalStore,
+    pending: &Pending,
+    mailboxes: &[MailboxSummary],
+    selection: &MailboxSelection,
+    filter: ThreadFilter,
+    range: Range<usize>,
+) -> anyhow::Result<Vec<ThreadSummary>> {
+    let wanted = range.len();
+    let more = pending.removed_from(selection, filter, mailboxes);
+    let mut rows = store.list_filtered_threads(selection, filter, range.start..range.end + more)?;
+    if more > 0 || !pending.is_empty() {
+        pending.patch_rows(selection, filter, &mut rows, mailboxes);
+        rows.truncate(wanted);
+    }
+    Ok(rows)
 }
 
 fn thread_row_id(thread_id: i64) -> SharedString {

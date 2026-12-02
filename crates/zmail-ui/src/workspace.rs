@@ -22,8 +22,8 @@ use std::sync::Arc;
 use zmail_actions::reply;
 use zmail_core::{
     AccountSummary, AppBootstrap, DraftState, MailboxRole, MailboxSelection, MailboxSummary,
-    NewDraft, OutboxJobState, OutboxJobSummary, SyncPhase, ThemeAppearance, ThreadMarks,
-    ThreadView, VirtualMailbox, is_interrupted_send,
+    NewDraft, OutboxJobState, OutboxJobSummary, SyncPhase, ThemeAppearance, ThreadCounts,
+    ThreadFilter, ThreadMarks, ThreadView, VirtualMailbox, is_interrupted_send,
     preferences::ReadingPanePosition,
     text::count_noun,
     time::{HourCycle, duration_between, format_full_date, next_local_midnight},
@@ -76,7 +76,9 @@ use crate::components::{
 };
 use crate::compose::{ComposeEvent, ComposeView, ComposeWindow, Presentation};
 use crate::layout::{LayoutMode, PaneLayout, SinglePane};
-use crate::mail_actions::{MARK_READ_DELAY, MailActions, MailEvent, UndoEntry, UndoId};
+use crate::mail_actions::{
+    Landed, MARK_READ_DELAY, MailActions, MailEvent, PendingWrite, UndoEntry, UndoId, WriteEvent,
+};
 use crate::message_list::{
     AccountLabel, ListMailbox, ListSelection, MessageListEvent, MessageListState, MessageListView,
 };
@@ -139,7 +141,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> Self {
         let hour_cycle = HourCycle::from_env();
-        let mail_actions = cx.new(|_| MailActions::new(store.clone()));
+        let mail_actions = cx.new(|cx| MailActions::new(store.clone(), cx));
         let sidebar = cx.new(SidebarView::new);
         let message_list =
             cx.new(|cx| MessageListView::new(store.clone(), mail_actions.clone(), hour_cycle, cx));
@@ -186,6 +188,7 @@ impl WorkspaceView {
                 },
             ),
             cx.subscribe_in(&mail_actions, window, Self::on_mail_event),
+            cx.subscribe_in(&mail_actions, window, Self::on_write_event),
             cx.subscribe_in(&sidebar, window, Self::on_sidebar_event),
             cx.subscribe_in(&message_list, window, Self::on_message_list_event),
             cx.subscribe_in(&reader, window, Self::on_reader_event),
@@ -204,6 +207,7 @@ impl WorkspaceView {
             sync_service,
             notifier,
             focus_handle,
+            pending_writes: mail_actions.read(cx).pending_handle(),
             mail_actions,
             sidebar,
             message_list,
@@ -266,6 +270,8 @@ impl WorkspaceView {
             refresh_scheduled: false,
             refresh_generation: 0,
             background_refresh: None,
+            background_refresh_wanted: false,
+            selection_moved_by: None,
             sidebar_counts_read: None,
             sidebar_counts_wanted: false,
             sidebar_counts_started: 0,
@@ -815,7 +821,8 @@ impl WorkspaceView {
     pub(crate) fn refresh_from_store(&mut self, cx: &mut Context<Self>) {
         self.refresh_generation += 1;
         let inputs = self.refresh_inputs();
-        let refreshed = store_refresh::read(&self.store, &inputs, None);
+        let mut refreshed = store_refresh::read(&self.store, &inputs, None);
+        self.patch_with_queued_writes(&mut refreshed);
         self.apply_store_refresh(refreshed, cx);
         // The selected thread may have changed (hydrated bodies, flags,
         // read state); it is reloaded once, on the next pane sync.
@@ -840,13 +847,20 @@ impl WorkspaceView {
         self.sidebar_counts_started += 1;
         let read = self.sidebar_counts_started;
         let store = self.store.clone();
+        let stamp = self.mail_actions.read(cx).writes_stamp();
         self.sidebar_counts_read = Some(cx.spawn(async move |this, cx| {
             let counts = cx
                 .background_spawn(async move { store_refresh::read_sidebar_counts(&store) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.sidebar_counts_read = None;
-                this.show_sidebar_counts(read, counts, cx);
+                // A change queued or saved while they were read: they may
+                // not have it, so they are read again (#629).
+                if this.mail_actions.read(cx).writes_stamp() == stamp {
+                    this.show_sidebar_counts(read, counts, cx);
+                } else {
+                    this.sidebar_counts_wanted = true;
+                }
                 if std::mem::take(&mut this.sidebar_counts_wanted) {
                     this.read_sidebar_counts(cx);
                 }
@@ -866,6 +880,21 @@ impl WorkspaceView {
             return;
         }
         self.sidebar_counts_shown = read;
+        // Read before the changes still queued land (#629).
+        let mut flagged = ThreadCounts {
+            total_threads: 0,
+            unread_threads: counts.flagged_unread,
+        };
+        self.pending_writes.borrow().patch_counts(
+            &MailboxSelection::Virtual(VirtualMailbox::Flagged),
+            ThreadFilter::All,
+            &mut flagged,
+            &self.all_mailboxes,
+        );
+        let counts = store_refresh::SidebarCounts {
+            flagged_unread: flagged.unread_threads,
+            ..counts
+        };
         if (self.flagged_unread, self.reminder_counts) != (counts.flagged_unread, counts.reminders)
         {
             self.flagged_unread = counts.flagged_unread;
@@ -900,8 +929,9 @@ impl WorkspaceView {
         self.sidebar_counts_started += 1;
         let counts_read = self.sidebar_counts_started;
         let store = self.store.clone();
+        let stamp = self.mail_actions.read(cx).writes_stamp();
         self.background_refresh = Some(cx.spawn(async move |this, cx| {
-            let (inputs, mut refreshed) = cx
+            let (inputs, refreshed) = cx
                 .background_spawn(async move {
                     let refreshed = store_refresh::read(&store, &inputs, Some(&also));
                     (inputs, refreshed)
@@ -909,18 +939,117 @@ impl WorkspaceView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.background_refresh = None;
-                // The counts do not depend on what the window shows, so
-                // they stand even when the rest is dropped.
-                if let Some(counts) = refreshed.sidebar_counts.take() {
-                    this.show_sidebar_counts(counts_read, counts, cx);
+                this.show_background_refresh(
+                    stamp,
+                    generation,
+                    counts_read,
+                    &inputs,
+                    refreshed,
+                    cx,
+                );
+                if std::mem::take(&mut this.background_refresh_wanted) {
+                    this.refresh_in_background(cx);
                 }
-                if this.refresh_generation != generation || this.refresh_inputs() != inputs {
-                    return;
-                }
-                this.apply_store_refresh(refreshed, cx);
-                cx.notify();
             });
         }));
+    }
+
+    /// Shows what a background refresh read, unless the window has moved
+    /// on since it began: another refresh ran, the user changed what it
+    /// was read for, or a change was queued or saved meanwhile, so it may
+    /// not have it (or have half of it) and the old state would show
+    /// again (#629). Then it is read again once the changes have landed.
+    fn show_background_refresh(
+        &mut self,
+        stamp: (u64, u64),
+        generation: u64,
+        counts_read: u64,
+        inputs: &store_refresh::RefreshInputs,
+        mut refreshed: store_refresh::StoreRefresh,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mail_actions.read(cx).writes_stamp() != stamp {
+            if self.pending_writes.borrow().is_empty() {
+                self.background_refresh_wanted = true;
+            }
+            return;
+        }
+        // The counts do not depend on what the window shows, so they
+        // stand even when the rest is dropped.
+        if let Some(counts) = refreshed.sidebar_counts.take() {
+            self.show_sidebar_counts(counts_read, counts, cx);
+        }
+        if self.refresh_generation != generation || self.refresh_inputs() != *inputs {
+            return;
+        }
+        self.patch_with_queued_writes(&mut refreshed);
+        self.apply_store_refresh(refreshed, cx);
+        cx.notify();
+    }
+
+    /// Reads the store in the background once queued changes have landed,
+    /// for what they changed beyond what the window showed at once: the
+    /// counts the sidebar reads, the rows that took the place of those
+    /// that left, a conversation moved into the list shown (#629). A
+    /// refresh already reading may not have them, so it reads again after.
+    fn refresh_after_writes(&mut self, cx: &mut Context<Self>) {
+        if self.background_refresh.is_some() {
+            self.background_refresh_wanted = true;
+            return;
+        }
+        self.refresh_in_background(cx);
+    }
+
+    /// Patches what a refresh read from the store with the changes still
+    /// queued, which it does not have yet (#629).
+    fn patch_with_queued_writes(&self, refreshed: &mut store_refresh::StoreRefresh) {
+        let pending = self.pending_writes.borrow();
+        if pending.is_empty() {
+            return;
+        }
+        if let Ok(all_mailboxes) = refreshed.all_mailboxes.as_mut() {
+            pending.patch_mailboxes(all_mailboxes);
+        }
+        pending.patch_mailboxes(&mut refreshed.mailboxes);
+        let mailboxes = refreshed.all_mailboxes.as_deref().unwrap_or_default();
+        if let (Some(virtual_mailbox), Some(counts)) =
+            (self.virtual_mailbox, refreshed.virtual_counts.as_mut())
+        {
+            pending.patch_counts(
+                &MailboxSelection::Virtual(virtual_mailbox),
+                ThreadFilter::All,
+                counts,
+                mailboxes,
+            );
+        }
+        let shown = match self.virtual_mailbox {
+            Some(virtual_mailbox) => Some(MailboxSelection::Virtual(virtual_mailbox)),
+            None => refreshed.selected_mailbox_id.and_then(|mailbox_id| {
+                refreshed
+                    .mailboxes
+                    .iter()
+                    .find(|mailbox| mailbox.id == mailbox_id)
+                    .map(|mailbox| MailboxSelection::Mailbox {
+                        account_id: mailbox.account_id,
+                        mailbox_id,
+                    })
+            }),
+        }
+        .filter(|_| self.list_mode == ListMode::Mail);
+        if let Some(Ok(marks)) = refreshed.list_marks.as_mut() {
+            pending.patch_marks(marks, shown.as_ref(), mailboxes);
+        }
+        if let Some(Some(thread)) = refreshed.thread_view.as_mut() {
+            pending.patch_thread_view(thread);
+        }
+        // The open conversation a queued change takes out of the list
+        // stays closed, as the change showed it.
+        if let (Some(shown), Some(thread_id)) = (shown.as_ref(), refreshed.selected_thread_id)
+            && pending.lists(shown, ThreadFilter::All, thread_id, mailboxes) == Some(false)
+        {
+            refreshed.selected_thread_id = None;
+            refreshed.thread_view = refreshed.thread_view.as_ref().map(|_| None);
+        }
     }
 
     /// Whether a periodic refresh is reading the store.
@@ -1146,7 +1275,11 @@ impl WorkspaceView {
             return Some(cached.clone());
         }
         match self.store.thread_view(thread_id) {
-            Ok(thread) => {
+            Ok(mut thread) => {
+                // As the changes still queued leave it (#629).
+                if let Some(thread) = thread.as_mut() {
+                    self.pending_writes.borrow().patch_thread_view(thread);
+                }
                 self.thread_view_cache = thread.clone();
                 thread
             }
@@ -2751,7 +2884,7 @@ impl WorkspaceView {
 
     /// Drops selected threads that left the list (moved out of the shown
     /// mailbox, or gone) and re-reads the selection's flag and unread
-    /// state.
+    /// state, as the changes still queued leave them.
     fn refresh_list_selection(&mut self) {
         if self.list_selection.thread_ids.is_empty() {
             self.list_selection = ListSelection::default();
@@ -2764,7 +2897,14 @@ impl WorkspaceView {
             .store
             .thread_marks(&self.list_selection.thread_ids, shown.as_ref())
         {
-            Ok(marks) => self.apply_list_marks(&marks),
+            Ok(mut marks) => {
+                self.pending_writes.borrow().patch_marks(
+                    &mut marks,
+                    shown.as_ref(),
+                    &self.all_mailboxes,
+                );
+                self.apply_list_marks(&marks);
+            }
             Err(error) => self.store_error = Some(error.to_string()),
         }
     }
@@ -2791,9 +2931,10 @@ impl WorkspaceView {
     }
 
     /// Runs a [`MailActions`] change on the conversations the commands act
-    /// on. The resulting [`MailEvent`]s refresh the panes. When the change
-    /// takes the selected conversation out of the list, the row that takes
-    /// its place is selected.
+    /// on. The change is queued, and shows at once
+    /// ([`Self::show_queued_write`]); when it takes the selected
+    /// conversation out of the list, the row that takes its place is
+    /// selected.
     pub(crate) fn change_threads(
         &mut self,
         cx: &mut Context<Self>,
@@ -2814,23 +2955,9 @@ impl WorkspaceView {
         if thread_ids.is_empty() {
             return false;
         }
-        let selected_row = self
-            .message_list
-            .update(cx, |list, cx| list.selected_row_index(cx));
         let result = self
             .mail_actions
             .update(cx, |actions, cx| change(actions, &thread_ids, cx));
-        if self.list_selection.is_multiple() {
-            // The selection keeps the rows still listed; once fewer than
-            // two are, the next row is selected as usual.
-            self.refresh_list_selection();
-            cx.notify();
-        }
-        if let Some(row) = selected_row
-            && !self.list_selection.is_multiple()
-        {
-            self.select_row_if_selection_left(row, cx);
-        }
         match result {
             Ok(()) => true,
             Err(error) => {
@@ -2840,39 +2967,205 @@ impl WorkspaceView {
         }
     }
 
-    /// If the selected conversation is no longer in the shown mailbox,
-    /// selects the one now at its row `row` (the next one), or the last
-    /// one when it was at the end.
+    /// Shows queued change `seq` at once, before the background writer
+    /// has written it (#629): the counts, the list's rows, the open
+    /// conversation, the search results and the multi-row selection, as
+    /// the change leaves them. When the change takes the selected
+    /// conversation out of the list, the row that takes its place is
+    /// selected (the next one, or the last when it was at the end).
     ///
-    /// In a virtual mailbox the conversation leaves when it no longer
-    /// matches it (archived out of the Unified Inbox, unflagged in
-    /// Flagged), and the next row may be another account's.
-    fn select_row_if_selection_left(&mut self, row: usize, cx: &mut Context<Self>) {
-        let (Some(selection), Some(thread_id)) =
-            (self.mailbox_selection(), self.selected_thread_id)
-        else {
+    /// Nothing here writes the store; the reads it makes (the selection's
+    /// marks, a row the list has not cached) are patched with the changes
+    /// still queued.
+    fn show_queued_write(&mut self, seq: u64, cx: &mut Context<Self>) {
+        let Some(write) = self.pending_writes.borrow().write(seq).cloned() else {
             return;
         };
-        let still_listed = self
-            .store
-            .selection_contains(&selection, thread_id)
-            .unwrap_or(false);
-        if self.list_mode != ListMode::Mail || still_listed {
+        if write.threads.is_empty() {
             return;
         }
-        let thread_at = |row: usize| {
-            self.store
-                .list_selection_threads(&selection, row..row + 1)
-                .ok()
-                .and_then(|threads| threads.into_iter().next())
-        };
-        let next = thread_at(row).or_else(|| row.checked_sub(1).and_then(thread_at));
-        match next {
-            Some(next) => self.select_thread(next.id, next.mailbox_id, cx),
-            None => {
-                self.selected_thread_id = None;
-                cx.notify();
+        let shown = self
+            .mailbox_selection()
+            .filter(|_| self.list_mode == ListMode::Mail);
+        // Whether the change takes the open conversation out of the list
+        // shown, and if so where it is, before the change takes rows out.
+        // Only then: when the list is scrolled away from it, finding its
+        // row reads the start of the mailbox (24 ms at 100,000
+        // conversations), which the open conversation marked read must
+        // not pay for.
+        let open_leaves = match (shown.as_ref(), self.selected_thread_id) {
+            (Some(shown), Some(thread_id)) => {
+                self.pending_writes.borrow().lists(
+                    shown,
+                    ThreadFilter::All,
+                    thread_id,
+                    &self.all_mailboxes,
+                ) == Some(false)
             }
+            _ => false,
+        };
+        let selected_row = if open_leaves || (shown.is_some() && self.list_selection.is_multiple())
+        {
+            self.message_list
+                .update(cx, |list, cx| list.selected_row_index(cx))
+        } else {
+            None
+        };
+
+        write.patch_mailboxes(&mut self.all_mailboxes);
+        write.patch_mailboxes(&mut self.mailboxes);
+        if let Some(selection @ MailboxSelection::Virtual(_)) = self.mailbox_selection() {
+            write.patch_counts(
+                &selection,
+                ThreadFilter::All,
+                &mut self.virtual_counts,
+                &self.all_mailboxes,
+            );
+        }
+        let mut flagged = ThreadCounts {
+            total_threads: 0,
+            unread_threads: self.flagged_unread,
+        };
+        write.patch_counts(
+            &MailboxSelection::Virtual(VirtualMailbox::Flagged),
+            ThreadFilter::All,
+            &mut flagged,
+            &self.all_mailboxes,
+        );
+        self.flagged_unread = flagged.unread_threads;
+        {
+            let pending = self.pending_writes.borrow();
+            if let Some(thread) = self.thread_view_cache.as_mut() {
+                pending.patch_thread_view(thread);
+            }
+            pending.patch_search_hits(&mut self.search_results);
+        }
+        let mailbox = self.list_mailbox();
+        self.message_list
+            .update(cx, |list, cx| list.show_queued_write(&write, mailbox, cx));
+
+        if self.list_selection.is_multiple() {
+            // The selection keeps the rows still listed; once fewer than
+            // two are, the next row is selected as usual. A selection the
+            // change acted on whole is known from the change: reading
+            // its marks again grows with the mailbox (14,000 VM steps for
+            // 500 conversations in an Inbox of 1,000, 86,000 in one of
+            // 10,000).
+            match self.selection_after(&write, shown.as_ref()) {
+                Some(marks) => self.apply_list_marks(&marks),
+                None => self.refresh_list_selection(),
+            }
+        }
+        if let (Some(row), Some(thread_id)) = (selected_row, self.selected_thread_id)
+            && open_leaves
+            && !self.list_selection.is_multiple()
+        {
+            let from_mailbox = self.selected_mailbox_id;
+            let next = self.message_list.update(cx, |list, cx| {
+                list.row_at(row, cx)
+                    .or_else(|| row.checked_sub(1).and_then(|row| list.row_at(row, cx)))
+            });
+            match &next {
+                Some(next) => self.select_thread(next.id, next.mailbox_id, cx),
+                None => self.selected_thread_id = None,
+            }
+            if let Some(mailbox_id) = from_mailbox {
+                self.selection_moved_by =
+                    Some((seq, thread_id, mailbox_id, next.map(|next| next.id)));
+            }
+        }
+        cx.notify();
+    }
+
+    /// The marks of the multi-row selection once `write` lands, when it
+    /// acts on every selected conversation; the conversations it takes
+    /// out of `shown` are left out.
+    fn selection_after(
+        &self,
+        write: &PendingWrite,
+        shown: Option<&MailboxSelection>,
+    ) -> Option<Vec<ThreadMarks>> {
+        let pending = self.pending_writes.borrow();
+        self.list_selection
+            .thread_ids
+            .iter()
+            .filter_map(|&thread_id| {
+                let Some(changed) = write
+                    .threads
+                    .iter()
+                    .find(|thread| thread.thread_id == thread_id)
+                else {
+                    return Some(None);
+                };
+                let after = pending.after(thread_id).unwrap_or(changed.after);
+                let mailbox_id = after.mailbox_id?;
+                if let Some(shown) = shown
+                    && pending.lists(shown, ThreadFilter::All, thread_id, &self.all_mailboxes)
+                        == Some(false)
+                {
+                    return None;
+                }
+                Some(Some(ThreadMarks {
+                    id: thread_id,
+                    account_id: after.account_id,
+                    mailbox_id,
+                    is_flagged: after.flagged,
+                    is_unread: after.unread,
+                }))
+            })
+            .collect()
+    }
+
+    /// A queued change has been written (#629). One that failed is taken
+    /// back: what the window showed of it goes, the store is read again
+    /// for what was saved before the failure, and the error shows, as it
+    /// did when changes were written on the UI thread. An undo selects
+    /// what it brought back. Once no change waits, the store is read
+    /// again in the background for what the changes did beyond what the
+    /// window showed.
+    fn write_landed(&mut self, landed: &Landed, cx: &mut Context<Self>) {
+        let seq = landed.write.seq;
+        let moved = self
+            .selection_moved_by
+            .take_if(|(moved_by, ..)| *moved_by == seq);
+        if let Some(error) = &landed.failed {
+            if let Some((_, thread_id, mailbox_id, selected)) = moved
+                && self.selected_thread_id == selected
+                && self.pending_writes.borrow().after(thread_id).is_none()
+            {
+                self.show_thread(thread_id, mailbox_id, cx);
+            }
+            self.refresh_from_store(cx);
+            self.show_error(error, cx);
+        }
+        if let Some(undo) = &landed.undo {
+            match &undo.entry {
+                Some(entry) => self.after_undo(entry, cx),
+                None if !undo.from_toast && landed.failed.is_none() => {
+                    self.toasts.update(cx, |toasts, cx| {
+                        toasts.push(Toast::new("Nothing to undo"), cx)
+                    });
+                }
+                None => {}
+            }
+        }
+        if self.pending_writes.borrow().is_empty() {
+            self.refresh_after_writes(cx);
+        }
+        cx.notify();
+    }
+
+    /// The window's own changes: shown when queued, settled when written.
+    fn on_write_event(
+        &mut self,
+        _: &Entity<MailActions>,
+        event: &WriteEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            WriteEvent::Queued { seq } => self.show_queued_write(*seq, cx),
+            WriteEvent::Landed(landed) => self.write_landed(landed, cx),
         }
     }
 
@@ -2925,8 +3218,9 @@ impl WorkspaceView {
 
     fn move_to_mailbox(&mut self, action: &MoveToMailbox, _: &mut Window, cx: &mut Context<Self>) {
         let mailbox_id = action.mailbox_id;
+        let account_id = self.mailbox_account_id(mailbox_id);
         self.change_threads(cx, |actions, thread_ids, cx| {
-            actions.move_threads(thread_ids, mailbox_id, cx)
+            actions.move_threads(thread_ids, mailbox_id, account_id, cx)
         });
     }
 
@@ -2959,30 +3253,17 @@ impl WorkspaceView {
         }
     }
 
-    /// Secondary+Z: reverses the latest mail change.
+    /// Secondary+Z: reverses the latest mail change, once the changes
+    /// queued before it have landed ([`Self::write_landed`] says what it
+    /// undid).
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
-        let result = self.mail_actions.update(cx, |actions, cx| actions.undo(cx));
-        match result {
-            Ok(Some(entry)) => self.after_undo(&entry, cx),
-            Ok(None) => {
-                self.toasts.update(cx, |toasts, cx| {
-                    toasts.push(Toast::new("Nothing to undo"), cx)
-                });
-            }
-            Err(error) => self.show_error(error, cx),
-        }
+        self.mail_actions.update(cx, |actions, cx| actions.undo(cx));
     }
 
     /// The Undo button on the toast for change `id`.
     fn undo_from_toast(&mut self, id: UndoId, cx: &mut Context<Self>) {
-        let result = self
-            .mail_actions
+        self.mail_actions
             .update(cx, |actions, cx| actions.undo_entry(id, cx));
-        match result {
-            Ok(Some(entry)) => self.after_undo(&entry, cx),
-            Ok(None) => {}
-            Err(error) => self.show_error(error, cx),
-        }
     }
 
     /// Selects the first conversation the undo brought back into the shown
@@ -3482,13 +3763,15 @@ impl WorkspaceView {
                         .update(cx, |toasts, cx| toasts.dismiss(toast_id, cx));
                 }
             }
+            // A conversation change shows when it is queued and is read
+            // again once the queue has landed (`write_landed`, #629).
             MailEvent::ThreadMoved { .. }
             | MailEvent::ThreadDestroyed { .. }
             | MailEvent::ThreadFlagChanged { .. }
             | MailEvent::ThreadReadChanged { .. }
             | MailEvent::ThreadSnoozed { .. }
-            | MailEvent::ReminderChanged { .. }
-            | MailEvent::DraftCreated { .. }
+            | MailEvent::ReminderChanged { .. } => {}
+            MailEvent::DraftCreated { .. }
             | MailEvent::DraftAttachmentsChanged { .. }
             | MailEvent::DraftDeleted { .. }
             | MailEvent::OutboxJobRetried { .. }
@@ -3530,8 +3813,9 @@ impl WorkspaceView {
                 ref thread_ids,
                 mailbox_id,
             } => {
+                let account_id = self.mailbox_account_id(mailbox_id);
                 self.change_these_threads(thread_ids.clone(), cx, |actions, thread_ids, cx| {
-                    actions.move_threads(thread_ids, mailbox_id, cx)
+                    actions.move_threads(thread_ids, mailbox_id, account_id, cx)
                 });
             }
             SidebarEvent::Activate => self.focus_pane(Pane::MessageList, window, cx),

@@ -820,7 +820,9 @@ jobs:
             # flag and archive are also held to their 100 ms budget itself
             # (ZMAIL_PERF_ACTION_GATE=1). Their UI thread no longer reads
             # anything that grows with the mailbox, so they take about a
-            # fifth of the budget on a developer machine.
+            # fifth of the budget on a developer machine. #629: so is
+            # moving 500 selected conversations to Spam, whose write runs
+            # on a background writer.
             - name: Run the performance budgets at a million conversations
               if: success() || failure()
               env:

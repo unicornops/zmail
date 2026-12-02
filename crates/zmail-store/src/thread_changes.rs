@@ -7,17 +7,27 @@
 //! (#187). The [`LocalStore`] methods of the same names are a batch of
 //! one: both run the same code, so a change and its write-back are the
 //! same either way.
+//!
+//! A batch also says when it has held the write lock long enough
+//! ([`ThreadBatch::spent`]), so a caller splitting a large change into
+//! batches commits as #711 has a snapshot do: after about
+//! [`BATCH_TARGET`], or at once when another connection of this process
+//! (a sync) has begun to wait for the lock, which is then let in before
+//! the next batch begins (#629).
 
-use std::cell::Cell;
+use std::{
+    cell::Cell,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use zmail_core::{MessageFlagState, PendingOpKind, ThreadState};
 
 use crate::{
-    LocalStore, address_history, enqueue_message_op, enqueue_thread_ops, flush_search_index,
-    mailbox_id_by_role, mailbox_identity, mailbox_name, move_thread_in_transaction,
-    thread_location, update_mailbox_unread_threads,
+    LocalStore, address_history, connection, enqueue_message_op, enqueue_thread_ops,
+    flush_search_index, mailbox_id_by_role, mailbox_identity, mailbox_name,
+    move_thread_in_transaction, thread_location, update_mailbox_unread_threads,
 };
 
 /// Conversation changes made in one write transaction
@@ -31,7 +41,21 @@ pub struct ThreadBatch<'conn> {
     /// Set when a failed call could not be rolled back, so the batch is
     /// not committed at all.
     broken: Cell<bool>,
+    /// When the transaction took the write lock.
+    started: Instant,
+    /// [`connection::lock_waits`] when it took the lock, so its own wait
+    /// for it does not count.
+    waits: u64,
 }
+
+/// How long a batch of conversation changes aims to hold the write lock
+/// when nobody waits for it ([`ThreadBatch::spent`]). A Spam move or a
+/// delete for good does about 2 ms of address-history work per
+/// conversation at a million conversations, so a select-all of 500 is a
+/// second of work: in batches of this size a connection of another
+/// process (a terminal UI beside the window), whose wait cannot be seen,
+/// waits for one of them at most (#629).
+pub(crate) const BATCH_TARGET: Duration = Duration::from_millis(50);
 
 impl LocalStore {
     /// Runs `changes` over one write transaction and commits what they
@@ -46,20 +70,29 @@ impl LocalStore {
     /// method means nothing was committed.
     pub fn thread_batch<T>(&self, changes: impl FnOnce(&ThreadBatch<'_>) -> T) -> Result<T> {
         let mut conn = self.connection()?;
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("failed to begin the conversation changes")?;
         let batch = ThreadBatch {
-            transaction: conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .context("failed to begin the conversation changes")?,
+            transaction,
             broken: Cell::new(false),
+            started: Instant::now(),
+            waits: connection::lock_waits(),
         };
         let result = changes(&batch);
         if batch.broken.get() {
             bail!("a conversation change could not be rolled back, so none were saved");
         }
+        let waited = batch.waited();
         batch
             .transaction
             .commit()
             .context("failed to save the conversation changes")?;
+        // SQLite's lock is not fair: a caller that begins its next batch
+        // at once would take it again before the waiting connection wakes.
+        if waited {
+            connection::let_waiting_writers_in();
+        }
         Ok(result)
     }
 
@@ -113,6 +146,21 @@ impl LocalStore {
 }
 
 impl ThreadBatch<'_> {
+    /// Whether the batch has held the write lock long enough: for
+    /// [`BATCH_TARGET`], or another connection of this process has begun
+    /// to wait for it since it took it. A caller with more changes to make
+    /// returns and makes them in another batch; the waiting connection
+    /// has the lock in between ([`LocalStore::thread_batch`]).
+    pub fn spent(&self) -> bool {
+        self.waited() || self.started.elapsed() >= BATCH_TARGET
+    }
+
+    /// Whether another connection of this process has waited for the
+    /// write lock since the batch took it.
+    fn waited(&self) -> bool {
+        connection::lock_waits() != self.waits
+    }
+
     /// [`LocalStore::thread_state`], as the batch has left the thread.
     pub fn thread_state(&self, thread_id: i64) -> Result<Option<ThreadState>> {
         thread_state(&self.transaction, thread_id)

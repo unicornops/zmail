@@ -61,7 +61,10 @@
 //!   in its own frame; the results follow after the deliberate
 //!   `SEARCH_DEBOUNCE` pause, so the results row times only the work after
 //!   the pause. A short last word waits for a longer pause (#670), so
-//!   those keystrokes read nothing at the debounce.
+//!   those keystrokes read nothing at the debounce. Since #629 the store
+//!   write of a change runs on a background writer too, on the same row
+//!   as the reads after it; and a selection of 500 conversations moved to
+//!   Spam is timed the same way, three times.
 //! - **Reader open** (budget 100 ms): opening a conversation of 100 unread
 //!   messages (all expanded), one with a 1 MB HTML body, and one with 60
 //!   attachments; then 240 scroll-wheel frames down the 1 MB body
@@ -141,11 +144,17 @@ const COLD_START_DIR: &str = "ZMAIL_PERF_COLD_START";
 const COLD_START_LINE: &str = "zmail-perf-cold-start ";
 
 /// The measurements `ZMAIL_PERF_ACTION_GATE` holds to their budget.
-const CHANGE_ACTIONS: [&str; 3] = [
+const CHANGE_ACTIONS: [&str; 4] = [
     "mark read / unread (Toggle Read)",
     "flag / unflag (Toggle Flag)",
     "archive (Archive)",
+    SPAM_BATCH,
 ];
+
+/// The batch measurement (#629): a selection of [`SPAM_BATCH_SIZE`]
+/// conversations moved to Spam.
+const SPAM_BATCH: &str = "move 500 selected to Spam (Move To…)";
+const SPAM_BATCH_SIZE: usize = 500;
 
 /// Timings of one measurement.
 struct Samples {
@@ -340,6 +349,11 @@ fn perf_snapshot(thread_count: usize) -> AccountSyncSnapshot {
                 role: Some("trash".to_owned()),
                 ..Default::default()
             },
+            MailboxSnapshot {
+                name: "Spam".to_owned(),
+                role: Some("junk".to_owned()),
+                ..Default::default()
+            },
         ],
     }
 }
@@ -349,6 +363,7 @@ struct Seeded {
     account: i64,
     inbox: i64,
     archive: i64,
+    spam: i64,
     long: i64,
     html: i64,
     attachments: i64,
@@ -375,6 +390,7 @@ fn seeded_ids(store: &LocalStore) -> Seeded {
         account: account_id,
         inbox,
         archive: role("archive"),
+        spam: role("junk"),
         long: id_of(STRESS_LONG_SUBJECT),
         html: id_of(STRESS_HTML_SUBJECT),
         attachments: id_of(STRESS_ATTACHMENTS_SUBJECT),
@@ -531,10 +547,11 @@ fn measure_actions(
     select_inbox_row(view, seeded, 10, cx);
     focus_list(view, cx);
 
-    // The UI thread's time; the background tasks a change sets off (the
-    // sidebar's counts) are their own row.
+    // The UI thread's time; the background tasks a change sets off (its
+    // write, since #629, and the reads after it, the sidebar's counts
+    // among them) are their own row.
     let mut counts = Samples::without_budget(
-        "the sidebar's counts after a mark read, flag or archive (background thread)",
+        "the write and the reads after a mark read, flag or archive (background thread)",
     );
     let mut next = Samples::new("open thread (Select Next)", ACTION_BUDGET);
     for _ in 0..RUNS {
@@ -563,6 +580,49 @@ fn measure_actions(
         assert_ne!(before, after, "archiving moved on to the next conversation");
     }
     results.extend([next, read, flag, archive, counts]);
+
+    // A select-all sized batch into Spam (#629): the first 500 of the
+    // Inbox, three times. A Spam move adjusts the address history, about
+    // 2 ms a conversation at a million conversations.
+    let mut batch = Samples::new(SPAM_BATCH, ACTION_BUDGET);
+    let mut batch_written = Samples::without_budget(
+        "the write and the reads after moving 500 to Spam (background thread)",
+    );
+    let store = cx.read_entity(view, |view, _| view.store.clone());
+    let list = cx.read_entity(view, |view, _| view.message_list.clone());
+    for _ in 0..3 {
+        let thread_ids: Vec<i64> = store
+            .list_threads(seeded.inbox, 3..3 + SPAM_BATCH_SIZE)
+            .expect("the threads load")
+            .into_iter()
+            .map(|thread| thread.id)
+            .collect();
+        let (thread_id, mailbox_id) = (thread_ids[0], seeded.inbox);
+        view.update(cx, |view, cx| view.select_thread(thread_id, mailbox_id, cx));
+        cx.run_until_parked();
+        list.update(cx, |_, cx| {
+            cx.emit(crate::message_list::MessageListEvent::SelectThreads {
+                thread_ids: thread_ids.clone(),
+                thread_id,
+                mailbox_id,
+            })
+        });
+        cx.run_until_parked();
+        let (frame, background) = act_split(
+            crate::actions::MoveToMailbox {
+                mailbox_id: seeded.spam,
+            },
+            cx,
+        );
+        batch.times.push(frame);
+        batch_written.times.push(background);
+        let moved = store
+            .thread_state(thread_ids[SPAM_BATCH_SIZE - 1])
+            .expect("the state reads")
+            .is_some_and(|thread| thread.mailbox_id == seeded.spam);
+        assert!(moved, "the batch moved to Spam");
+    }
+    results.extend([batch, batch_written]);
 
     let mut open_archive = Samples::new("open folder (20k-thread Archive)", ACTION_BUDGET);
     let mut open_inbox = Samples::new(

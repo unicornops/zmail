@@ -103,7 +103,11 @@ time" below means this CPU time, not a measured frame rate.
   at a time. Since #633 the four dispatched actions are the UI thread's
   time only, as the scroll during sync below is: the change shows in
   that frame, and the sidebar's counts it sets off are read on a
-  background thread, which has a row of its own. A keystroke
+  background thread, which has a row of its own. Since #629 that row
+  also holds the change's store write, which a background writer makes;
+  and the first 500 conversations of the Inbox, selected, are moved to
+  an empty Spam three times, the same way (a row for the UI thread, one
+  for the writer and the reads after it). A keystroke
   shows in the search field in its own frame; the results follow after
   the deliberate 150 ms `SEARCH_DEBOUNCE` pause, so the "results" row
   times the work after the pause, not the pause.
@@ -182,8 +186,9 @@ reported only. Which
 budgets should become hard gates, and at what tolerance, is still open.
 
 CI runs the 100,000 Inbox, then the 1,000,000 one with the same gate
-and one more (#633): the medians of mark read, flag and archive must be
-inside their 100 ms budget itself (`ZMAIL_PERF_ACTION_GATE=1`). Its
+and one more (#633): the medians of mark read, flag and archive, and
+since #629 of moving 500 selected conversations to Spam, must be inside
+their 100 ms budget itself (`ZMAIL_PERF_ACTION_GATE=1`). Its
 tables are in the same artefact, under `1m`. The 10,000 run is by hand.
 
 ### Store: `cargo bench -p zmail-store`
@@ -1753,3 +1758,197 @@ it is in long transactions most of the time (207 s and 10.4 s).
   for the transaction in progress to commit, and a large change of its
   own (500 conversations into Spam, about a second) holds the lock
   itself.
+
+## Window changes off the UI thread (2026-12-02, #629)
+
+A change made in the window (mark read or unread, flag, archive, move,
+delete, Spam, snooze, a reminder, a batch over a selection, and their
+undo) was written on the UI thread. It waited there for the store's
+write lock while a sync held it (up to about 0.16 s since #711), and a
+delete for good or a Spam move adjusts the address history, about 1.5
+to 2 ms a conversation at a million conversations, so moving a
+select-all of 500 to Spam held the window for about a second. Now the
+UI thread writes nothing: the change shows in the frame it is made in,
+and a background writer writes it after, in order.
+
+### What changed
+
+- **A background writer** (`crates/zmail-ui/src/mail_actions.rs`). The
+  window's `MailActions` queues each conversation change as a job; one
+  background task at a time drains the queue, running each job with the
+  undo stack, so jobs run one at a time in the order they were made and
+  the others queued do not hold the executor's threads. The undo stack
+  lives with the writer: an Undo pressed before the change it undoes has
+  been written is queued after it and undoes it, and the toast's Undo
+  undoes its own change only if it is still the latest when its turn
+  comes. A job's `MailEvent`s (the toast, the refresh) are emitted when
+  it lands, and jobs land in the order they were queued.
+- **Shown at once** (`crates/zmail-ui/src/mail_actions/pending.rs`).
+  When a change is queued, the window reads each conversation's place
+  and marks (one read by id, `thread_marks`) and works out how the
+  change leaves it: the account's archive, trash, Snoozed or Inbox
+  mailbox, as the store decides, or gone for a delete from the trash.
+  The shell applies that at once: the mailboxes' and the list's counts,
+  the sidebar's Flagged count, the list's cached rows (a row that leaves
+  the list goes, the selection moves to the next row), the open
+  conversation in the reader, the search results and the multi-row
+  selection. The list keeps its cached page with the new counts, so it
+  reads nothing again.
+- **No flash of the old state.** Until a change lands, every read from
+  the store is patched with the changes still queued: a refresh on the
+  UI thread (opening a folder), a page of rows read as the list scrolls
+  (it reads as many rows more as the changes take out, so the page is
+  still full), a filtered count, the open conversation, the selection's
+  marks and search results. A background read (the periodic refresh,
+  the sidebar's counts) that was started before a change was queued, or
+  during which part of one was saved, is dropped, and the store is read
+  again in the background once the queue has landed, for what the
+  changes did beyond what the window showed (a conversation moved into
+  the list shown, the Reminders view).
+- **Failure.** A job that fails lands with its error: the store is read
+  again on the UI thread, which shows what was saved before the failure
+  (the conversations before the one that failed stand, as one at a time
+  would have), the selection goes back to the conversation if the user
+  has not moved it, and the error banner shows the error, as before.
+- **Quitting** writes whatever is still queued before the app exits,
+  after the job running: the `on_app_quit` callback writes them itself,
+  on the UI thread, before the app's 200 ms wait for its quit tasks
+  begins. Closing the window does not cancel
+  the writer's task. A process killed outright loses the jobs queued and
+  not yet written, a few milliseconds' worth.
+- **Batches in short transactions** (`ThreadBatch::spent`,
+  `crates/zmail-store/src/thread_changes.rs`). A change to many
+  conversations was written 200 to a transaction; a Spam move of 200 at
+  a million conversations held a sync up for about 400 ms. A
+  transaction now also ends after about 50 ms, or at the next
+  conversation once another connection of the process (a sync) has
+  begun to wait for the lock, as #711's snapshot does, and the waiting
+  connection has the lock before the next transaction begins. Between
+  transactions nobody waited for, the writer pauses 2 ms so a terminal
+  UI beside the window gets in. The terminal UI writes through the same
+  `zmail-actions` code, so its batches are paced the same way.
+- **Draft and outbox changes** (autosave, Send Later, Undo Send, retry)
+  are still written on the UI thread, through a second `zmail-actions`
+  service, so they never wait for a conversation change.
+
+### Tests
+
+- `view_tests/writes.rs::every_change_is_written_off_the_ui_thread`:
+  Toggle Read, Toggle Flag, Archive, Delete and a move to Spam in an
+  Inbox of 1,000 conversations. Each shows in the list and the reader
+  before any task runs, the UI thread commits no transaction
+  (`count_commits_on_this_thread`, new), the background does, and the
+  store has the change after. The UI thread ran 107, 107, 371, 456 and
+  309 VM steps.
+- `a_batch_of_500_into_spam_is_written_off_the_ui_thread`: the first
+  500 of an Inbox of 1,000 and of 10,000 selected and moved to Spam.
+  The 500 leave the list before any task runs, the UI thread commits
+  nothing and runs 54,884 and 54,857 VM steps at the two sizes (the
+  selection's marks were read again from the store, 14,000 and 86,000
+  steps, until the selection was taken from the change), and the writer
+  commits in 5 transactions.
+- `changes_land_in_the_order_they_were_made`: Toggle Flag twice, then
+  Archive and Undo, all before any task runs: the second toggle sees
+  the first (the flag is off again), the Undo undoes the archive, and
+  the store and the undo stack end as one at a time would leave them.
+- `a_change_whose_write_fails_is_taken_back`: a sync removes the
+  Archive after the user archived and before the write; the archive
+  fails, the conversation is listed and open again and the error shows.
+- `a_refresh_before_the_write_lands_does_not_show_the_old_state`: a
+  periodic refresh whose read began before an archive, and a refresh on
+  the UI thread after it; after every task until the archive lands, the
+  list and the counts show it archived.
+- `quitting_writes_the_changes_still_queued`: an archive and a flag
+  queued, then the app quits before any task runs: the store has both.
+- `a_sync_writing_while_a_batch_waits_keeps_both`: a sync writes new
+  mail while an archive of the whole selection waits; both stand.
+- `zmail-actions`'
+  `a_sync_waiting_in_the_middle_of_a_batch_has_the_lock_at_the_next_conversation`:
+  a sync that begins to wait during a batch's transaction writes between
+  conversations 50 and 51; without the early commit it wrote after 200.
+- `mail_actions::pending::tests` check the patching itself, and
+  `view_tests/refresh.rs` the existing measures: Toggle Flag now runs
+  106 VM steps on the UI thread at 1,000 and 20,000 conversations (3,388
+  before), and marking read deep in the list 107 (it was 39,766; the test
+  now stores every body, as the flag test does, so a body download's
+  refresh no longer lands inside it).
+
+### Numbers
+
+`performance_budgets`, release, AMD Ryzen 5 3600, Rust 1.98.1. `main`
+is f3f0123f (0.65.6) with this change's measurement added (the Spam
+mailbox and the batch). The machine is shared: load average 5.2 to 4.4
+for `main` at 100,000 and 3.2 to 3.8 at a million, 3.4 to 2.6 and 2.6
+to 2.2 for this change, which also passed `ZMAIL_PERF_GATE=5` and
+`ZMAIL_PERF_ACTION_GATE=1` at both sizes. Medians (max for the scroll
+and the refresh frame), in ms; the UI thread's time is the action's
+handler and the foreground tasks after it, frames included:
+
+| Measurement | Budget | 100,000 before | 100,000 after | 1,000,000 before | 1,000,000 after |
+|---|---|---|---|---|---|
+| Mark read (UI thread) | 100 | 5.10 | 3.84 | 3.79 | 3.98 |
+| Flag (UI thread) | 100 | 4.37 | 3.75 | 3.38 | 3.77 |
+| Archive (UI thread) | 100 | 5.02 | 4.56 | 4.97 | 4.97 |
+| The write and the reads after them (background thread) | none | 2.97 | 6.35 | 24.45 | 29.79 |
+| Move 500 selected to Spam (UI thread) | 100 | 213.24 | 11.18 | 462.27 | 30.13 |
+| Its write and the reads after it (background thread) | none | 2.96 | 188.07 | 33.76 | 367.51 |
+| Slowest scroll frame, no sync (gated, 41.7) | 8.33 | 12.60 | 11.11 | 13.28 | 11.37 |
+| Slowest frame a periodic refresh lands in, no sync | 8.33 | 4.05 | 11.11 | 4.35 | 11.37 |
+
+The batch's 500 Spam moves took 188 ms at 100,000 and 368 ms at a
+million on the writer, in transactions of about 50 ms; on `main` the UI thread
+did them (a frame of 213 and 462 ms). At a million its UI thread still
+reads the conversations' marks (500 by id) and a page of 550 rows to
+find the row that takes the selection's place, about 30 ms: within the
+budget, and the same at any size of mailbox (the view test above). The
+other changes' UI thread was already a few milliseconds and stays so;
+what it no longer does is wait for the lock (up to 160 ms behind a
+sync's transaction since #711, and behind the batch's own write before
+this change).
+
+The frame a periodic refresh lands in now counts one more refresh: the
+read after the open conversation is marked read during the scroll,
+which used to be the scroll's slowest frame on the UI thread and now
+lands as a background read (the same 11 ms frame, moved from one row to
+the other). The first version of this change looked up the open
+conversation's row for every change, which when the list was scrolled
+away from it read the start of the mailbox for it (37 ms at 100,000,
+53 ms at a million in that frame); a change now looks it up only when
+it takes the open conversation out of the list.
+
+Everything else is within the noise of these runs.
+
+### What it costs
+
+- **A change's write is later.** It lands a moment after the frame
+  (milliseconds, or as long as the sync's transaction it waits for), and
+  the toast with Undo shows when it lands.
+- **The work after a change moved, it did not go**: the background row
+  holds the write and the reads after it, about twice what it was.
+- **Gaps in what shows at once**, filled when the change lands: a
+  conversation moved into the list shown (an undo, a move from a search
+  result into the folder shown) appears then; the Reminders view's
+  counts and a Has attachments filter's count move then; the Unified
+  views take every mailbox with the role, and Flagged every flagged copy,
+  where the store lists one copy of a conversation filed in several
+  mailboxes; and rows read for a page deep in the list while a change
+  waits are off by the conversations it removed above that page.
+- **Reads while a change waits** are patched with it: a read that
+  overlaps the moment a part of the change is saved may count it twice
+  for a frame, until the read after it lands.
+
+### What is left
+
+- **Draft and outbox changes** (autosave, creating and discarding a
+  draft, Send Later, Undo Send, retry, forgetting a recipient's keys)
+  and **settings writes** (preferences, sender warnings, remote-content
+  choices, templates, identities and accounts) are still written on the
+  UI thread, and can wait for a sync's transaction.
+- **The terminal UI** writes on its own thread through `zmail-actions`,
+  waiting for the lock as before; its batches are now paced. Writing off
+  its thread would need a writer thread of its own and the same patching
+  of what its screens read.
+- **One long transaction**: an address-history rebuild (9.6 s at a
+  million, after a change to the account's own addresses or a server
+  move) and removing the old mirror on a server move. The window no
+  longer waits for them, but its writes land after them.
