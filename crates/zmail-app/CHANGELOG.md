@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.65.6](https://github.com/unicornops/zmail/compare/v0.65.5...v0.65.6) (2026-12-02)
+
+
+### Performance Improvements
+
+* **store:** write a full snapshot in short transactions ([#711](https://github.com/unicornops/zmail/issues/711)) ([18e755b](https://github.com/unicornops/zmail/commit/18e755bd915c056fdef41993494204b82ce00657))
+
 ## [0.65.5](https://github.com/unicornops/zmail/compare/v0.65.4...v0.65.5) (2026-12-02)
 
 
