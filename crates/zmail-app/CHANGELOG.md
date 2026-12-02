@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.64.0](https://github.com/unicornops/zmail/compare/v0.63.1...v0.64.0) (2026-12-02)
+
+
+### Features
+
+* **tui:** open mailto: links in Message Text on the Compose screen ([#674](https://github.com/unicornops/zmail/issues/674)) ([4fc9e57](https://github.com/unicornops/zmail/commit/4fc9e57f49fe0ad696c2e05e9f77ad0f1f7c9269))
+
 ## [0.63.1](https://github.com/unicornops/zmail/compare/v0.63.0...v0.63.1) (2026-12-02)
 
 
