@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.65.1](https://github.com/unicornops/zmail/compare/v0.65.0...v0.65.1) (2026-12-02)
+
+
+### Performance Improvements
+
+* **store:** move the list's anchors with a change instead of dropping them ([#690](https://github.com/unicornops/zmail/issues/690)) ([c1813ef](https://github.com/unicornops/zmail/commit/c1813efdc9e0e0df590d8987863080ac8c6cacc2))
+
 ## [0.65.0](https://github.com/unicornops/zmail/compare/v0.64.0...v0.65.0) (2026-12-02)
 
 
