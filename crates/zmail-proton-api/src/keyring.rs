@@ -29,6 +29,11 @@
 // is stricter than upstream for a key with some parts protected and some
 // not, which gopenpgp accepts. Decrypted data is read up to a limit, so a
 // compressed message cannot expand without bound (`MAX_DECRYPTED_BYTES`).
+// Modified by UnicornOps on 2026-12-02: a key that does not unlock says why
+// (`KeyUnlockError`) instead of every failure reading as a wrong password,
+// as it does in Bridge (#694). Only a passphrase that does not decrypt the
+// secret material is a wrong password; `Keys::unlock` reports one only when
+// no key's secret material opened with it.
 
 //! User and address keys, and unlocking them into a [`KeyRing`].
 //!
@@ -42,7 +47,9 @@ use std::{fmt, io::Read};
 use pgp::{
     composed::{Deserializable, DetachedSignature, Message, MessageBuilder, SignedSecretKey},
     crypto::{hash::HashAlgorithm, sym::SymmetricKeyAlgorithm},
-    types::{EncryptionKey, KeyDetails, Password, SigningKey, VerifyingKey},
+    types::{
+        EncryptionKey, KeyDetails, Password, S2kParams, SecretParams, SigningKey, VerifyingKey,
+    },
 };
 use serde::{Deserialize, Deserializer};
 use zeroize::Zeroizing;
@@ -143,28 +150,151 @@ impl Keys {
 
     /// Unlocks every active key that opens with `passphrase` (or, for
     /// address keys with a token, with `user_keyring`), skipping the rest.
-    /// Fails if none unlock (`Unlock`).
+    /// Fails if none unlock (`Unlock`): with [`Error::KeyPasswordWrong`]
+    /// when the passphrase is what failed, otherwise with
+    /// [`Error::KeyUnlock`] naming the key that explains it (a key that
+    /// opened and failed its check, else the primary key).
     pub fn unlock(
         &self,
         passphrase: &[u8],
         user_keyring: Option<&KeyRing>,
     ) -> Result<KeyRing, Error> {
-        let keys: Vec<UnlockedKey> = self
-            .0
-            .iter()
-            .filter(|key| key.active)
-            // Upstream logs each failure and carries on.
-            .filter_map(|key| key.unlock(passphrase, user_keyring).ok())
-            .collect();
-        if keys.is_empty() {
-            return Err(Error::Key("not able to unlock any key".to_owned()));
+        let (keyring, failures) = self.unlock_each(passphrase, user_keyring);
+        if !keyring.is_empty() {
+            return Ok(keyring);
         }
-        Ok(KeyRing { keys })
+        Err(match deciding_failure(failures) {
+            None => Error::Key("not able to unlock any key".to_owned()),
+            Some(failure) if failure.failure == KeyUnlockFailure::WrongPassphrase => {
+                Error::KeyPasswordWrong
+            }
+            Some(failure) => Error::KeyUnlock(failure),
+        })
+    }
+
+    /// Unlocks every active key it can, as [`Keys::unlock`] does, and
+    /// returns the keys that did not unlock with the reason for each.
+    /// Inactive keys are never tried, so they are in neither.
+    pub fn unlock_each(
+        &self,
+        passphrase: &[u8],
+        user_keyring: Option<&KeyRing>,
+    ) -> (KeyRing, Vec<KeyUnlockError>) {
+        let mut keys = Vec::new();
+        let mut failures = Vec::new();
+        // Upstream logs each failure and carries on.
+        for key in self.0.iter().filter(|key| key.active) {
+            match key.unlock(passphrase, user_keyring) {
+                Ok(unlocked) => keys.push(unlocked),
+                Err(failure) => failures.push(failure),
+            }
+        }
+        (KeyRing { keys }, failures)
     }
 
     /// Like [`Keys::unlock`], but `None` when nothing unlocks (`TryUnlock`).
     pub fn try_unlock(&self, passphrase: &[u8], user_keyring: Option<&KeyRing>) -> Option<KeyRing> {
         self.unlock(passphrase, user_keyring).ok()
+    }
+}
+
+/// The failure that explains why none of a list's keys unlocked, from the
+/// failures [`Keys::unlock_each`] returned:
+///
+/// 1. A key whose secret material opened with the passphrase and then
+///    failed its check: the passphrase is right, so this is never a wrong
+///    password, whatever the other keys say.
+/// 2. Otherwise the primary key's failure: it is the key the password is
+///    set on, while an old key may still be locked with an old password.
+/// 3. Otherwise the first failure that is not a wrong passphrase, or the
+///    first failure.
+///
+/// `None` when there was no active key to try.
+pub(crate) fn deciding_failure(failures: Vec<KeyUnlockError>) -> Option<KeyUnlockError> {
+    let rank = |failure: &KeyUnlockError| {
+        if failure.failure == KeyUnlockFailure::Check {
+            0
+        } else if failure.primary {
+            1
+        } else if failure.failure != KeyUnlockFailure::WrongPassphrase {
+            2
+        } else {
+            3
+        }
+    };
+    // `min_by_key` keeps the first of equal ranks.
+    failures.into_iter().min_by_key(rank)
+}
+
+/// Why a key did not unlock (#694).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyUnlockFailure {
+    /// The passphrase does not decrypt the key's secret material. Only
+    /// this one can mean the password is wrong.
+    WrongPassphrase,
+    /// The key could not be read: its armor or packets are malformed, its
+    /// self-signature does not verify, or a subkey does not open with the
+    /// passphrase that opened its primary key.
+    Malformed,
+    /// The key uses an algorithm, version or protection Zmail does not
+    /// support.
+    Unsupported,
+    /// A secret part of the key is not password-protected, so it is not
+    /// tied to the account.
+    NotLocked,
+    /// The address key's token did not decrypt or verify with the user
+    /// keys, or does not open the key.
+    Token,
+    /// The secret material opened, but the key failed the check that its
+    /// private and public parts match.
+    Check,
+}
+
+impl KeyUnlockFailure {
+    /// The reason, in words, for the user.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::WrongPassphrase => "it is locked with a different password from the user keys",
+            Self::Malformed => "Zmail could not read it",
+            Self::Unsupported => "it uses a key type or protection Zmail does not support",
+            Self::NotLocked => "it is not password-protected, so Zmail does not trust it",
+            Self::Token => "its key token did not decrypt or verify with the user keys",
+            Self::Check => {
+                "it opened with the password, but failed the check that its private and public \
+                 parts match"
+            }
+        }
+    }
+}
+
+/// A key that did not unlock: which key, why, and the detail behind it.
+///
+/// The key is named by its OpenPGP fingerprint, as Proton's settings show
+/// it, or by its Proton key ID when it could not be read. Neither the
+/// passphrase nor any secret key material is ever part of it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("Proton key {} could not be unlocked: {} ({detail})", self.name(), failure.reason())]
+pub struct KeyUnlockError {
+    /// The Proton key ID.
+    pub key_id: String,
+    /// The key's OpenPGP fingerprint, in upper-case hex, when it could be
+    /// read.
+    pub fingerprint: Option<String>,
+    /// Whether the key is the list's primary key.
+    pub primary: bool,
+    /// Why it did not unlock.
+    pub failure: KeyUnlockFailure,
+    /// What failed, for diagnostics (rPGP's error, or Zmail's check).
+    pub detail: String,
+}
+
+impl KeyUnlockError {
+    /// How the key is named: its fingerprint, or its Proton key ID.
+    pub fn name(&self) -> String {
+        match &self.fingerprint {
+            Some(fingerprint) => fingerprint.clone(),
+            None => format!("with ID {}", self.key_id),
+        }
     }
 }
 
@@ -175,33 +305,176 @@ impl Key {
         &self,
         passphrase: &[u8],
         user_keyring: Option<&KeyRing>,
-    ) -> Result<UnlockedKey, Error> {
-        let secret = match (&self.token, &self.signature) {
-            (Some(token), Some(signature)) => {
-                let user_keyring = user_keyring
-                    .ok_or_else(|| Error::Key("no user key was provided".to_owned()))?;
-                passphrase_from_token(user_keyring, token, signature)?
-            }
-            _ => Zeroizing::new(passphrase.to_vec()),
+    ) -> Result<UnlockedKey, KeyUnlockError> {
+        let mut fingerprint = None;
+        let fail = |fingerprint: &Option<String>, failure, detail: String| KeyUnlockError {
+            key_id: self.id.clone(),
+            fingerprint: fingerprint.clone(),
+            primary: self.primary,
+            failure,
+            detail,
         };
-        let (key, _) = SignedSecretKey::from_string(&self.private_key).map_err(key_error)?;
+        let (key, _) = SignedSecretKey::from_string(&self.private_key).map_err(|error| {
+            let failure = if is_unsupported(&error) {
+                KeyUnlockFailure::Unsupported
+            } else {
+                KeyUnlockFailure::Malformed
+            };
+            fail(&fingerprint, failure, error.to_string())
+        })?;
+        fingerprint = Some(format!("{:X}", key.primary_key.public_key().fingerprint()));
         // Only the parts whose self-signatures verify are unlocked or used.
-        let mut key = cert::verify_secret(key)?;
-        ensure_locked(&key)?;
+        let mut key = cert::verify_secret(key)
+            .map_err(|error| fail(&fingerprint, KeyUnlockFailure::Malformed, detail(error)))?;
+        ensure_locked(&key)
+            .map_err(|error| fail(&fingerprint, KeyUnlockFailure::NotLocked, detail(error)))?;
+        let token = self.token.as_ref().zip(self.signature.as_ref());
+        let secret = match token {
+            Some((token, signature)) => {
+                let user_keyring = user_keyring.ok_or_else(|| {
+                    fail(
+                        &fingerprint,
+                        KeyUnlockFailure::Token,
+                        "no user key was provided".to_owned(),
+                    )
+                })?;
+                passphrase_from_token(user_keyring, token, signature)
+                    .map_err(|error| fail(&fingerprint, KeyUnlockFailure::Token, detail(error)))?
+            }
+            None => Zeroizing::new(passphrase.to_vec()),
+        };
         let password = Password::from(secret.as_slice());
-        key.primary_key
-            .remove_password(&password)
-            .map_err(key_error)?;
+        // A passphrase that does not open the primary key is wrong, unless
+        // it came from the token: then the token is what is wrong.
+        let primary_failure = if token.is_some() {
+            SecretFailure::Token
+        } else {
+            SecretFailure::Passphrase
+        };
+        remove_password(&mut key.primary_key, &password, primary_failure)
+            .map_err(|(failure, detail)| fail(&fingerprint, failure, detail))?;
+        // The passphrase opened the primary key, so it is right: a subkey
+        // that does not open with it is a broken key, not a wrong password.
         for subkey in &mut key.secret_subkeys {
-            subkey.key.remove_password(&password).map_err(key_error)?;
+            remove_password(&mut subkey.key, &password, SecretFailure::Subkey)
+                .map_err(|(failure, detail)| fail(&fingerprint, failure, detail))?;
         }
-        check_key(&key)?;
+        check_key(&key)
+            .map_err(|error| fail(&fingerprint, KeyUnlockFailure::Check, detail(error)))?;
         Ok(UnlockedKey {
             id: self.id.clone(),
             primary: self.primary,
             flags: self.flags,
             key,
         })
+    }
+}
+
+/// What a secret part that does not decrypt with the passphrase means.
+#[derive(Clone, Copy)]
+enum SecretFailure {
+    /// The primary key, with the passphrase given: a wrong passphrase.
+    Passphrase,
+    /// The primary key, with the passphrase from the token: a bad token.
+    Token,
+    /// A subkey, after the primary key opened: a broken key.
+    Subkey,
+}
+
+/// A secret part of a key, which rPGP unlocks the same way for the primary
+/// key and subkeys.
+trait LockedPart {
+    fn secret_params(&self) -> &SecretParams;
+    fn remove_password(&mut self, password: &Password) -> pgp::errors::Result<()>;
+}
+
+impl LockedPart for pgp::packet::SecretKey {
+    fn secret_params(&self) -> &SecretParams {
+        pgp::packet::SecretKey::secret_params(self)
+    }
+
+    fn remove_password(&mut self, password: &Password) -> pgp::errors::Result<()> {
+        pgp::packet::SecretKey::remove_password(self, password)
+    }
+}
+
+impl LockedPart for pgp::packet::SecretSubkey {
+    fn secret_params(&self) -> &SecretParams {
+        pgp::packet::SecretSubkey::secret_params(self)
+    }
+
+    fn remove_password(&mut self, password: &Password) -> pgp::errors::Result<()> {
+        pgp::packet::SecretSubkey::remove_password(self, password)
+    }
+}
+
+/// Removes the password from one secret part, and says what a failure
+/// means.
+///
+/// rPGP reports a passphrase that does not decrypt the material as
+/// "invalid input" (the SHA-1 checksum of S2K usage 254, which Proton's
+/// keys use), an AEAD error (S2K usage 253) or a checksum mismatch. The
+/// older usages (255 and a bare cipher) have no integrity check, so any
+/// failure there may be a wrong passphrase. An unsupported algorithm or
+/// S2K is never one; anything else is a key that could not be read.
+fn remove_password(
+    part: &mut impl LockedPart,
+    password: &Password,
+    meaning: SecretFailure,
+) -> Result<(), (KeyUnlockFailure, String)> {
+    let checked = match part.secret_params() {
+        SecretParams::Encrypted(encrypted) => matches!(
+            encrypted.string_to_key_params(),
+            S2kParams::Cfb { .. } | S2kParams::Aead { .. }
+        ),
+        SecretParams::Plain(_) => true,
+    };
+    let Err(error) = part.remove_password(password) else {
+        return Ok(());
+    };
+    let not_decrypted = matches!(
+        error,
+        pgp::errors::Error::InvalidInput { .. }
+            | pgp::errors::Error::Aead { .. }
+            | pgp::errors::Error::ChecksumMissmatch { .. }
+    );
+    let failure = if is_unsupported(&error) {
+        KeyUnlockFailure::Unsupported
+    } else if not_decrypted || !checked {
+        match meaning {
+            SecretFailure::Passphrase => KeyUnlockFailure::WrongPassphrase,
+            SecretFailure::Token => KeyUnlockFailure::Token,
+            SecretFailure::Subkey => KeyUnlockFailure::Malformed,
+        }
+    } else {
+        KeyUnlockFailure::Malformed
+    };
+    let detail = match meaning {
+        SecretFailure::Passphrase => error.to_string(),
+        SecretFailure::Token => format!("the token does not open the key: {error}"),
+        SecretFailure::Subkey => {
+            format!(
+                "a subkey does not open with the passphrase that opened its primary key: {error}"
+            )
+        }
+    };
+    Err((failure, detail))
+}
+
+/// Whether rPGP failed because it does not support something in the key.
+fn is_unsupported(error: &pgp::errors::Error) -> bool {
+    matches!(
+        error,
+        pgp::errors::Error::Unsupported { .. } | pgp::errors::Error::Unimplemented { .. }
+    )
+}
+
+/// The detail of one of this module's own errors, without the "Proton key
+/// error:" prefix its message has.
+fn detail(error: Error) -> String {
+    match error {
+        Error::Key(detail) => detail,
+        other => other.to_string(),
     }
 }
 
@@ -280,11 +553,14 @@ fn check_encryption(key: &SignedSecretKey, public: &impl EncryptionKey) -> Resul
     let mut rng = rand::rng();
     let mut builder = MessageBuilder::from_bytes("", PROBE.to_vec())
         .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
+    let check_failed = |error: Error| Error::Key(format!("key check failed: {}", detail(error)));
     builder
         .encrypt_to_key(&mut rng, public)
-        .map_err(key_error)?;
-    let encrypted = builder.to_vec(&mut rng).map_err(key_error)?;
-    let decrypted = decrypt_bytes(&encrypted, &[key])?;
+        .map_err(|error| check_failed(key_error(error)))?;
+    let encrypted = builder
+        .to_vec(&mut rng)
+        .map_err(|error| check_failed(key_error(error)))?;
+    let decrypted = decrypt_bytes(&encrypted, &[key]).map_err(check_failed)?;
     if decrypted.as_slice() == PROBE {
         Ok(())
     } else {
@@ -644,6 +920,178 @@ pub(crate) mod tests {
         assert!(check_key(&subkey_swapped).is_err());
     }
 
+    /// The fingerprint a key is named by in a [`KeyUnlockError`].
+    fn fingerprint_of(armored: &str) -> String {
+        let (key, _) = SignedSecretKey::from_string(armored).expect("parse");
+        format!("{:X}", key.primary_key.public_key().fingerprint())
+    }
+
+    /// #694: a passphrase that does not decrypt the secret material is the
+    /// one failure worded as a wrong password.
+    #[test]
+    fn a_wrong_passphrase_is_a_wrong_password() {
+        let failure = key("user", USER_KEY_PASSWORD)
+            .unlock(b"not the password", None)
+            .expect_err("wrong passphrase");
+        assert_eq!(failure.failure, KeyUnlockFailure::WrongPassphrase);
+        assert_eq!(
+            failure.fingerprint.as_deref(),
+            Some(fingerprint_of(USER_KEY_PASSWORD).as_str())
+        );
+
+        let error = Keys(vec![key("user", USER_KEY_PASSWORD)])
+            .unlock(b"not the password", None)
+            .expect_err("wrong passphrase");
+        assert!(matches!(error, Error::KeyPasswordWrong), "{error:?}");
+        assert_eq!(error.to_string(), "the Proton mailbox password is wrong");
+    }
+
+    /// A key whose encryption subkey carries another key's private
+    /// material, locked with `password`: its secret material opens, and
+    /// its self-signatures verify, but it fails the key check.
+    pub(crate) fn key_failing_its_check(password: &str) -> String {
+        let good = cert::fixtures::generate(true, 1, 0);
+        let other = cert::fixtures::generate(true, 1, 0);
+        let mut broken = good.clone();
+        broken.secret_subkeys[0].key = pgp::packet::SecretSubkey::new(
+            good.secret_subkeys[0].key.public_key().clone(),
+            other.secret_subkeys[0].key.secret_params().clone(),
+        )
+        .expect("packet");
+        armored(&cert::fixtures::locked(&broken, password))
+    }
+
+    /// #694: a key that opens with the password and then fails its check
+    /// (the rPGP RSA bug fixed in #692 failed here) is a key error naming
+    /// the key, never a wrong password.
+    #[test]
+    fn a_key_that_fails_its_check_is_not_a_wrong_password() {
+        let broken = key_failing_its_check("secret");
+        let failure = key("broken", &broken)
+            .unlock(b"secret", None)
+            .expect_err("check fails");
+        assert_eq!(failure.failure, KeyUnlockFailure::Check);
+        assert!(failure.detail.contains("key check failed"), "{failure}");
+
+        // Next to an old key locked with another password, the check
+        // failure decides: the password opened the broken key, so it is
+        // right, whichever key is primary.
+        for broken_is_primary in [true, false] {
+            let keys = Keys(vec![
+                Key {
+                    primary: !broken_is_primary,
+                    ..key("old", USER_KEY_PASSWORD)
+                },
+                Key {
+                    primary: broken_is_primary,
+                    ..key("broken", &broken)
+                },
+            ]);
+            let error = keys.unlock(b"secret", None).expect_err("nothing unlocks");
+            let Error::KeyUnlock(failure) = &error else {
+                panic!("expected a key error, got {error:?}");
+            };
+            assert_eq!(failure.failure, KeyUnlockFailure::Check);
+            assert_eq!(failure.key_id, "broken");
+            let text = error.to_string();
+            assert!(
+                text.starts_with(&format!(
+                    "Proton key {} could not be unlocked: it opened with the password, but failed \
+                     the check",
+                    fingerprint_of(&broken)
+                )),
+                "{text}"
+            );
+            assert!(text.contains("key check failed"), "{text}");
+            assert!(!text.contains("password is wrong"), "{text}");
+        }
+    }
+
+    /// #694: a key that cannot be read, or uses what Zmail does not
+    /// support, is a key error. One that cannot be read is named by its
+    /// Proton key ID, as it has no fingerprint.
+    #[test]
+    fn a_malformed_or_unsupported_key_is_not_a_wrong_password() {
+        let error = Keys(vec![key("garbled", "not a key")])
+            .unlock(b"password", None)
+            .expect_err("malformed");
+        let Error::KeyUnlock(failure) = &error else {
+            panic!("expected a key error, got {error:?}");
+        };
+        assert_eq!(failure.failure, KeyUnlockFailure::Malformed);
+        assert_eq!(failure.fingerprint, None);
+        assert!(
+            error.to_string().starts_with(
+                "Proton key with ID garbled could not be unlocked: Zmail could not read it ("
+            ),
+            "{error}"
+        );
+
+        // A primary key locked with a cipher rPGP does not implement.
+        let locked = cert::fixtures::locked(&cert::fixtures::generate(true, 1, 0), "secret");
+        let SecretParams::Encrypted(encrypted) = locked.primary_key.secret_params() else {
+            panic!("locked");
+        };
+        let S2kParams::Cfb { s2k, .. } = encrypted.string_to_key_params() else {
+            panic!("S2K usage 254");
+        };
+        let unknown_cipher = pgp::types::EncryptedSecretParams::new(
+            encrypted.data().to_vec().into(),
+            S2kParams::Cfb {
+                sym_alg: SymmetricKeyAlgorithm::Other(120),
+                s2k: s2k.clone(),
+                iv: Vec::new().into(),
+            },
+        );
+        let mut unsupported = locked.clone();
+        unsupported.primary_key = pgp::packet::SecretKey::new(
+            locked.primary_key.public_key().clone(),
+            SecretParams::Encrypted(unknown_cipher),
+        )
+        .expect("packet");
+        let error = Keys(vec![key("unsupported", &armored(&unsupported))])
+            .unlock(b"secret", None)
+            .expect_err("unsupported");
+        let Error::KeyUnlock(failure) = &error else {
+            panic!("expected a key error, got {error:?}");
+        };
+        assert_eq!(failure.failure, KeyUnlockFailure::Unsupported, "{error}");
+        assert!(error.to_string().contains("does not support"), "{error}");
+        assert!(!error.to_string().contains("password is wrong"), "{error}");
+    }
+
+    /// #694: an address key whose token does not decrypt with the user
+    /// keys is a token error, not a wrong password.
+    #[test]
+    fn a_token_that_does_not_decrypt_is_not_a_wrong_password() {
+        let other_user = Keys(vec![key(USER_KEY_ID, USER_KEY_SALTED)])
+            .unlock(salted_password().as_bytes(), None)
+            .expect("other user key");
+        let error = Keys(vec![address_key()])
+            .unlock(b"password", Some(&other_user))
+            .expect_err("token does not decrypt");
+        let Error::KeyUnlock(failure) = &error else {
+            panic!("expected a key error, got {error:?}");
+        };
+        assert_eq!(failure.failure, KeyUnlockFailure::Token);
+        assert_eq!(
+            failure.fingerprint.as_deref(),
+            Some(fingerprint_of(ADDRESS_KEY).as_str())
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("its key token did not decrypt or verify with the user keys"),
+            "{error}"
+        );
+
+        // Without the user keys there is nothing to decrypt it with.
+        let failure = address_key()
+            .unlock(b"password", None)
+            .expect_err("no user keys");
+        assert_eq!(failure.failure, KeyUnlockFailure::Token);
+    }
+
     fn armored(key: &SignedSecretKey) -> String {
         key.to_armored_string(pgp::composed::ArmorOptions::default())
             .expect("armor")
@@ -658,6 +1106,7 @@ pub(crate) mod tests {
         let unprotected = key("made-up", &armored(&made_up));
         for passphrase in [&b""[..], b"password", salted_password().as_bytes()] {
             let error = unprotected.unlock(passphrase, None).expect_err("refused");
+            assert_eq!(error.failure, KeyUnlockFailure::NotLocked);
             assert!(error.to_string().contains("key is not locked"), "{error}");
         }
         assert!(Keys(vec![unprotected.clone()]).unlock(b"", None).is_err());

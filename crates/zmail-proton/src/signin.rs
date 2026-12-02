@@ -348,6 +348,80 @@ mod tests {
         }
     }
 
+    const USER_KEY_ID: &str =
+        "aTdvCsWuv2V_YQQ5nLKsWPkHWMrlHfUxL9aTWakz6blhwI0q_j4MKnxO29xMQ4slCRvo3lFLE8ljb3kvMP2PQQ==";
+
+    /// A sign-in waiting for the mailbox password, against a server whose
+    /// user has one key, `private_key`, salted for "password".
+    async fn at_the_mailbox_password(
+        private_key: &'static str,
+    ) -> (zmail_proton_api::mock::MockServer, ProtonSignIn) {
+        use zmail_proton_api::mock::{MockServer, Reply};
+
+        let server = MockServer::start(move |request, _| match request.path.as_str() {
+            "/core/v4/users" => Reply::json(
+                200,
+                serde_json::json!({"Code": 1000, "User": {"ID": "user-1", "Name": "zmail", "Keys": [
+                    {"ID": USER_KEY_ID, "PrivateKey": private_key, "Primary": 1, "Active": 1, "Flags": 3},
+                ]}}),
+            ),
+            "/core/v4/keys/salts" => Reply::json(
+                200,
+                serde_json::json!({"Code": 1000, "KeySalts": [
+                    {"ID": USER_KEY_ID, "KeySalt": "6bIzN4A8bOwmsiEuCPj74g=="},
+                ]}),
+            ),
+            _ => Reply::json(200, serde_json::json!({"Code": 1000})),
+        })
+        .await;
+        let manager =
+            Manager::new(zmail_proton_api::mock::config(&server.url, None)).expect("manager");
+        let client = manager.new_client("uid", "access", "refresh");
+        let sign_in = ProtonSignIn::new(manager, "zmail", "login password");
+        {
+            let mut state = sign_in.state.lock().await;
+            state.client = Some(client);
+            state.password_mode = PasswordMode::Two;
+        }
+        (server, sign_in)
+    }
+
+    /// #694: a mailbox password that does not decrypt the user key is a
+    /// wrong password, which can be tried again.
+    #[tokio::test]
+    async fn a_wrong_mailbox_password_can_be_tried_again() {
+        let (_server, sign_in) = at_the_mailbox_password(include_str!(
+            "../../zmail-proton-api/src/testdata/keys/user-key-salted.asc"
+        ))
+        .await;
+        let error = sign_in
+            .submit_mailbox_password("not the password")
+            .await
+            .expect_err("wrong password");
+        assert_eq!(format!("{error:#}"), "that mailbox password is wrong");
+        assert!(sign_in.state.lock().await.client.is_some());
+    }
+
+    /// #694: a user key that does not unlock for another reason is a key
+    /// error naming the key, and ends the sign-in, as any other failure.
+    #[tokio::test]
+    async fn a_key_error_is_not_called_a_wrong_mailbox_password() {
+        let (_server, sign_in) = at_the_mailbox_password("not a key").await;
+        let error = sign_in
+            .submit_mailbox_password("password")
+            .await
+            .expect_err("key error");
+        let text = format!("{error:#}");
+        assert!(
+            text.starts_with(&format!(
+                "Proton key with ID {USER_KEY_ID} could not be unlocked: Zmail could not read it ("
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("password is wrong"), "{text}");
+        assert!(sign_in.state.lock().await.client.is_none());
+    }
+
     /// A session the keychain will not keep is given up whole: what was
     /// written is removed, and the sign-in drops its client (which is
     /// signed out on Proton's side first; that call needs the harness).

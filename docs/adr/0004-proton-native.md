@@ -367,6 +367,25 @@ Zmail is stricter than gopenpgp in one case: gopenpgp accepts a key with
 some parts locked and some not, Zmail refuses it. Proton's clients lock
 every part of a key.
 
+**Why a key did not unlock (December 2, 2026).** Bridge reports every
+key unlock failure as a wrong mailbox password, and Zmail did the same,
+which hid an rPGP RSA bug (#692): about 1 in 256 decryptions failed the
+key check, and the user would have been told their password was wrong.
+Zmail now tells a wrong password apart from a broken key (#694). Only a
+password that does not decrypt the key's secret material (rPGP's SHA-1
+or AEAD check on it fails) is "the Proton mailbox password is wrong".
+Every other failure is a key error that names the key by its fingerprint
+(or its Proton key ID when it cannot be read) and says why: it could not
+be read, it uses something Zmail does not support, it is not
+password-protected, its token did not decrypt or verify, or it opened
+and then failed the key check. The detail after the reason is rPGP's or
+the check's own message, never the password or key material. When
+several keys fail, a key that opened with the password proves the
+password right, and otherwise the primary key's failure decides, since
+an old key may still be locked with an old password. Once the user keys
+have opened, an address key that does not unlock is always a key error,
+and a send from that address says which key and why.
+
 **SRP password hash versions, as Bridge (November 11, 2026).** Bridge
 signs in through go-proton-api's `NewClientWithLoginWithHVToken`, which
 passes the `Version` from `/auth/v4/info` straight to go-srp's `NewAuth`.

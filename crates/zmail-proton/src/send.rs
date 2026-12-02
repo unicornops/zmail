@@ -65,6 +65,8 @@
 // verified contact card pins and whether it requires encryption, through
 // the caller's `RecipientKeys`, and keeps a later send to those pins when
 // the card is gone or pins nothing (`send_prefs.rs`, ADR 0004).
+// Modified by UnicornOps on 2026-12-02: a send from an address whose keys
+// did not unlock says why, naming the key (#694).
 
 //! Sending a message through Proton: Bridge's SMTP service.
 
@@ -213,10 +215,15 @@ async fn send(
         .context("failed to get mail settings")?;
 
     let keys = session.unlocked_keys().await?;
-    let addr_kr = keys
-        .addresses
-        .get(&from_addr.id)
-        .with_context(|| format!("the keys of {} are not unlocked", from_addr.email))?;
+    let addr_kr = keys.addresses.get(&from_addr.id).with_context(|| {
+        match keys.address_failures.get(&from_addr.id) {
+            Some(failure) => format!(
+                "the keys of {} are not unlocked: {failure}",
+                from_addr.email
+            ),
+            None => format!("the keys of {} are not unlocked", from_addr.email),
+        }
+    })?;
     // Use the first key for encrypting the message.
     let addr_key = addr_kr
         .first()

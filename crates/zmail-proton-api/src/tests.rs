@@ -860,6 +860,52 @@ async fn salts_the_key_password_and_lists_addresses() {
     assert!(!addresses[0].is_byoe());
 }
 
+/// #694: sign-in's key password check reports a user key that opens and
+/// then fails its check as a key error, not as a wrong mailbox password.
+#[tokio::test]
+async fn salted_key_pass_tells_a_key_error_from_a_wrong_password() {
+    use crate::keyring::tests::{
+        USER_KEY_ID, USER_KEY_SALT, key_failing_its_check, salted_password,
+    };
+
+    let broken = key_failing_its_check(&salted_password().to_secret_string());
+    let server = MockServer::start(move |request, _| match request.path.as_str() {
+        "/core/v4/users" => Reply::json(
+            200,
+            serde_json::json!({"Code": 1000, "User": {"ID": "user-1", "Name": "zmail", "Keys": [
+                {"ID": USER_KEY_ID, "PrivateKey": broken, "Primary": 1, "Active": 1, "Flags": 3},
+            ]}}),
+        ),
+        _ => Reply::json(
+            200,
+            serde_json::json!({"Code": 1000, "KeySalts": [
+                {"ID": USER_KEY_ID, "KeySalt": USER_KEY_SALT},
+            ]}),
+        ),
+    })
+    .await;
+    let manager = Manager::new(test_config(&server.url, None)).expect("manager");
+    let client = manager.new_client("uid", "access", "refresh");
+    let user = client.get_user().await.expect("user");
+
+    let error = client
+        .salted_key_pass(&user, "password")
+        .await
+        .expect_err("the key fails its check");
+    let Error::KeyUnlock(failure) = &error else {
+        panic!("expected a key error, got {error:?}");
+    };
+    assert_eq!(failure.failure, crate::KeyUnlockFailure::Check);
+    assert!(!error.to_string().contains("password is wrong"), "{error}");
+
+    // A wrong password still reads as one.
+    let error = client
+        .salted_key_pass(&user, "not the password")
+        .await
+        .expect_err("wrong key password");
+    assert!(matches!(error, Error::KeyPasswordWrong), "{error:?}");
+}
+
 #[tokio::test]
 async fn label_actions_accept_an_empty_body() {
     // go-proton-api's fake server answers label actions with no body;

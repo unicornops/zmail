@@ -204,9 +204,17 @@ pub enum Error {
     /// The account has no salt for the key (`SaltForKey`).
     #[error("no key salt found for key {0}")]
     NoSaltForKey(String),
-    /// The key password did not unlock the user keys.
+    /// The key password did not unlock the user keys: it does not decrypt
+    /// their secret material. Other reasons a key does not unlock are
+    /// [`Error::KeyUnlock`].
     #[error("the Proton mailbox password is wrong")]
     KeyPasswordWrong,
+    /// A key did not unlock for a reason other than a wrong password: it
+    /// could not be read, uses something Zmail does not support, is not
+    /// password-protected, its token did not decrypt or verify, or it
+    /// opened and then failed its check (#694).
+    #[error(transparent)]
+    KeyUnlock(crate::keyring::KeyUnlockError),
     /// The account uses two-password mode and needs its mailbox password.
     #[error("this Proton account needs its mailbox password")]
     MailboxPasswordRequired,
