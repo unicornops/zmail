@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.63.0](https://github.com/unicornops/zmail/compare/v0.62.2...v0.63.0) (2026-12-02)
+
+
+### Features
+
+* **accounts:** edit custom OAuth servers, ask about DNS servers in the form ([#669](https://github.com/unicornops/zmail/issues/669)) ([60709ea](https://github.com/unicornops/zmail/commit/60709ea5008da09d351f7018cd8f963ce5e3ea4c))
+
 ## [0.62.2](https://github.com/unicornops/zmail/compare/v0.62.1...v0.62.2) (2026-12-01)
 
 
