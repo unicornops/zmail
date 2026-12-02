@@ -1411,7 +1411,129 @@ changed mail).
   row of the new table, about 13 s at a million), then only after a
   change to the account's addresses, a send that stopped without being
   sent, or a move to another server. The failed send is the one a user
-  can meet without changing settings; it is not changed here.
+  can meet without changing settings; it is not changed here (see the
+  next section).
 - **Disk**: one row per address, time and name, so about one per
   message row the history counts (some 2 million at a million
   messages), each the address, the time, the name and a count.
+
+## A send that stops without being sent (2026-12-02, #629)
+
+The last address history rebuild a user could meet without changing
+settings: a send that stopped without being sent (it failed, was put
+back for a retry, or was interrupted) marked the history stale, and the
+next sync write rebuilt it from every message of the account, about
+10 s at a million messages, holding the write lock that window changes
+wait for on the UI thread.
+
+### Why the history was marked stale
+
+A mirrored message with the Message-ID of a draft this device is
+sending or has sent counts nothing in the history (#205): the outbox
+counts the send itself once it is made, and the Sent copy that syncs
+back is the same message. While a draft is sending, a copy can already
+have synced (a JMAP server keeps it in Sent before submitting, or an
+earlier attempt reached the server). When the send stops without being
+sent, that copy counts again, so the history had to add it back, and it
+had no way to find it short of reading every message: `messages` has no
+index on `message_id_header`, and that column sits after the bodies in
+each row. The retry that starts sending again had the opposite problem
+and did nothing, so a copy that synced between attempts stayed counted
+while the rebuild would leave it out (the property test below finds
+that drift as soon as it has an outbox).
+
+### What changed
+
+- Migration **0051** adds `draft_copies`: each message row whose
+  Message-ID is that of a draft not yet sent, kept as the row is written
+  (a trigger on `messages`, which finds the draft through a new index on
+  `drafts(message_id_header)`; syncs never write `drafts`) and as its
+  headers are read again. A row goes with its message (foreign key) or
+  its draft, and a draft's rows go once it is sent, as its copies never
+  count again. The table is empty unless a send is in flight or stopped.
+- The outbox reads its draft before changing its state and follows the
+  change after (`DraftSend`): stopping adds the copies' uses back,
+  through `follow_local_changes` as the window's changes do, and a retry
+  starting takes them away. Junk copies count for nothing either way.
+  The cost follows the draft's copies, not the mirror.
+- A draft that already had a Message-ID and was not sent at the upgrade
+  has no copies kept, so for it the old behaviour stays: a change marks
+  the history stale. The migration reads only `drafts`.
+- The sync writes each message row with a statement prepared once per
+  connection, not once per message. That one used to compile the
+  `messages` triggers for every row; with the new trigger it would have
+  cost a stretch of 1,024 messages about 12 to 25 ms more. Now the
+  stretch is about 20 ms cheaper than before.
+
+### Tests
+
+- `merge::incremental_tests::a_send_that_stops_costs_the_same_in_a_small_and_a_large_mirror`
+  counts SQLite VM steps in Proton-shaped mirrors of 2,048 and 32,768
+  messages, with a send whose Sent copy synced while it was sending: the
+  send failing, and its retry starting, each with the stretch written
+  after it. The larger may take at most a quarter more: 1,105,181
+  against 1,102,138 steps for the failure, 1,098,215 against 1,102,652
+  for the retry. Rebuilding instead, as before, takes 1.7 to 2.0 million
+  steps in the smaller mirror and 9.3 to 9.7 million in the larger, and
+  the test checks that too.
+- `any_sequence_of_writes_matches_counting_and_rebuilding_every_time`
+  now has an outbox: drafts are queued and claimed, fail, are retried
+  later, interrupted and put back, resumed and sent, while their copies
+  reach the server and are moved, deleted and listed again like any
+  other mail. After every step the history matches a store that
+  rebuilds after every write, and no step rebuilds. Across the seeds 33
+  sends stop or start again with a copy in the mirror. Leaving out the
+  retry's adjustment, or marking the history stale as before, fails it.
+- `address_history` tests: the copy of a failed send counts at once and
+  its retry takes it away again without a rebuild; a send put back or
+  interrupted counts its copy, and a copy in Spam counts for nothing; a
+  draft from before the upgrade still marks the history stale; and
+  `draft_copies` follows inserts, a changed Message-ID, removal and the
+  send being made, with the draft lookup going through the index.
+
+### Numbers
+
+`cargo bench -p zmail-store --bench backfill` with
+`ZMAIL_BACKFILL_SIZES=10000,100000,1000000`, release, AMD Ryzen 5 3600,
+Rust 1.98.1, the same bench (with this change's new rows) on `main`
+(2603e7ee) and on this branch, one after the other. Load average 4.2
+falling to 2.0 for the run on `main`, 2.0 to 2.2 for the branch (other
+work on the machine). Times in ms; for the outbox's changes, the change
+itself, then the whole of the stretch written after it, with its address
+history phase:
+
+| Mirror | Write | before | after |
+|---|---|---|---|
+| 10,000 | a send that stopped without being sent, its copy synced: the change / its next stretch | 0.25 / 361 (history 155) | 0.48 / 192 (history 13) |
+| 100,000 | the same | 0.25 / 1,176 (history 900) | 0.72 / 256 (history 18) |
+| 1,000,000 | the same | 0.25 / 10,214 (history 9,934) | 0.60 / 272 (history 39) |
+| 1,000,000 | the same send retried and claimed again: the change / its next stretch | 2.6 / 800 | 3.3 / 261 |
+| 10,000 | `merge_account_snapshot`, a stretch of 1,024 new messages | 206 (compare and write 95) | 186 (74) |
+| 100,000 | the same | 278 (96) | 258 (78) |
+| 1,000,000 | the same | 360 (106) | 345 (85) |
+| 1,000,000 | `apply_mail_delta`, 1,024 messages new to the mirror | 319 (103) | 291 (77) |
+| 1,000,000 | `apply_mail_delta`, 1,024 messages held, unchanged | 206 | 207 |
+| 1,000,000 | a stretch after an address is added (still rebuilds) | 10,387 | 10,595 |
+
+The write after a failed send held the lock for about 10 s at a million
+messages and now holds it for what any stretch does; the failure itself
+takes under a millisecond. The retry's stretch on `main` (800 ms) was
+one slow sample; the retry did no history work there.
+
+### What it costs
+
+- **Every message a sync writes runs the trigger**: a lookup of its
+  Message-ID in the new `drafts` index, which holds one entry per draft
+  ever sent from this device and is nearly always a miss. Measured with
+  the statement prepared once, it adds 1 to 2 ms to a stretch of 1,024
+  messages (about 2,300 message rows), which the statement no longer
+  being prepared for every row more than pays for.
+- **A send that stops or starts again** reads its copies through
+  `draft_copies` and adjusts their addresses: under 4 ms here.
+- **Disk**: the `drafts` index, about one entry of a Message-ID per
+  message sent from this device; `draft_copies` holds rows only while a
+  send has not been made. No index on `messages`: one on
+  `message_id_header` would have been another entry for every message
+  row a sync writes, and building it at the upgrade would read every
+  message's bodies.
+

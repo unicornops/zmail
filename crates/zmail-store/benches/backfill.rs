@@ -20,7 +20,8 @@
 //! back out, each followed by the next stretch, a delta of one message
 //! deleted on the server, and an address added to the account, after which
 //! the next stretch still rebuilds the history (as the first sync after
-//! an upgrade does). The tables are Markdown, for
+//! an upgrade does). Last, a send that stops without being sent after its
+//! Sent copy synced, and its retry. The tables are Markdown, for
 //! `docs/performance.md`. Not part of CI: the scaling guard that is lives
 //! in the store's tests (`merge::incremental_tests`).
 
@@ -242,6 +243,7 @@ fn main() {
         bookkeeping.push((label.clone(), started.elapsed()));
 
         held = measure_removals(&store, account_id, held, &label, &mut removals);
+        held = measure_failed_send(&store, account_id, held, &label, &mut removals);
 
         if held <= FULL_SNAPSHOT_LIMIT + 5 * PROTON_STRETCH_MESSAGES {
             let snapshot = proton_mirror_stretch(OWN_ADDRESS, 0..held + 1);
@@ -388,5 +390,128 @@ fn measure_removals(
             next_profile,
         });
     }
+    held
+}
+
+/// Times a send that stops without being sent after its Sent copy has
+/// synced, and its retry, each with the stretch written after it, and
+/// returns the positions now held. While the draft was sending its copy
+/// counted nothing; once it has stopped, the copy counts as any other
+/// mail, and the retry takes it away again (#629).
+fn measure_failed_send(
+    store: &LocalStore,
+    account_id: i64,
+    mut held: usize,
+    label: &str,
+    removals: &mut Vec<Removal>,
+) -> usize {
+    let identity_id = store.list_identities(account_id).expect("identities")[0].id;
+    let draft_id = store
+        .create_draft(&zmail_core::NewDraft {
+            account_id,
+            identity_id,
+            to: vec![format!("Dana Scully <dana-{held}@example.gov>")],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "Files".to_owned(),
+            body: "Attached.".to_owned(),
+            threading: Default::default(),
+        })
+        .expect("the draft is created");
+    store.queue_draft(draft_id).expect("the draft is queued");
+    let job = store
+        .claim_due_outbox_job(Some(account_id))
+        .expect("the claim works")
+        .expect("the job is due");
+    let mut copy = zmail_core::MessageSnapshot {
+        remote_id: format!("sent-copy-{held}"),
+        identity_email: OWN_ADDRESS.to_owned(),
+        sender: format!("Private Desk <{OWN_ADDRESS}>"),
+        reply_to: None,
+        recipients: format!("Dana Scully <dana-{held}@example.gov>"),
+        subject: "Files".to_owned(),
+        body_preview: String::new(),
+        body_text: None,
+        sanitized_html: None,
+        raw_html: None,
+        has_remote_content: false,
+        is_read: true,
+        is_flagged: false,
+        received_at: "2026-11-30T09:00:00+00:00".to_owned(),
+        attachments: Vec::new(),
+        headers: Default::default(),
+    };
+    copy.headers.captured = true;
+    copy.headers.message_id = job.message.message_id.clone();
+    let sent = zmail_core::MailboxSnapshot {
+        name: "Sent".to_owned(),
+        role: Some("sent".to_owned()),
+        threads: vec![zmail_core::ThreadSnapshot {
+            remote_thread_id: format!("sent-copy-{held}"),
+            subject: copy.subject.clone(),
+            participants: copy.sender.clone(),
+            preview: String::new(),
+            is_flagged: false,
+            has_attachments: false,
+            unread_count: 0,
+            latest_message_at: copy.received_at.clone(),
+            messages: vec![copy],
+        }],
+        ..zmail_core::MailboxSnapshot::default()
+    };
+    store
+        .merge_account_snapshot(
+            account_id,
+            &zmail_core::AccountSyncSnapshot {
+                checkpoint: "checkpoint".to_owned(),
+                detail: "detail".to_owned(),
+                identities: None,
+                mailboxes: vec![sent],
+            },
+        )
+        .expect("the copy syncs");
+
+    let changes: [(&'static str, Change<'_>); 2] = [
+        (
+            "a send that stopped without being sent, its copy synced",
+            Box::new(move || {
+                store
+                    .record_outbox_failure(job.job_id, "refused")
+                    .expect("the failure is recorded");
+            }),
+        ),
+        (
+            "the same send retried and claimed again",
+            Box::new(move || {
+                store.retry_outbox_job(job.job_id).expect("the retry works");
+                store
+                    .claim_due_outbox_job(Some(account_id))
+                    .expect("the claim works")
+                    .expect("the job is due");
+            }),
+        ),
+    ];
+    for (change, run) in changes {
+        let started = Instant::now();
+        run();
+        let wall = started.elapsed();
+        let stretch = proton_mirror_stretch(OWN_ADDRESS, held..held + PROTON_STRETCH_MESSAGES);
+        let started = Instant::now();
+        let (result, next_profile) =
+            profile_merge(|| store.merge_account_snapshot(account_id, &stretch));
+        let next = started.elapsed();
+        result.expect("the stretch should merge");
+        held += PROTON_STRETCH_MESSAGES;
+        removals.push(Removal {
+            label: label.to_owned(),
+            change,
+            wall,
+            next,
+            next_profile,
+        });
+    }
+    store
+        .record_outbox_sent(job.job_id)
+        .expect("the send is recorded");
     held
 }

@@ -37,19 +37,19 @@
 //!
 //!   What still rebuilds is a change to the account's own addresses,
 //!   which decide what counts as sent (triggers, see
-//!   [`ADDRESS_HISTORY_INCREMENTAL_SCHEMA`]), and a send that stops
-//!   without being sent (below): each marks the account's history stale,
-//!   and the next sync that changes mail rebuilds it. So does a write
-//!   that would take away a use the history never counted, which can
-//!   only mean the history had drifted from the mirror.
+//!   [`ADDRESS_HISTORY_INCREMENTAL_SCHEMA`]): it marks the account's
+//!   history stale, and the next sync that changes mail rebuilds it. So
+//!   does a write that would take away a use the history never counted,
+//!   which can only mean the history had drifted from the mirror.
 //! - **Outbox counts** go up by one for every recipient of each message
 //!   delivered from this device ([`record_outbox_recipients`]), so a
 //!   recipient is suggested at once, before the sent copy syncs back.
 //!   That copy is the same message, so the mirror counts leave it out: a
 //!   mirrored message with the Message-ID of a draft this device is
 //!   sending or has sent ([`SENT_FROM_HERE`]) counts nothing (#205). A
-//!   draft that stops sending without being sent marks the history stale,
-//!   since its copy, if one synced, counts again.
+//!   draft that stops sending without being sent adds its copies that
+//!   synced back to the mirror counts, and its retry takes them away
+//!   again ([`DraftSend`]).
 //!
 //! [`LocalStore::address_suggestions`] ranks matching addresses across
 //! every account with Firefox-style frecency: sent mail weighs more than
@@ -198,6 +198,62 @@ DROP TRIGGER IF EXISTS address_history_stale_thread_move;
 
 INSERT OR REPLACE INTO app_settings(key, value)
 SELECT 'address_history_stale:' || id, '1' FROM accounts;
+"#;
+
+/// Lets a send that stops without being sent, and its retry, adjust the
+/// history instead of rebuilding it (#629).
+///
+/// A mirrored message with the Message-ID of a draft this device is
+/// sending counts nothing ([`SENT_FROM_HERE`]); once the draft stops
+/// without being sent it counts again, and a retry stops it counting.
+/// Finding those copies by their Message-ID would read every message of
+/// the account (`message_id_header` has no index, and one would cost
+/// every message a sync writes), so `draft_copies` keeps them as they are
+/// written: each message row whose Message-ID is that of a draft not yet
+/// sent, found through a new index on `drafts`, which syncs never write.
+/// A row goes with its message or its draft, and a draft's rows go once
+/// it is sent, when its copies never count again.
+///
+/// `copies_tracked` is unset for a draft that already had a Message-ID
+/// and was not sent when this table was made, since its copies were not
+/// kept: its send stopping, or a retry, still marks the history stale.
+pub(crate) const ADDRESS_HISTORY_DRAFT_COPIES_SCHEMA: &str = r#"
+ALTER TABLE drafts ADD COLUMN copies_tracked INTEGER NOT NULL DEFAULT 1;
+UPDATE drafts SET copies_tracked = 0
+WHERE message_id_header IS NOT NULL AND state <> 'sent';
+
+CREATE INDEX IF NOT EXISTS idx_drafts_message_id ON drafts(message_id_header);
+
+CREATE TABLE IF NOT EXISTS draft_copies (
+    message_id INTEGER NOT NULL,
+    draft_id INTEGER NOT NULL,
+    PRIMARY KEY (message_id, draft_id),
+    FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE CASCADE,
+    FOREIGN KEY(draft_id) REFERENCES drafts(id) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_draft_copies_draft ON draft_copies(draft_id);
+
+CREATE TRIGGER IF NOT EXISTS draft_copies_message_insert AFTER INSERT ON messages
+WHEN new.message_id_header IS NOT NULL
+BEGIN
+    INSERT OR IGNORE INTO draft_copies(message_id, draft_id)
+    SELECT new.id, id FROM drafts
+    WHERE message_id_header = new.message_id_header AND state <> 'sent';
+END;
+CREATE TRIGGER IF NOT EXISTS draft_copies_message_update
+AFTER UPDATE OF message_id_header ON messages
+WHEN old.message_id_header IS NOT new.message_id_header
+BEGIN
+    DELETE FROM draft_copies WHERE message_id = old.id;
+    INSERT OR IGNORE INTO draft_copies(message_id, draft_id)
+    SELECT new.id, id FROM drafts
+    WHERE message_id_header = new.message_id_header AND state <> 'sent';
+END;
+CREATE TRIGGER IF NOT EXISTS draft_copies_draft_sent AFTER UPDATE OF state ON drafts
+WHEN new.state = 'sent'
+BEGIN
+    DELETE FROM draft_copies WHERE draft_id = new.id;
+END;
 "#;
 
 /// The `app_settings` key that marks an account's history stale.
@@ -851,12 +907,14 @@ pub(crate) fn apply_mirror_changes(
     Ok(())
 }
 
-/// Brings an account's mirror counts up to date after the user's change
-/// (a conversation deleted for good, moved into or out of junk), which
-/// runs on the window's thread: it adjusts the addresses of the rows the
-/// change added or took away, and never rebuilds. A history already stale
-/// is left for the next sync that changes mail to rebuild, and so is one
-/// that turns out not to have counted a row taken away.
+/// Brings an account's mirror counts up to date after a change that is
+/// not a sync's: the user's (a conversation deleted for good, moved into
+/// or out of junk), which runs on the window's thread, or the outbox's (a
+/// send that stopped or started again, [`DraftSend`]). It adjusts the
+/// addresses of the rows the change added or took away, and never
+/// rebuilds. A history already stale is left for the next sync that
+/// changes mail to rebuild, and so is one that turns out not to have
+/// counted a row taken away.
 pub(crate) fn follow_local_changes(
     transaction: &Transaction<'_>,
     account_id: i64,
@@ -1077,16 +1135,118 @@ fn adjust(transaction: &Transaction<'_>, account_id: i64, changes: &MirrorChange
     Ok(true)
 }
 
-/// Draft `draft_id` stopped sending without being sent (it failed, or
-/// went back to the queue): a copy of it that synced meanwhile was left
-/// out of the mirror counts, and counts again, so the history is marked
-/// stale.
-pub(crate) fn draft_left_sending(conn: &Connection, draft_id: i64) -> Result<()> {
-    let account_id: i64 = conn
-        .prepare_cached("SELECT account_id FROM drafts WHERE id = ?1")?
-        .query_row(params![draft_id], |row| row.get(0))
-        .context("failed to load the draft's account")?;
-    mark_stale(conn, account_id)
+/// A draft's place in what the history leaves out, read before a write
+/// changes its state, so [`DraftSend::after`] can follow the change.
+///
+/// While a draft is sending its mirrored copies count nothing
+/// ([`SENT_FROM_HERE`]); the outbox counts the send once it is made. When
+/// the send stops without being sent (it failed, or went back to the
+/// queue) a copy that synced meanwhile counts again, and when a retry
+/// starts sending, a copy that synced since stops counting. Each adjusts
+/// the history by the draft's copies (`draft_copies`), so the cost
+/// follows the copies and not the mirror.
+pub(crate) struct DraftSend {
+    draft_id: i64,
+    account_id: i64,
+    message_id: Option<String>,
+    state: String,
+    copies_tracked: bool,
+}
+
+impl DraftSend {
+    /// Reads draft `draft_id` before its state changes.
+    pub(crate) fn before(conn: &Connection, draft_id: i64) -> Result<Self> {
+        conn.prepare_cached(
+            "SELECT account_id, message_id_header, state, copies_tracked FROM drafts WHERE id = ?1",
+        )?
+        .query_row(params![draft_id], |row| {
+            Ok(Self {
+                draft_id,
+                account_id: row.get(0)?,
+                message_id: row.get(1)?,
+                state: row.get(2)?,
+                copies_tracked: row.get(3)?,
+            })
+        })
+        .context("failed to load the draft's send")
+    }
+
+    /// Follows the draft's change of state: when it started or stopped
+    /// sending, its copies stop or start counting. A draft whose copies
+    /// were not kept marks the history stale instead, as every such change
+    /// did before.
+    pub(crate) fn after(self, transaction: &Transaction<'_>) -> Result<()> {
+        let Some(message_id) = &self.message_id else {
+            // A draft is given its Message-ID as it first starts sending,
+            // so nothing synced can carry it yet.
+            return Ok(());
+        };
+        let state: String = transaction
+            .prepare_cached("SELECT state FROM drafts WHERE id = ?1")?
+            .query_row(params![self.draft_id], |row| row.get(0))
+            .context("failed to load the draft's state")?;
+        let left_out = |state: &str| matches!(state, "sending" | "sent");
+        let (was, now) = (left_out(&self.state), left_out(&state));
+        if was == now {
+            return Ok(());
+        }
+        // A sent draft's copies are not kept, as they never count again.
+        if !self.copies_tracked || self.state == "sent" {
+            transaction.execute(
+                "UPDATE drafts SET copies_tracked = 0 WHERE id = ?1",
+                params![self.draft_id],
+            )?;
+            return mark_stale(transaction, self.account_id);
+        }
+        let copies = counted_copies(transaction, self.draft_id, self.account_id)?;
+        let mut changes = MirrorChanges::default();
+        if now {
+            // The copies counted unless another of the account's drafts
+            // was sending the same message. They are taken away without
+            // their Message-ID, which now marks them sent from here.
+            let held_elsewhere: bool = transaction
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM drafts WHERE message_id_header = ?2 \
+                     AND account_id = ?1 AND id <> ?3 AND state IN ('sending', 'sent'))",
+                )?
+                .query_row(params![self.account_id, message_id, self.draft_id], |row| {
+                    row.get(0)
+                })?;
+            if !held_elsewhere {
+                changes.removed(
+                    false,
+                    copies.into_iter().map(|copy| AddressUse {
+                        message_id: None,
+                        ..copy
+                    }),
+                );
+            }
+        } else {
+            // Each copy counts now, unless another draft still sends it.
+            changes.restored(copies);
+        }
+        follow_local_changes(transaction, self.account_id, changes)
+    }
+}
+
+/// The address headers of draft `draft_id`'s copies in its account's
+/// mail that the history counts (not junk).
+fn counted_copies(conn: &Connection, draft_id: i64, account_id: i64) -> Result<Vec<AddressUse>> {
+    conn.prepare_cached(
+        r#"
+        SELECT messages.sender, messages.recipients, messages.received_at,
+               messages.message_id_header
+        FROM draft_copies
+        JOIN messages ON messages.id = draft_copies.message_id
+        JOIN threads ON threads.id = messages.thread_id
+        JOIN mailboxes ON mailboxes.id = threads.mailbox_id
+        WHERE draft_copies.draft_id = ?1 AND mailboxes.account_id = ?2
+          AND lower(COALESCE(mailboxes.role, '')) NOT IN ('junk', 'spam')
+        "#,
+    )?
+    .query_map(params![draft_id, account_id], AddressUse::from_row)?
+    .collect::<rusqlite::Result<Vec<_>>>()
+    .context("failed to load a draft's copies")
 }
 
 /// Counts one message delivered from this device to each of `recipients`
@@ -1857,6 +2017,25 @@ mod tests {
         assert_eq!(sends_to_dana(&store), 1, "and still once after a rebuild");
     }
 
+    /// The account's one outbox job that is sending.
+    fn sending_job(store: &LocalStore) -> i64 {
+        store
+            .connection()
+            .expect("connection opens")
+            .query_row(
+                "SELECT id FROM outbox_jobs WHERE state = 'sending'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("a job is sending")
+    }
+
+    /// Whether the history of `account_id` is marked for a rebuild.
+    fn stale(store: &LocalStore, account_id: i64) -> bool {
+        super::is_stale(&store.connection().expect("connection opens"), account_id)
+            .expect("staleness reads")
+    }
+
     #[test]
     fn the_copy_of_a_send_that_failed_counts_as_mail() {
         let (store, account_id, me) = store_with_mail();
@@ -1872,43 +2051,217 @@ mod tests {
                 )]),
             )
             .expect("the merge applies");
-        let job_id: i64 = store
-            .connection()
-            .expect("connection opens")
-            .query_row(
-                "SELECT id FROM outbox_jobs WHERE state = 'sending'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("a job is sending");
+        assert_eq!(sends_to_dana(&store), 0, "not counted while sending");
+        let job_id = sending_job(&store);
+        let rebuilds = super::REBUILDS.with(std::cell::Cell::get);
         store
             .record_outbox_failure(job_id, "refused")
             .expect("the failure is recorded");
-        // The history is stale: the next sync that changes mail counts the
-        // copy that stayed in Sent, as the rebuild would.
-        assert!(
-            super::is_stale(&store.connection().expect("connection opens"), account_id)
-                .expect("staleness reads")
+        // The copy that stayed in Sent counts at once, as the rebuild
+        // would count it, and nothing is left for the next sync to
+        // rebuild (#629).
+        assert_eq!(sends_to_dana(&store), 1, "counted once the send failed");
+        assert!(!stale(&store, account_id));
+
+        // A retry stops it counting again, and the send, once made,
+        // counts it once.
+        store.retry_outbox_job(job_id).expect("the retry works");
+        store
+            .claim_due_outbox_job(Some(account_id))
+            .expect("claim works")
+            .expect("the job is due");
+        assert_eq!(sends_to_dana(&store), 0, "not counted while sending again");
+        record_sent(&store, account_id);
+        assert_eq!(sends_to_dana(&store), 1, "counted once sent");
+        assert!(!stale(&store, account_id));
+        assert_eq!(
+            super::REBUILDS.with(std::cell::Cell::get),
+            rebuilds,
+            "nothing rebuilt the history"
         );
+        let history = |store: &LocalStore| {
+            store
+                .connection()
+                .expect("connection opens")
+                .prepare(
+                    "SELECT address, sent_count, received_count, \
+                     COALESCE(mirror_last_used_at, '-') FROM address_history \
+                     WHERE account_id = ?1 ORDER BY address",
+                )
+                .expect("statement")
+                .query_map([account_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })
+                .expect("rows")
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .expect("history")
+        };
+        let adjusted = history(&store);
+        {
+            let mut conn = store.connection().expect("connection opens");
+            let transaction = conn.transaction().expect("transaction");
+            super::rebuild_account_address_history(&transaction, account_id).expect("rebuild");
+            transaction.commit().expect("commit");
+        }
+        assert_eq!(adjusted, history(&store));
+    }
+
+    #[test]
+    fn a_send_interrupted_or_put_back_counts_its_copy_at_once() {
+        let (store, account_id, me) = store_with_mail();
+        let message_id = send_to_dana(&store, account_id);
+        let copy = snapshot(vec![sent_copy(
+            "sent-1",
+            &me,
+            &message_id,
+            "2026-03-06T09:00:00+00:00",
+        )]);
+        store
+            .merge_account_snapshot(account_id, &copy)
+            .expect("the merge applies");
+        store
+            .record_outbox_retry(sending_job(&store), "busy", std::time::Duration::ZERO)
+            .expect("the retry is recorded");
+        assert_eq!(sends_to_dana(&store), 1, "counted once the send stopped");
+        let job = store
+            .claim_due_outbox_job(Some(account_id))
+            .expect("claim works")
+            .expect("the job is due");
+        assert_eq!(sends_to_dana(&store), 0, "not counted while sending");
+        store
+            .requeue_interrupted_outbox_job(job.job_id)
+            .expect("the requeue works");
+        assert_eq!(sends_to_dana(&store), 1, "counted once put back");
+        // In Spam, it counts for nothing either way.
+        store
+            .replace_account_snapshot(
+                account_id,
+                &snapshot(vec![mailbox(
+                    "Spam",
+                    "junk",
+                    copy.mailboxes[0].threads.clone(),
+                )]),
+            )
+            .expect("snapshot should apply");
+        assert_eq!(sends_to_dana(&store), 0);
+        store
+            .claim_due_outbox_job(Some(account_id))
+            .expect("claim works")
+            .expect("the job is due");
+        store
+            .record_outbox_failure(job.job_id, "refused")
+            .expect("the failure is recorded");
+        assert_eq!(sends_to_dana(&store), 0);
+        assert!(!stale(&store, account_id));
+    }
+
+    #[test]
+    fn a_draft_already_sending_before_the_upgrade_still_rebuilds() {
+        // Its copies synced before `draft_copies` kept them, so a change
+        // in whether they count is left to a rebuild.
+        let (store, account_id, me) = store_with_mail();
+        let message_id = send_to_dana(&store, account_id);
+        let conn = store.connection().expect("connection opens");
+        conn.execute("UPDATE drafts SET copies_tracked = 0", [])
+            .expect("the draft is from before");
         store
             .merge_account_snapshot(
                 account_id,
-                &snapshot(vec![mailbox(
-                    "INBOX",
-                    "inbox",
-                    vec![thread(
-                        "t9",
-                        vec![message(
-                            "9",
-                            "bob@example.org",
-                            &me,
-                            "2026-03-07T09:00:00+00:00",
-                        )],
-                    )],
+                &snapshot(vec![sent_copy(
+                    "sent-1",
+                    &me,
+                    &message_id,
+                    "2026-03-06T09:00:00+00:00",
                 )]),
             )
             .expect("the merge applies");
-        assert_eq!(sends_to_dana(&store), 1);
+        assert!(!stale(&store, account_id));
+        store
+            .record_outbox_failure(sending_job(&store), "refused")
+            .expect("the failure is recorded");
+        assert!(stale(&store, account_id));
+    }
+
+    #[test]
+    fn a_drafts_copies_are_kept_as_they_sync_and_go_with_them() {
+        let (store, account_id, me) = store_with_mail();
+        let message_id = send_to_dana(&store, account_id);
+        let conn = store.connection().expect("connection opens");
+        let copies = || -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM draft_copies", [], |row| row.get(0))
+                .expect("copies count")
+        };
+        let copy = |remote_id: &str| {
+            snapshot(vec![sent_copy(
+                remote_id,
+                &me,
+                &message_id,
+                "2026-03-06T09:00:00+00:00",
+            )])
+        };
+        store
+            .merge_account_snapshot(account_id, &copy("sent-1"))
+            .expect("the merge applies");
+        assert_eq!(copies(), 1);
+        // Its headers read again under another Message-ID, and back.
+        let row: i64 = conn
+            .query_row(
+                "SELECT id FROM messages WHERE remote_id = 'sent-1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("the copy is stored");
+        conn.execute(
+            "UPDATE messages SET message_id_header = 'other@example.com' WHERE id = ?1",
+            [row],
+        )
+        .expect("headers change");
+        assert_eq!(copies(), 0);
+        conn.execute(
+            "UPDATE messages SET message_id_header = ?2 WHERE id = ?1",
+            rusqlite::params![row, message_id],
+        )
+        .expect("headers change");
+        assert_eq!(copies(), 1);
+        // A full sync without it removes it, and its row goes with it.
+        store
+            .replace_account_snapshot(account_id, &snapshot(Vec::new()))
+            .expect("snapshot should apply");
+        assert_eq!(copies(), 0);
+        store
+            .merge_account_snapshot(account_id, &copy("sent-2"))
+            .expect("the merge applies");
+        assert_eq!(copies(), 1);
+        // Once sent, its copies never count again, and are not kept.
+        record_sent(&store, account_id);
+        assert_eq!(copies(), 0);
+        store
+            .merge_account_snapshot(account_id, &copy("sent-3"))
+            .expect("the merge applies");
+        assert_eq!(copies(), 0);
+
+        // Each message a sync writes looks for its draft through the
+        // index on `drafts`, not by reading every draft.
+        let plan: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT id FROM drafts \
+                 WHERE message_id_header = ?1 AND state <> 'sent'",
+            )
+            .expect("plan")
+            .query_map(["x"], |row| row.get(3))
+            .expect("plan rows")
+            .collect::<rusqlite::Result<_>>()
+            .expect("plan");
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("idx_drafts_message_id")),
+            "{plan:?}"
+        );
     }
 
     #[test]

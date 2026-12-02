@@ -53,6 +53,9 @@ const PEOPLE: &[&str] = &[
     "Eve <eve@example.net>",
 ];
 
+/// Who the outbox's drafts go to.
+const OUTBOX_TO: &[&str] = &["ann@example.com", "bea@example.com", "cy@example.org"];
+
 struct Random(u64);
 
 impl Random {
@@ -78,6 +81,8 @@ struct ServerMessage {
     received_at: String,
     read: bool,
     places: BTreeSet<&'static str>,
+    /// The Message-ID of a draft sent from here, for its copy.
+    message_id: Option<String>,
 }
 
 impl ServerMessage {
@@ -112,6 +117,20 @@ impl ServerMessage {
             received_at: format!("2026-10-{:02}T12:00:00+00:00", 1 + random.below(20)),
             read: random.chance(70),
             places,
+            message_id: None,
+        }
+    }
+
+    /// A copy of outbox draft `draft` (see [`OutboxStep`]), in Sent.
+    fn copy(random: &mut Random, draft: usize) -> Self {
+        Self {
+            conversation: format!("c{}", random.below(12)),
+            sender: format!("Private Desk <{OWN}>"),
+            recipients: PEOPLE[random.below(PEOPLE.len())].to_owned(),
+            received_at: format!("2026-10-{:02}T12:00:00+00:00", 1 + random.below(20)),
+            read: true,
+            places: BTreeSet::from(["All Mail", "Sent"]),
+            message_id: Some(outbox_message_id(draft)),
         }
     }
 
@@ -132,7 +151,11 @@ impl ServerMessage {
             is_flagged: false,
             received_at: self.received_at.clone(),
             attachments: Vec::new(),
-            headers: Default::default(),
+            headers: zmail_core::MessageHeaders {
+                captured: self.message_id.is_some(),
+                message_id: self.message_id.clone(),
+                ..Default::default()
+            },
         }
     }
 }
@@ -214,6 +237,46 @@ enum Write {
     Move(&'static str, String, &'static str),
     /// The user marks a conversation read or unread.
     Read(&'static str, String, bool),
+    /// The outbox sends, or stops sending, one of its drafts.
+    Outbox(OutboxStep),
+}
+
+/// What the outbox does with draft number `n` of a session, which goes
+/// with the Message-ID [`outbox_message_id`] gives it.
+#[derive(Clone, Copy)]
+enum OutboxStep {
+    /// A new draft to someone is queued and starts sending.
+    Send(usize),
+    /// Its send fails for good.
+    Fail(usize),
+    /// Its send fails, to be retried.
+    RetryLater(usize),
+    /// Its send was interrupted and is put back in the queue.
+    Requeue(usize),
+    /// A send that stopped starts again (retried by hand if it failed).
+    Resume(usize),
+    /// Its send is made.
+    Sent(usize),
+}
+
+/// Where the session's one draft not yet sent is.
+#[derive(Clone, Copy, PartialEq)]
+enum OutboxPhase {
+    Sending,
+    Stopped,
+}
+
+/// The outbox of a session: how many drafts it has sent or tried to, and
+/// the one not yet sent, if any. One at a time, so each claim takes it.
+#[derive(Default)]
+struct Outbox {
+    drafts: usize,
+    active: Option<(usize, OutboxPhase)>,
+}
+
+/// The Message-ID outbox draft `n` is sent with.
+fn outbox_message_id(n: usize) -> String {
+    format!("outbox-{n}.zmail@proton.zmail.dev")
 }
 
 /// A store with one Proton account. `counting` makes every partial write
@@ -223,6 +286,8 @@ struct Mirror {
     account_id: i64,
     counting: bool,
     rebuilds: usize,
+    /// Each outbox draft's id and its job's.
+    outbox: Vec<(i64, i64)>,
 }
 
 impl Mirror {
@@ -236,6 +301,7 @@ impl Mirror {
             account_id,
             counting,
             rebuilds: 0,
+            outbox: Vec::new(),
         }
     }
 
@@ -294,9 +360,104 @@ impl Mirror {
                     self.store.set_thread_read(thread_id, *read).expect("read");
                 }
             }
+            Write::Outbox(step) => self.outbox(*step),
         }
         self.rebuilds += REBUILDS.with(std::cell::Cell::get) - before;
         ALWAYS_REBUILD.with(|always| always.set(false));
+    }
+
+    /// Runs one outbox step.
+    fn outbox(&mut self, step: OutboxStep) {
+        let claim = |store: &LocalStore, job_id: i64| {
+            let claimed = store
+                .claim_due_outbox_job(Some(self.account_id))
+                .expect("claim")
+                .expect("the job is due");
+            assert_eq!(claimed.job_id, job_id, "the one job due is claimed");
+        };
+        match step {
+            OutboxStep::Send(n) => {
+                assert_eq!(n, self.outbox.len());
+                let identity_id = self
+                    .store
+                    .list_identities(self.account_id)
+                    .expect("identities")[0]
+                    .id;
+                let draft_id = self
+                    .store
+                    .create_draft(&zmail_core::NewDraft {
+                        account_id: self.account_id,
+                        identity_id,
+                        // Without a display name: the outbox's name for an
+                        // address and the mirror's are each the last one
+                        // written, which a rebuild after every write would
+                        // not keep, and that is not what this compares.
+                        to: vec![OUTBOX_TO[n % OUTBOX_TO.len()].to_owned()],
+                        cc: Vec::new(),
+                        bcc: Vec::new(),
+                        subject: format!("Outbox {n}"),
+                        body: String::new(),
+                        threading: Default::default(),
+                    })
+                    .expect("draft");
+                // The same Message-ID in both stores, given before the
+                // first claim would give it a random one.
+                self.store
+                    .connection()
+                    .expect("connection")
+                    .execute(
+                        "UPDATE drafts SET message_id_header = ?2 WHERE id = ?1",
+                        params![draft_id, outbox_message_id(n)],
+                    )
+                    .expect("message id");
+                let job_id = self.store.queue_draft(draft_id).expect("queue");
+                claim(&self.store, job_id);
+                self.outbox.push((draft_id, job_id));
+            }
+            OutboxStep::Fail(n) => self
+                .store
+                .record_outbox_failure(self.outbox[n].1, "refused")
+                .expect("failure"),
+            OutboxStep::RetryLater(n) => self
+                .store
+                .record_outbox_retry(self.outbox[n].1, "busy", std::time::Duration::ZERO)
+                .expect("retry"),
+            OutboxStep::Requeue(n) => self
+                .store
+                .requeue_interrupted_outbox_job(self.outbox[n].1)
+                .expect("requeue"),
+            OutboxStep::Resume(n) => {
+                let job_id = self.outbox[n].1;
+                let failed = self
+                    .store
+                    .list_outbox_jobs(Some(self.account_id))
+                    .expect("jobs")
+                    .into_iter()
+                    .any(|job| job.id == job_id && job.state == zmail_core::OutboxJobState::Failed);
+                if failed {
+                    self.store.retry_outbox_job(job_id).expect("retry");
+                }
+                claim(&self.store, job_id);
+            }
+            OutboxStep::Sent(n) => self
+                .store
+                .record_outbox_sent(self.outbox[n].1)
+                .expect("sent"),
+        }
+    }
+
+    /// How many copies of outbox draft `n` are mirrored outside Spam.
+    fn counted_copies(&self, n: usize) -> usize {
+        let conn = self.store.connection().expect("connection");
+        conn.query_row(
+            "SELECT COUNT(*) FROM messages JOIN threads ON threads.id = messages.thread_id \
+             JOIN mailboxes ON mailboxes.id = threads.mailbox_id \
+             WHERE mailboxes.account_id = ?1 AND mailboxes.name <> 'Spam' \
+               AND messages.message_id_header = ?2",
+            params![self.account_id, outbox_message_id(n)],
+            |row| row.get(0),
+        )
+        .expect("copies")
     }
 
     /// Every address history row of the account.
@@ -389,9 +550,13 @@ fn next_write(
     server: &mut BTreeMap<String, ServerMessage>,
     listed: &mut BTreeSet<String>,
     next_number: &mut usize,
+    outbox: &mut Outbox,
 ) -> Write {
     let conversation = |random: &mut Random| format!("c{}", random.below(12));
     let mailbox = |random: &mut Random| MAILBOXES[random.below(MAILBOXES.len())].0;
+    if random.chance(15) {
+        return next_outbox_write(random, server, listed, next_number, outbox);
+    }
     match random.below(100) {
         // A stretch of mail the mirror does not hold yet.
         0..=34 => {
@@ -533,15 +698,75 @@ fn next_write(
     }
 }
 
+/// The outbox's next step, or the copy of one of its drafts reaching the
+/// server (in Sent, as a JMAP server keeps it while sending, or as a
+/// send that failed after the server had it), written as a stretch. The
+/// copy is then on the server like any other mail, for later writes to
+/// move, delete or list again.
+fn next_outbox_write(
+    random: &mut Random,
+    server: &mut BTreeMap<String, ServerMessage>,
+    listed: &mut BTreeSet<String>,
+    next_number: &mut usize,
+    outbox: &mut Outbox,
+) -> Write {
+    let copy_of = |random: &mut Random,
+                   server: &mut BTreeMap<String, ServerMessage>,
+                   listed: &mut BTreeSet<String>,
+                   next_number: &mut usize,
+                   draft: usize| {
+        let id = format!("m{next_number}");
+        *next_number += 1;
+        server.insert(id.clone(), ServerMessage::copy(random, draft));
+        listed.insert(id.clone());
+        Write::Merge(snapshot(mailboxes_of(
+            server.iter().filter(|(stored, _)| **stored == id),
+        )))
+    };
+    match outbox.active {
+        None if outbox.drafts > 0 && random.chance(30) => {
+            // A copy of a draft already sent.
+            let draft = random.below(outbox.drafts);
+            copy_of(random, server, listed, next_number, draft)
+        }
+        None => {
+            let n = outbox.drafts;
+            outbox.drafts += 1;
+            outbox.active = Some((n, OutboxPhase::Sending));
+            Write::Outbox(OutboxStep::Send(n))
+        }
+        Some((n, _)) if random.chance(35) => copy_of(random, server, listed, next_number, n),
+        Some((n, OutboxPhase::Sending)) => {
+            let (step, next) = match random.below(4) {
+                0 => (OutboxStep::Fail(n), Some((n, OutboxPhase::Stopped))),
+                1 => (OutboxStep::RetryLater(n), Some((n, OutboxPhase::Stopped))),
+                2 => (OutboxStep::Requeue(n), Some((n, OutboxPhase::Stopped))),
+                _ => (OutboxStep::Sent(n), None),
+            };
+            outbox.active = next;
+            Write::Outbox(step)
+        }
+        Some((n, OutboxPhase::Stopped)) => {
+            outbox.active = Some((n, OutboxPhase::Sending));
+            Write::Outbox(OutboxStep::Resume(n))
+        }
+    }
+}
+
 /// Whatever is written, in whatever order, the counters and the history
 /// are what counting and rebuilding after every write give, and what a
 /// rebuild from the mirror gives. That holds after every write, the
-/// user's too: a conversation deleted for good (the account has no
-/// Trash) or moved into or out of Spam changes the history at once
-/// (#629). Only a change to the account's own addresses rebuilds it.
+/// user's and the outbox's too: a conversation deleted for good (the
+/// account has no Trash) or moved into or out of Spam, and a send that
+/// stops without being sent or starts again after its copy synced,
+/// change the history at once (#629). Only a change to the account's
+/// own addresses rebuilds it.
 #[test]
 fn any_sequence_of_writes_matches_counting_and_rebuilding_every_time() {
     let mut saved_rebuilds = 0;
+    // Sends that stopped or started again with a copy the history counts
+    // or will.
+    let mut copies_followed = 0;
     for seed in 0..8 {
         // A new account's history starts stale, and a change to its own
         // addresses marks it stale: those rebuild, nothing else does.
@@ -552,12 +777,29 @@ fn any_sequence_of_writes_matches_counting_and_rebuilding_every_time() {
         let mut server = BTreeMap::new();
         let mut listed = BTreeSet::new();
         let mut next_number = 0;
+        let mut outbox = Outbox::default();
         for step in 0..80 {
-            let write = next_write(&mut random, &mut server, &mut listed, &mut next_number);
+            let write = next_write(
+                &mut random,
+                &mut server,
+                &mut listed,
+                &mut next_number,
+                &mut outbox,
+            );
             if let Write::Delta(delta) = &write
                 && delta.identities.is_some()
             {
                 stale_marks += 1;
+            }
+            if let Write::Outbox(
+                OutboxStep::Fail(n)
+                | OutboxStep::RetryLater(n)
+                | OutboxStep::Requeue(n)
+                | OutboxStep::Resume(n),
+            ) = &write
+                && incremental.counted_copies(*n) > 0
+            {
+                copies_followed += 1;
             }
             incremental.apply(&write);
             counting.apply(&write);
@@ -594,7 +836,8 @@ fn any_sequence_of_writes_matches_counting_and_rebuilding_every_time() {
         );
         saved_rebuilds += counting.rebuilds - incremental.rebuilds;
     }
-    eprintln!("{saved_rebuilds} rebuilds saved");
+    eprintln!("{saved_rebuilds} rebuilds saved, {copies_followed} sends with copies followed");
+    assert!(copies_followed > 10, "{copies_followed} sends with copies");
     // Every write that changes mail rebuilt before; now only the few that
     // change the account's addresses do.
     assert!(saved_rebuilds > 400, "{saved_rebuilds} rebuilds saved");
@@ -610,6 +853,7 @@ fn message(id: &str, sender: &str, recipients: &str, at: &str) -> (String, Serve
             received_at: at.to_owned(),
             read: true,
             places: BTreeSet::from(["All Mail", "INBOX"]),
+            message_id: None,
         },
     )
 }
@@ -1125,6 +1369,7 @@ fn the_sync_write_after_an_archive_costs_what_any_other_does() {
         account_id,
         counting: false,
         rebuilds: 0,
+        outbox: Vec::new(),
     };
     assert_eq!(mirror.history(), mirror.rebuilt_history());
 }
@@ -1192,6 +1437,7 @@ fn removal_steps(messages: usize) -> [u64; 4] {
         account_id,
         counting: false,
         rebuilds: 0,
+        outbox: Vec::new(),
     };
     assert_eq!(mirror.history(), mirror.rebuilt_history());
     removed
@@ -1235,6 +1481,142 @@ fn taking_mail_away_costs_the_same_in_a_small_and_a_large_mirror() {
     let (small, large) = (removal_steps(SMALL), removal_steps(LARGE));
     ALWAYS_REBUILD.with(|always| always.set(false));
     for index in 0..4 {
+        eprintln!(
+            "rebuilding: {} steps in {SMALL} messages, {} in {LARGE}",
+            small[index], large[index]
+        );
+        assert!(large[index] > 2 * small[index]);
+    }
+}
+
+/// A Proton-shaped mirror of `messages` messages, a send to Dana whose
+/// Sent copy syncs while it is sending, and the steps the outbox's changes
+/// take in it, each with the stretch written after it: the send stopping
+/// without being sent, when the copy counts again, and its retry starting,
+/// when it stops counting.
+fn failed_send_steps(messages: usize) -> [u64; 2] {
+    let store = LocalStore::open_ephemeral().expect("store should open");
+    let account_id = store
+        .create_demo_account(ProtocolKind::Proton)
+        .expect("account should be created");
+    let mut held = 0;
+    while held < messages {
+        let end = messages.min(held + 4 * PROTON_STRETCH_MESSAGES);
+        store
+            .merge_account_snapshot(account_id, &proton_mirror_stretch(OWN, held..end))
+            .expect("the mirror should grow");
+        held = end;
+    }
+    let identity_id = store.list_identities(account_id).expect("identities")[0].id;
+    let draft_id = store
+        .create_draft(&zmail_core::NewDraft {
+            account_id,
+            identity_id,
+            to: vec!["Dana Scully <dana@example.gov>".to_owned()],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "Files".to_owned(),
+            body: String::new(),
+            threading: Default::default(),
+        })
+        .expect("draft");
+    let job_id = store.queue_draft(draft_id).expect("queue");
+    let job = store
+        .claim_due_outbox_job(Some(account_id))
+        .expect("claim")
+        .expect("the job is due");
+    assert_eq!(job.job_id, job_id);
+    let copy = ServerMessage {
+        conversation: "sent-dana".to_owned(),
+        sender: format!("Private Desk <{OWN}>"),
+        recipients: "Dana Scully <dana@example.gov>".to_owned(),
+        received_at: "2026-11-30T09:00:00+00:00".to_owned(),
+        read: true,
+        places: BTreeSet::from(["All Mail", "Sent"]),
+        message_id: job.message.message_id.clone(),
+    };
+    let id = "sent-copy".to_owned();
+    store
+        .merge_account_snapshot(account_id, &snapshot(mailboxes_of([(&id, &copy)])))
+        .expect("the copy syncs");
+
+    let rebuilds = REBUILDS.with(std::cell::Cell::get);
+    let mut with_the_next_stretch = |change: &dyn Fn()| {
+        let stretch = proton_mirror_stretch(OWN, held..held + PROTON_STRETCH_MESSAGES);
+        held += PROTON_STRETCH_MESSAGES;
+        steps(&store, || {
+            change();
+            store
+                .merge_account_snapshot(account_id, &stretch)
+                .expect("the stretch is written");
+        })
+    };
+    let changed = [
+        with_the_next_stretch(&|| {
+            store
+                .record_outbox_failure(job_id, "refused")
+                .expect("the failure is recorded");
+        }),
+        with_the_next_stretch(&|| {
+            store.retry_outbox_job(job_id).expect("the retry works");
+            store
+                .claim_due_outbox_job(Some(account_id))
+                .expect("claim")
+                .expect("the job is due");
+        }),
+    ];
+    if !ALWAYS_REBUILD.with(std::cell::Cell::get) {
+        assert_eq!(
+            REBUILDS.with(std::cell::Cell::get),
+            rebuilds,
+            "nothing rebuilt the history"
+        );
+    }
+    let mirror = Mirror {
+        store,
+        account_id,
+        counting: false,
+        rebuilds: 0,
+        outbox: Vec::new(),
+    };
+    assert_eq!(mirror.history(), mirror.rebuilt_history());
+    changed
+}
+
+/// The scaling guard for a send that stops without being sent (#629): it
+/// and its retry must cost about the same in a mirror sixteen times
+/// larger. Before, the send stopping marked the history stale, and the
+/// next sync write rebuilt it from the whole mirror, about 9.6 s at a
+/// million messages, holding the write lock a window change waits for.
+#[test]
+fn a_send_that_stops_costs_the_same_in_a_small_and_a_large_mirror() {
+    const SMALL: usize = 2 * PROTON_STRETCH_MESSAGES;
+    const LARGE: usize = 16 * SMALL;
+    let small = failed_send_steps(SMALL);
+    let large = failed_send_steps(LARGE);
+    for (index, name) in [
+        "a send that stopped without being sent, and the next stretch",
+        "its retry starting, and the next stretch",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (small, large) = (small[index], large[index]);
+        eprintln!("{name}: {small} steps in {SMALL} messages, {large} in {LARGE}");
+        assert!(
+            large * 4 < small * 5,
+            "{name} took {small} steps in a mirror of {SMALL} messages and {large} in one \
+             of {LARGE}"
+        );
+    }
+
+    // The measure sees what it guards against: rebuilding the history on
+    // each of these changes, as before, costs far more in the larger
+    // mirror.
+    ALWAYS_REBUILD.with(|always| always.set(true));
+    let (small, large) = (failed_send_steps(SMALL), failed_send_steps(LARGE));
+    ALWAYS_REBUILD.with(|always| always.set(false));
+    for index in 0..2 {
         eprintln!(
             "rebuilding: {} steps in {SMALL} messages, {} in {LARGE}",
             small[index], large[index]

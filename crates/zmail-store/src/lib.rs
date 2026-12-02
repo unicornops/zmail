@@ -324,6 +324,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0050_address_history_times",
         address_history::ADDRESS_HISTORY_TIMES_SCHEMA,
     ),
+    (
+        "0051_address_history_draft_copies",
+        address_history::ADDRESS_HISTORY_DRAFT_COPIES_SCHEMA,
+    ),
 ];
 
 /// Failed background body fetches after which a message is skipped by the
@@ -4832,6 +4836,7 @@ impl LocalStore {
             params![job_id],
             |row| row.get::<_, i64>(0),
         )?;
+        let send = address_history::DraftSend::before(&transaction, draft_id)?;
         transaction.execute(
             r#"
             UPDATE outbox_jobs
@@ -4868,6 +4873,8 @@ impl LocalStore {
             "UPDATE drafts SET message_id_header = ?2 WHERE id = ?1 AND message_id_header IS NULL",
             params![draft_id, new_message_id(&identity_email)],
         )?;
+        // A retry's copies, synced since the last attempt, stop counting.
+        send.after(&transaction)?;
         transaction
             .commit()
             .context("failed to commit the outbox claim transaction")?;
@@ -5012,6 +5019,7 @@ impl LocalStore {
         if state != OutboxJobState::Sending {
             bail!("outbox job {job_id} is {state}, not an interrupted send");
         }
+        let send = address_history::DraftSend::before(&transaction, draft_id)?;
         let now = utc_now_timestamp();
         transaction.execute(
             r#"
@@ -5037,7 +5045,7 @@ impl LocalStore {
             "#,
             params![draft_id, DraftState::Queued.as_str(), now],
         )?;
-        address_history::draft_left_sending(&transaction, draft_id)?;
+        send.after(&transaction)?;
         transaction
             .commit()
             .context("failed to commit the outbox requeue transaction")
@@ -5153,6 +5161,7 @@ impl LocalStore {
             )
             .optional()?
             .with_context(|| format!("outbox job {job_id} does not exist"))?;
+        let send = address_history::DraftSend::before(&transaction, draft_id)?;
         let now = utc_now_timestamp();
         let next_attempt_at = utc_timestamp_after(retry_after);
         transaction.execute(
@@ -5184,7 +5193,7 @@ impl LocalStore {
             "#,
             params![draft_id, DraftState::Queued.as_str(), error.as_ref(), now],
         )?;
-        address_history::draft_left_sending(&transaction, draft_id)?;
+        send.after(&transaction)?;
         transaction
             .commit()
             .context("failed to commit the outbox retry transaction")
@@ -5204,6 +5213,7 @@ impl LocalStore {
             )
             .optional()?
             .with_context(|| format!("outbox job {job_id} does not exist"))?;
+        let send = address_history::DraftSend::before(&transaction, draft_id)?;
         let now = utc_now_timestamp();
         transaction.execute(
             r#"
@@ -5228,7 +5238,7 @@ impl LocalStore {
             "#,
             params![draft_id, DraftState::Failed.as_str(), error.as_ref(), now],
         )?;
-        address_history::draft_left_sending(&transaction, draft_id)?;
+        send.after(&transaction)?;
         transaction
             .commit()
             .context("failed to commit the outbox failure transaction")
@@ -7101,8 +7111,11 @@ fn merge_mailbox_threads(
         let mut latest_message_id = None;
         for (message, is_read, is_flagged, identity_id) in merged_messages {
             let headers = HeaderColumns::of(&message.headers);
+            // Prepared once per connection rather than for every message,
+            // which also compiled the `draft_copies` trigger every time
+            // (#629).
             transaction
-                .execute(
+                .prepare_cached(
                     r#"
                 INSERT INTO messages(
                     thread_id,
@@ -7134,35 +7147,35 @@ fn merge_mailbox_threads(
                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
                         ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
                 "#,
-                    params![
-                        thread_row_id,
-                        message.remote_id,
-                        identity_id,
-                        message.sender,
-                        message.reply_to,
-                        message.recipients,
-                        message.subject,
-                        message.body_preview,
-                        message.body_text,
-                        message.sanitized_html,
-                        message.has_remote_content,
-                        is_read,
-                        is_flagged,
-                        message.received_at,
-                        !message.remote_id.is_empty()
-                            && dismissed_warnings.contains(&message.remote_id),
-                        message.raw_html,
-                        headers.message_id,
-                        headers.in_reply_to,
-                        headers.references,
-                        headers.cc,
-                        headers.delivered_to,
-                        headers.captured,
-                        headers.authentication_results,
-                        headers.list_unsubscribe,
-                        headers.list_unsubscribe_post,
-                    ],
-                )
+                )?
+                .execute(params![
+                    thread_row_id,
+                    message.remote_id,
+                    identity_id,
+                    message.sender,
+                    message.reply_to,
+                    message.recipients,
+                    message.subject,
+                    message.body_preview,
+                    message.body_text,
+                    message.sanitized_html,
+                    message.has_remote_content,
+                    is_read,
+                    is_flagged,
+                    message.received_at,
+                    !message.remote_id.is_empty()
+                        && dismissed_warnings.contains(&message.remote_id),
+                    message.raw_html,
+                    headers.message_id,
+                    headers.in_reply_to,
+                    headers.references,
+                    headers.cc,
+                    headers.delivered_to,
+                    headers.captured,
+                    headers.authentication_results,
+                    headers.list_unsubscribe,
+                    headers.list_unsubscribe_post,
+                ])
                 .context("failed to insert the message during the snapshot merge")?;
             let message_row_id = transaction.last_insert_rowid();
             for attachment in &message.attachments {
