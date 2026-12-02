@@ -32,7 +32,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use zmail_security::vault::{
     self, KeyId, StoreKey, StoreKeyError, StoreKeyRecord, StoreKeychain, StoreLocation, private,
 };
@@ -394,17 +394,7 @@ pub(crate) fn encrypt_plaintext_store_until(
 
     // `ATTACH … KEY` below needs SQLCipher set up.
     connection::sqlcipher_ready()?;
-    // `ATTACH` inherits these flags, and it has to create the copy.
-    let source = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_CREATE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .with_context(|| format!("failed to open {}", path.display()))?;
-    source
-        .busy_timeout(Duration::from_secs(5))
-        .context("failed to configure SQLite busy timeout")?;
+    let source = connection::open_plaintext(path)?;
     // Everything in the WAL goes into the main file first, so the copy and
     // its size estimate see all of it.
     source

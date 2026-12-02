@@ -30,7 +30,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, ErrorCode};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 use zeroize::Zeroizing;
 use zmail_security::vault::StoreKey;
 
@@ -357,6 +357,21 @@ pub(crate) fn open_keyed(path: &Path, key: &StoreKey) -> Result<Connection> {
     Ok(conn)
 }
 
+/// Opens the plaintext store at `path` to encrypt it (ADR 0005), with the
+/// same wait for another connection's write lock as every keyed one.
+/// `ATTACH` inherits its flags, and it has to create the encrypted copy.
+pub(crate) fn open_plaintext(path: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("failed to open {}", path.display()))?;
+    set_busy_timeout(&conn)?;
+    Ok(conn)
+}
+
 /// Keys a connection: SQLCipher needs this before anything reads the file.
 /// An empty or malformed key is refused here and never reaches SQLCipher.
 pub(crate) fn apply_key(conn: &Connection, key: &StoreKey) -> Result<()> {
@@ -372,16 +387,25 @@ pub(crate) fn apply_key(conn: &Connection, key: &StoreKey) -> Result<()> {
 /// The window's changes (archive, flag, a draft) and the sync runtime
 /// write from separate connections, and some sync writes hold the lock
 /// for seconds: a full snapshot of a 100,000-conversation IMAP account
-/// took 6.4 s, and a Proton write that rebuilds the address history about
-/// 6 s at a million conversations (#624). The window waited for them
+/// took 6.4 s, and a Proton write that rebuilt the address history about
+/// 6 s at a million conversations (#624; since #629 only a change to the
+/// account's own addresses rebuilds it). The window waited for them
 /// already; at 5 s it then failed instead of saving the change. This
 /// leaves room for the longest of those; a lock held past it is taken to
-/// be stuck.
+/// be stuck. Every connection to a store file has it, the plaintext one
+/// opened to encrypt a store too (#629).
 const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn configure_connection(conn: &Connection) -> Result<()> {
+/// Sets [`BUSY_TIMEOUT`] on a store connection. Every connection to a
+/// store file is opened by [`open_keyed`] or [`open_plaintext`], which
+/// call this; `connection_tests` holds the crate to that (#629).
+fn set_busy_timeout(conn: &Connection) -> Result<()> {
     conn.busy_timeout(BUSY_TIMEOUT)
-        .context("failed to configure SQLite busy timeout")?;
+        .context("failed to configure SQLite busy timeout")
+}
+
+fn configure_connection(conn: &Connection) -> Result<()> {
+    set_busy_timeout(conn)?;
     conn.execute_batch(
         r#"
         PRAGMA foreign_keys = ON;
@@ -411,7 +435,10 @@ mod tests {
     use zeroize::Zeroizing;
     use zmail_security::vault::StoreKey;
 
-    use super::{UnusableStoreKey, apply_key, checked_key_literal, key_literal, sqlcipher_ready};
+    use super::{
+        BUSY_TIMEOUT, UnusableStoreKey, apply_key, checked_key_literal, key_literal, open_keyed,
+        sqlcipher_ready,
+    };
     use crate::LocalStore;
 
     fn literal(value: &str) -> Result<Zeroizing<String>, UnusableStoreKey> {
@@ -479,6 +506,91 @@ mod tests {
             )
             .expect("lists functions");
         assert!(exports);
+    }
+
+    /// The busy timeout a connection was opened with, in milliseconds.
+    fn busy_timeout_ms(conn: &Connection) -> u128 {
+        conn.query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))
+            .expect("the busy timeout reads") as u128
+    }
+
+    /// The code of `source` outside its inline test modules, which come
+    /// last in each file.
+    fn non_test_code(source: &str) -> &str {
+        let lines: Vec<&str> = source.lines().collect();
+        let start = lines.windows(2).position(|pair| {
+            pair[0].trim() == "#[cfg(test)]"
+                && pair[1].starts_with("mod ")
+                && pair[1].trim_end().ends_with('{')
+        });
+        match start {
+            Some(line) => {
+                let offset: usize = lines[..line].iter().map(|text| text.len() + 1).sum();
+                &source[..offset.min(source.len())]
+            }
+            None => source,
+        }
+    }
+
+    /// The `.rs` files under `directory`, recursively.
+    fn rust_files(directory: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(directory).expect("the source folder lists") {
+            let path = entry.expect("the entry reads").path();
+            if path.is_dir() {
+                rust_files(&path, files);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                files.push(path);
+            }
+        }
+    }
+
+    /// #629: every connection to a store file waits [`BUSY_TIMEOUT`] for
+    /// another's write lock, so a window change made during a long sync
+    /// write waits for it instead of failing with "database is locked".
+    /// The connections the store hands out and the plaintext store opened
+    /// for encrypting have it, and no other code in the crate opens a
+    /// connection or sets a timeout of its own: a new one has to go
+    /// through [`open_keyed`] or [`super::open_plaintext`].
+    #[test]
+    fn every_store_connection_waits_as_long_for_the_write_lock() {
+        let store = LocalStore::open_ephemeral().expect("store opens");
+        let conn = store.connection().expect("connection");
+        assert_eq!(busy_timeout_ms(&conn), BUSY_TIMEOUT.as_millis());
+        let keyed = open_keyed(store.path(), store.store_key()).expect("opens");
+        assert_eq!(busy_timeout_ms(&keyed), BUSY_TIMEOUT.as_millis());
+        let plaintext_path = store
+            .path()
+            .with_file_name(format!("plaintext-{}.sqlite3", std::process::id()));
+        {
+            let plaintext = super::open_plaintext(&plaintext_path).expect("opens");
+            assert_eq!(busy_timeout_ms(&plaintext), BUSY_TIMEOUT.as_millis());
+        }
+        let _ = std::fs::remove_file(&plaintext_path);
+
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_files(&source, &mut files);
+        assert!(files.len() > 20, "the crate's sources were found");
+        let mut offenders = Vec::new();
+        for file in files {
+            let name = file
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if name == "connection.rs" || name.ends_with("_tests.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).expect("the source reads");
+            for opening in ["Connection::open", "open_with_flags", ".busy_timeout("] {
+                if non_test_code(&text).contains(opening) {
+                    offenders.push(format!("{} uses {opening}", file.display()));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "store connections are opened only in connection.rs: {offenders:?}"
+        );
     }
 
     /// Whether this connection has the marker temp table: temp tables live
