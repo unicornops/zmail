@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.65.4](https://github.com/unicornops/zmail/compare/v0.65.3...v0.65.4) (2026-12-02)
+
+
+### Performance Improvements
+
+* **store:** take mail out of the address history without rebuilding it ([#706](https://github.com/unicornops/zmail/issues/706)) ([00d01cb](https://github.com/unicornops/zmail/commit/00d01cb25c04bece60c0629fa2e341ea8c6511b2))
+
 ## [0.65.3](https://github.com/unicornops/zmail/compare/v0.65.2...v0.65.3) (2026-12-02)
 
 
