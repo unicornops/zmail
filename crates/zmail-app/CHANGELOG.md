@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.65.3](https://github.com/unicornops/zmail/compare/v0.65.2...v0.65.3) (2026-12-02)
+
+
+### Bug Fixes
+
+* **proton:** say why a key unlock failed instead of always "mailbox password is wrong" ([#703](https://github.com/unicornops/zmail/issues/703)) ([2bd2d2c](https://github.com/unicornops/zmail/commit/2bd2d2c218274d0089d1d5192ce2abead0498a2d)), closes [#694](https://github.com/unicornops/zmail/issues/694)
+
 ## [0.65.2](https://github.com/unicornops/zmail/compare/v0.65.1...v0.65.2) (2026-12-02)
 
 
