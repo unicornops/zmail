@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.65.5](https://github.com/unicornops/zmail/compare/v0.65.4...v0.65.5) (2026-12-02)
+
+
+### Performance Improvements
+
+* **store:** follow a send that stops without being sent in the address history ([#708](https://github.com/unicornops/zmail/issues/708)) ([2552845](https://github.com/unicornops/zmail/commit/25528456d6c576fd2751cd6ae4fbb75ffdfc1ddf))
+
 ## [0.65.4](https://github.com/unicornops/zmail/compare/v0.65.3...v0.65.4) (2026-12-02)
 
 
