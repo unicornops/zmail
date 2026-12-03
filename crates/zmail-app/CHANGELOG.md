@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.65.8](https://github.com/unicornops/zmail/compare/v0.65.7...v0.65.8) (2026-12-03)
+
+
+### Bug Fixes
+
+* **tui:** download a conversation's bodies again after a cut-short or failed download ([#715](https://github.com/unicornops/zmail/issues/715)) ([8d5c7a6](https://github.com/unicornops/zmail/commit/8d5c7a6fefa54c41d59657f168575bf2becfe3fc)), closes [#665](https://github.com/unicornops/zmail/issues/665)
+
 ## [0.65.7](https://github.com/unicornops/zmail/compare/v0.65.6...v0.65.7) (2026-12-03)
 
 
