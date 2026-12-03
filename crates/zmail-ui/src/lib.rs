@@ -739,9 +739,9 @@ struct WorkspaceView {
     detail_mode: DetailMode,
     /// The last error. It stays until the user dismisses it.
     store_error: Option<String>,
-    /// The conversation whose message bodies failed to download: the
-    /// reader says so, with Retry.
-    body_download_failed: Option<i64>,
+    /// The conversation whose message bodies failed to download, and
+    /// what kind of failure it was: the reader says so, with Retry.
+    body_download_failed: Option<(i64, zmail_setup::accounts::DownloadFailure)>,
     /// The conversation whose download stopped at its batch budget with
     /// messages still to download (#641): the reader says so, with
     /// Download More.

@@ -13,6 +13,9 @@
 //! - [`sync_failure`] reads what kind of failure an account's last sync
 //!   error is (signing in, an unreachable server, anything else), for
 //!   what Fix… offers.
+//! - [`download_failure`] reads what kind of failure a message body
+//!   download's error is (the account's keys, signing in, an unreachable
+//!   server, anything else), for what the reader's banner says (#718).
 //!
 //! The first sync starts through `SyncService::sync_account`. Built with
 //! `SyncService::with_sync_lock`, a frontend that doesn't hold the store's
@@ -466,6 +469,76 @@ pub fn sync_failure(message: &str) -> SyncFailure {
     }
 }
 
+/// What kind of failure a conversation's message body download hit, for
+/// what the reader's banner says (#718): each points the user at what can
+/// fix it. The error's own words are logged and, for a key failure, in the
+/// account's status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadFailure {
+    /// The account's keys did not unlock (Proton): the account's status
+    /// names the key and why.
+    Keys,
+    /// The server could not be reached, or the connection dropped.
+    Unreachable,
+    /// The server refused the sign-in, or the saved one has ended.
+    SignIn,
+    /// Anything else.
+    Other,
+}
+
+/// What kind of failure a body download's `error` is: by its type where
+/// the error says (a Proton key, network or session error; a
+/// [`ReauthRequired`](zmail_core::reauth::ReauthRequired); a connection
+/// the operating system refused, reset or timed out), otherwise by what
+/// each error in its chain says, as [`sync_failure`] reads a stored
+/// error.
+pub fn download_failure(error: &anyhow::Error) -> DownloadFailure {
+    #[cfg(feature = "proton")]
+    if let Some(kind) = zmail_proton::failure_kind(error) {
+        return match kind {
+            zmail_proton::FailureKind::Keys => DownloadFailure::Keys,
+            zmail_proton::FailureKind::Unreachable => DownloadFailure::Unreachable,
+            zmail_proton::FailureKind::SignIn => DownloadFailure::SignIn,
+        };
+    }
+    if error
+        .chain()
+        .any(|cause| cause.is::<zmail_core::reauth::ReauthRequired>())
+    {
+        return DownloadFailure::SignIn;
+    }
+    let unreachable = |kind: std::io::ErrorKind| {
+        use std::io::ErrorKind::*;
+        matches!(
+            kind,
+            ConnectionRefused
+                | ConnectionReset
+                | ConnectionAborted
+                | NotConnected
+                | BrokenPipe
+                | TimedOut
+                | HostUnreachable
+                | NetworkUnreachable
+                | NetworkDown
+        )
+    };
+    if error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| unreachable(io.kind()))
+    }) {
+        return DownloadFailure::Unreachable;
+    }
+    error
+        .chain()
+        .find_map(|cause| match sync_failure(&cause.to_string()) {
+            SyncFailure::SignIn => Some(DownloadFailure::SignIn),
+            SyncFailure::Unreachable => Some(DownloadFailure::Unreachable),
+            SyncFailure::Other => None,
+        })
+        .unwrap_or(DownloadFailure::Other)
+}
+
 /// The incoming server's host name, from a stored account's endpoint (an
 /// IMAP or JMAP URL), for "Can't reach imap.example.com".
 pub fn server_host(endpoint: &str) -> Option<String> {
@@ -779,6 +852,54 @@ mod tests {
         assert!(
             unreachable_sentence(Some("imap.example.test"))
                 .starts_with("Can't reach imap.example.test.")
+        );
+    }
+
+    /// #718: a body download's failure is told apart by the error's type
+    /// first, then by what each error in its chain says.
+    #[test]
+    fn download_failures_are_told_apart() {
+        use super::{DownloadFailure, download_failure};
+        let wrapped = |error: anyhow::Error| error.context("the hydration worker failed");
+        let expired = zmail_core::reauth::ReauthRequired::new(
+            zmail_core::reauth::ReauthReason::GrantExpired,
+            "invalid_grant",
+        );
+        assert_eq!(
+            download_failure(&wrapped(anyhow::Error::new(expired))),
+            DownloadFailure::SignIn
+        );
+        assert_eq!(
+            download_failure(&wrapped(anyhow::anyhow!("IMAP authentication failed"))),
+            DownloadFailure::SignIn
+        );
+        assert_eq!(
+            download_failure(&wrapped(anyhow::anyhow!(
+                "the Proton session for account 3 has ended; sign in again"
+            ))),
+            DownloadFailure::SignIn
+        );
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        assert_eq!(
+            download_failure(&wrapped(
+                anyhow::Error::new(refused).context("fetching the bodies")
+            )),
+            DownloadFailure::Unreachable
+        );
+        assert_eq!(
+            download_failure(&wrapped(anyhow::anyhow!(
+                "timed out while connecting to the IMAP server"
+            ))),
+            DownloadFailure::Unreachable
+        );
+        assert_eq!(
+            download_failure(&wrapped(anyhow::anyhow!("thread 7 does not exist"))),
+            DownloadFailure::Other
+        );
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            download_failure(&anyhow::Error::new(denied)),
+            DownloadFailure::Other
         );
     }
 

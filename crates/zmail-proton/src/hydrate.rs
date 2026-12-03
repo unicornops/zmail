@@ -16,6 +16,8 @@
 //!    message is stored the way Bridge presents it (the armored ciphertext
 //!    with a note), so it counts as hydrated and stays as it is.
 
+use std::sync::Arc;
+
 use anyhow::{Context, Result, bail};
 use zmail_core::{HydratedBody, MessageHeaders, ProtocolKind, SyncTarget};
 use zmail_proton_api::{Client, Message};
@@ -73,7 +75,10 @@ pub async fn fetch_message_bodies(
             .into_iter()
             .map(|(message, attachments)| {
                 let id = message.metadata.id.clone();
-                let keyring = keys.addresses.get(&message.metadata.address_id);
+                let keyring = keys
+                    .addresses
+                    .get(&message.metadata.address_id)
+                    .map(Arc::as_ref);
                 let mut decrypted = decrypt_message(keyring, message, attachments);
                 let raw = build_rfc822(&mut decrypted);
                 let mut body = zmail_imap::hydrated_body_from_rfc822(

@@ -18,7 +18,8 @@ use zmail_sync::BodyDownload;
 
 use super::{Mail, account, app_with, draw, environment, key, keys, mailbox, text_mail, text_of};
 use crate::app::{App, Screen};
-use crate::downloads::{BodyDownloader, DownloadDone};
+use crate::downloads::{BodyDownloader, DownloadDone, DownloadError, download_failed_text};
+use zmail_setup::accounts::DownloadFailure;
 
 /// The fake sync service: the downloads started, and how to end each.
 #[derive(Default)]
@@ -52,7 +53,7 @@ impl FakeDownloads {
     }
 
     /// Ends the last download with `result`, and lets the app hear of it.
-    fn finish(&self, app: &mut App, result: Result<BodyDownload, String>) {
+    fn finish(&self, app: &mut App, result: Result<BodyDownload, DownloadError>) {
         let done = self
             .started
             .lock()
@@ -82,6 +83,19 @@ const COMPLETE: BodyDownload = BodyDownload {
 
 /// The error a Proton download gives offline.
 const OFFLINE: &str = "Proton API request failed: connection refused";
+
+/// A download that failed offline.
+fn offline() -> DownloadError {
+    failed(DownloadFailure::Unreachable, OFFLINE)
+}
+
+/// A download that failed with `failure` and `message`.
+fn failed(failure: DownloadFailure, message: &str) -> DownloadError {
+    DownloadError {
+        failure,
+        message: message.to_owned(),
+    }
+}
 
 /// A Work inbox whose newest conversation has two messages with no body
 /// downloaded yet (large Proton mail, say), and an ordinary conversation.
@@ -279,7 +293,7 @@ fn download_more_fetches_the_next_part_with_g() {
 fn a_failed_download_says_why_and_is_tried_again_on_reopening_or_with_g() {
     let (mut app, fake, _) = app_with_fake();
     open(&mut app, 0);
-    fake.finish(&mut app, Err(OFFLINE.to_owned()));
+    fake.finish(&mut app, Err(offline()));
     let shown = screen(&mut app);
     assert!(
         shown.contains("Couldn't download this conversation"),
@@ -312,7 +326,7 @@ fn a_failed_download_says_why_and_is_tried_again_on_reopening_or_with_g() {
     assert_eq!(fake.count(), 2);
 
     // It fails again; opening the conversation again tries once more.
-    fake.finish(&mut app, Err(OFFLINE.to_owned()));
+    fake.finish(&mut app, Err(offline()));
     assert!(screen(&mut app).contains("Couldn't download this conversation"));
     open(&mut app, 0);
     assert_eq!(fake.count(), 3);
@@ -330,7 +344,7 @@ fn the_preview_pane_tries_a_failed_download_again_when_the_cursor_comes_back() {
         shown.contains("Downloading the rest of this conversation"),
         "{shown}"
     );
-    fake.finish(&mut app, Err(OFFLINE.to_owned()));
+    fake.finish(&mut app, Err(offline()));
     let shown = text_of(&draw(&mut app, 160, 48));
     assert!(
         shown.contains("Couldn't download this conversation"),
@@ -353,7 +367,7 @@ fn the_preview_pane_tries_a_failed_download_again_when_the_cursor_comes_back() {
     assert_eq!(fake.count(), 2);
 
     // G in the index works on the conversation under the cursor.
-    fake.finish(&mut app, Err(OFFLINE.to_owned()));
+    fake.finish(&mut app, Err(offline()));
     keys(&mut app, "g");
     assert_eq!(fake.count(), 3);
 }
@@ -381,4 +395,70 @@ fn g_says_when_nothing_is_left_or_nothing_can_download() {
 fn help_lists_download_more() {
     let help = crate::view::HELP;
     assert!(help.contains("  G          Download More"), "{help}");
+}
+
+/// Issue #718: a key failure points at the account's sync report, which
+/// names the key and why, rather than at the connection, and leaves the
+/// long key detail out of the conversation.
+#[test]
+fn a_key_failure_points_at_the_account_status() {
+    let (mut app, fake, _) = app_with_fake();
+    open(&mut app, 0);
+    fake.finish(
+        &mut app,
+        Err(failed(
+            DownloadFailure::Keys,
+            "Proton key with ID user-key could not be unlocked: Zmail could not read it",
+        )),
+    );
+    let shown = screen(&mut app);
+    assert!(
+        shown.contains("Zmail couldn't unlock this account's keys"),
+        "{shown}"
+    );
+    assert!(!shown.contains("Check your connection"), "{shown}");
+    assert!(!shown.contains("user-key"), "{shown}");
+    assert!(shown.contains("G Retry"), "{shown}");
+    assert_eq!(
+        download_failed_text(&failed(DownloadFailure::Keys, "Proton key error")),
+        "Couldn't download this conversation: Zmail couldn't unlock this account's keys. Zmail \
+         is showing the preview it has. Its sync report in Setup \u{2192} Accounts says which, \
+         and why."
+    );
+}
+
+/// Issue #718: a network failure says why and points at the connection.
+#[test]
+fn a_network_failure_points_at_the_connection() {
+    assert_eq!(
+        download_failed_text(&offline()),
+        "Couldn't download this conversation: Proton API request failed: connection refused. \
+         Zmail is showing the preview it has. Check your connection, then try again."
+    );
+}
+
+/// Issue #718: a refused or ended sign-in points at signing in again.
+#[test]
+fn a_sign_in_failure_points_at_signing_in_again() {
+    assert_eq!(
+        download_failed_text(&failed(
+            DownloadFailure::SignIn,
+            "the Proton session for account 3 has ended; sign in again"
+        )),
+        "Couldn't download this conversation: the Proton session for account 3 has ended; sign \
+         in again. Zmail is showing the preview it has. Sign in to this account again in Setup \
+         \u{2192} Accounts, then try again."
+    );
+}
+
+/// Issue #718: any other failure says why and only to try again.
+#[test]
+fn any_other_failure_gets_a_neutral_line() {
+    let text = download_failed_text(&failed(DownloadFailure::Other, "thread 7 does not exist."));
+    assert_eq!(
+        text,
+        "Couldn't download this conversation: thread 7 does not exist. Zmail is showing the \
+         preview it has. Try again in a moment."
+    );
+    assert!(!text.contains("connection"), "{text}");
 }

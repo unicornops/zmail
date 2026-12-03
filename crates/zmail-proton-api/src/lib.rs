@@ -103,5 +103,7 @@ pub use pinning::{PinMismatch, PinParseError, PinSet};
 pub use response::{ApiError, Code, Error};
 pub use salt::{Salt, SaltedKeyPass, Salts};
 pub use tally::{RequestTally, tally};
-pub use unlock::{UnlockedAccount, key_password, unlock};
+pub use unlock::{
+    AddressUnlock, UnlockedAccount, key_password, no_address_unlocked, unlock, unlock_address,
+};
 pub use user::{ProductUsedSpace, User};

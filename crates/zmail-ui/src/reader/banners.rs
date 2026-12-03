@@ -1,6 +1,7 @@
 //! The reader's banners on each message: the sender-safety banner and the
 //! remote-content notice; over a conversation whose message bodies
-//! could not be downloaded, one that says so with Retry; and over a
+//! could not be downloaded, one that says so with Retry, pointing at what
+//! can fix it by the kind of failure (#718); and over a
 //! conversation with a follow-up reminder (#138), when it comes due or
 //! that no reply came, with Cancel Reminder or Dismiss.
 //!
@@ -57,6 +58,7 @@ use zmail_security::{
     sender_safety::SafetyTier,
     sender_warning::{sender_confirmed, sender_is_suspect, sender_warning},
 };
+use zmail_setup::accounts::DownloadFailure;
 
 use crate::actions::{
     AlwaysLoadRemoteContent, BlockRemoteContent, CancelReminder, DismissSenderWarning,
@@ -85,13 +87,37 @@ pub(crate) fn message_banners(
         .collect()
 }
 
+/// What the download-failed banner says, by the kind of failure (#718):
+/// the account's keys point at its status in Settings → Accounts, which
+/// names the key and why; a refused or ended sign-in at signing in again;
+/// a server that couldn't be reached at the connection; anything else
+/// says only to try again. Kept short: the error itself is logged, and a
+/// key failure is in Copy Diagnostics with the account's status.
+pub(crate) fn download_failed_sentence(failure: DownloadFailure) -> &'static str {
+    match failure {
+        DownloadFailure::Keys => {
+            "Zmail is showing the preview it has. It couldn't unlock this account's keys: \
+             Settings → Accounts says which, and why."
+        }
+        DownloadFailure::SignIn => {
+            "Zmail is showing the preview it has. Sign in to this account again in Settings → \
+             Accounts, then try again."
+        }
+        DownloadFailure::Unreachable => {
+            "Zmail is showing the preview it has. Check your connection, then try again."
+        }
+        DownloadFailure::Other => "Zmail is showing the preview it has. Try again in a moment.",
+    }
+}
+
 /// The banner over a conversation whose message bodies could not be
-/// downloaded (offline, say): the reader shows the stored previews, and
-/// Retry fetches the bodies again.
-pub(crate) fn download_failed_banner(thread_id: i64) -> Banner {
+/// downloaded: the reader shows the stored previews, the banner says what
+/// can fix it ([`download_failed_sentence`]), and Retry fetches the bodies
+/// again.
+pub(crate) fn download_failed_banner(thread_id: i64, failure: DownloadFailure) -> Banner {
     Banner::new(
         ("download-failed", thread_id as u64),
-        "Zmail is showing the preview it has. Check your connection, then try again.",
+        download_failed_sentence(failure),
     )
     .tone(BannerTone::Caution)
     .title("Couldn't download this message")

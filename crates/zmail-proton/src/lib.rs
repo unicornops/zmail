@@ -9,6 +9,7 @@
 
 mod checkpoint;
 mod events;
+mod failure;
 mod hydrate;
 mod mailbox;
 mod message;
@@ -32,6 +33,7 @@ use zmail_proton_api::{Address, AddressStatus, User};
 pub use checkpoint::{ProtonCheckpoint, RequestCost, StretchCost};
 use events::EventsOutcome;
 pub use events::{EVENT_JITTER, EVENT_PERIOD, event_poll_delay, has_new_events};
+pub use failure::{FailureKind, failure_kind};
 pub use hydrate::{FetchedBodies, fetch_message_bodies};
 pub use send::{OutgoingTrace, UnverifiedContactCard};
 pub use session::{
@@ -202,6 +204,14 @@ pub async fn discover_and_sync(
                 return relist(session, &checkpoint, stored, paging, progress).await;
             }
         };
+        // An address that changed has its keys unlocked again, so the
+        // account's status follows a key fixed or broken on Proton's side
+        // (#718).
+        if let Some(changed) = &applied.changed_addresses {
+            session
+                .addresses_changed(&changed.ids, &changed.addresses)
+                .await;
+        }
         let checkpoint = ProtonCheckpoint {
             event_id: applied.event_id,
             labels: applied.labels.unwrap_or(checkpoint.labels),

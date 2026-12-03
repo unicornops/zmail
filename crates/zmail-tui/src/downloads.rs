@@ -6,12 +6,16 @@
 //! has two downloads at once, and nothing is tried again by itself: only
 //! opening the conversation or `G` starts one. The conversation says while
 //! it downloads, when there is more to download, and when the download
-//! failed and why.
+//! failed and why, pointing at what can fix it by the kind of failure, as
+//! the desktop app's banner does (#718): the account's keys at its sync
+//! report under Setup → Accounts, a refused sign-in at signing in again,
+//! an unreachable server at the connection, anything else at trying again.
 
 use std::sync::Arc;
 
 use tokio::runtime::Handle;
 use zmail_security::terminal::sanitize_line;
+use zmail_setup::accounts::{DownloadFailure, download_failure};
 use zmail_sync::{BodyDownload, SyncService};
 
 use crate::app::{App, Cmd, CommandEntry, Notice, Screen, entry};
@@ -21,7 +25,17 @@ pub const DOWNLOAD_MORE_KEY: &str = "G";
 
 /// What a body download calls when it ends: what it stored, or what went
 /// wrong.
-pub(crate) type DownloadDone = Box<dyn FnOnce(Result<BodyDownload, String>) + Send>;
+pub(crate) type DownloadDone = Box<dyn FnOnce(Result<BodyDownload, DownloadError>) + Send>;
+
+/// Why a body download failed: the kind of failure, which says what can
+/// fix it, and the error's own words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadError {
+    /// The kind of failure.
+    pub failure: DownloadFailure,
+    /// The error, with its whole chain.
+    pub message: String,
+}
 
 /// Starts body downloads: the sync service, or a fake in tests.
 pub(crate) trait BodyDownloader: Send + Sync {
@@ -45,7 +59,10 @@ impl BodyDownloader for SyncDownloads {
             let result = sync
                 .download_thread_bodies_and_wait(account_id, thread_id)
                 .await
-                .map_err(|error| format!("{error:#}"));
+                .map_err(|error| DownloadError {
+                    failure: download_failure(&error),
+                    message: format!("{error:#}"),
+                });
             done(result);
         });
     }
@@ -61,7 +78,7 @@ pub(crate) enum DownloadState {
     /// It stopped at its batch budget with messages still to download.
     MoreToDownload,
     /// It failed, with the error.
-    Failed(String),
+    Failed(DownloadError),
 }
 
 /// What a conversation says about its download, above its messages.
@@ -124,7 +141,7 @@ impl App {
     pub(crate) fn download_finished(
         &mut self,
         thread_id: i64,
-        result: Result<BodyDownload, String>,
+        result: Result<BodyDownload, DownloadError>,
     ) {
         let state = match result {
             Ok(download) if download.more_to_download => DownloadState::MoreToDownload,
@@ -233,11 +250,7 @@ impl App {
                 action: Some((key(), "Download More")),
             }),
             DownloadState::Failed(error) => Some(DownloadBanner {
-                text: format!(
-                    "Couldn't download this conversation: {}. Zmail is showing the preview \
-                     it has. Check your connection, then try again.",
-                    sanitize_line(error.trim_end_matches('.'))
-                ),
+                text: download_failed_text(error),
                 failed: true,
                 action: Some((key(), "Retry")),
             }),
@@ -255,6 +268,36 @@ impl App {
             .is_some_and(|state| matches!(state, DownloadState::Failed(_)));
         let label = if failed { "Retry" } else { "DownldMore" };
         Some(entry(DOWNLOAD_MORE_KEY, label, Cmd::DownloadMore))
+    }
+}
+
+/// What a conversation whose download failed says, by the kind of failure
+/// (#718), with the desktop app's advice. The error is shown with it, as
+/// a terminal has nowhere else to show it, except for a key failure: its
+/// long detail is the account's sync report under Setup → Accounts, which
+/// names the key and why.
+pub(crate) fn download_failed_text(error: &DownloadError) -> String {
+    let why = || sanitize_line(error.message.trim_end_matches('.'));
+    match error.failure {
+        DownloadFailure::Keys => "Couldn't download this conversation: Zmail couldn't unlock this \
+                                  account's keys. Zmail is showing the preview it has. Its sync \
+                                  report in Setup \u{2192} Accounts says which, and why."
+            .to_owned(),
+        DownloadFailure::SignIn => format!(
+            "Couldn't download this conversation: {}. Zmail is showing the preview it has. Sign \
+             in to this account again in Setup \u{2192} Accounts, then try again.",
+            why()
+        ),
+        DownloadFailure::Unreachable => format!(
+            "Couldn't download this conversation: {}. Zmail is showing the preview it has. Check \
+             your connection, then try again.",
+            why()
+        ),
+        DownloadFailure::Other => format!(
+            "Couldn't download this conversation: {}. Zmail is showing the preview it has. Try \
+             again in a moment.",
+            why()
+        ),
     }
 }
 

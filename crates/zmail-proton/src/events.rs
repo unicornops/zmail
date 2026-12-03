@@ -24,6 +24,9 @@
 // as the server sets it. Modified on 2026-11-30 (#641): the next sync
 // starts straight away while events wait, and a label whose mail cannot be
 // listed is added without it, with a warning, instead of failing the sync.
+// Modified on 2026-12-03 (#718): the addresses the events changed are
+// passed on with the addresses read again, so the session unlocks those
+// addresses' keys again, as Bridge's address events refresh its keys.
 
 //! Incremental sync from the account's event stream.
 
@@ -38,7 +41,7 @@ use zmail_core::{
     MailDelta, MailboxRename,
     text::{count_noun, thousands},
 };
-use zmail_proton_api::{Client, Event, EventAction, Label, MessageEvent, MessageMetadata};
+use zmail_proton_api::{Address, Client, Event, EventAction, Label, MessageEvent, MessageMetadata};
 
 use crate::{
     ProtonCheckpoint, address_identities, identities_for,
@@ -106,6 +109,19 @@ pub(crate) struct AppliedEvents {
     /// What to tell the user about the labels whose mail could not be
     /// listed ([`unlisted_labels_warning`]).
     pub(crate) warning: Option<String>,
+    /// The addresses the events changed, when any did: their keys are
+    /// unlocked again (#718).
+    pub(crate) changed_addresses: Option<ChangedAddresses>,
+}
+
+/// The addresses a batch of events changed (created, updated or deleted),
+/// with the account's addresses as Proton has them now.
+#[derive(Debug, Default)]
+pub(crate) struct ChangedAddresses {
+    /// The changed addresses' IDs.
+    pub(crate) ids: BTreeSet<String>,
+    /// Every address of the account, read after the events.
+    pub(crate) addresses: Vec<Address>,
 }
 
 /// What a batch of events changed, for the status line.
@@ -167,7 +183,9 @@ impl ChangeSummary {
 ///   labels read again against the stored label map and the mailboxes the
 ///   mirror holds ([`mailbox_changes`]); a new mailbox's messages are
 ///   listed by label;
-/// - address and user changes read the identities again.
+/// - address and user changes read the identities again, and the changed
+///   addresses are passed on ([`AppliedEvents::changed_addresses`]) for
+///   the session to unlock their keys again.
 ///
 /// Only a refresh request asks for a full resync. `stored` holds the
 /// mirror's mailbox names.
@@ -242,6 +260,7 @@ async fn apply_events_within(
             summary: ChangeSummary::default(),
             backlog,
             warning: None,
+            changed_addresses: None,
         })));
     }
 
@@ -254,6 +273,11 @@ async fn apply_events_within(
         None
     };
     let (identity_for_address, fallback_identity) = address_identities(&addresses, "");
+    let changed_address_ids: BTreeSet<String> = events
+        .iter()
+        .flat_map(Event::address_events)
+        .map(|event| event.id.clone())
+        .collect();
 
     let label_names = label_map(&labels);
     let structure = if labels_changed {
@@ -318,6 +342,10 @@ async fn apply_events_within(
         summary,
         backlog,
         warning: unlisted_labels_warning(&unlisted),
+        changed_addresses: (!changed_address_ids.is_empty()).then_some(ChangedAddresses {
+            ids: changed_address_ids,
+            addresses,
+        }),
     })))
 }
 

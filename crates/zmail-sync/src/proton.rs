@@ -308,7 +308,9 @@ impl SyncService {
         // naming the key and why, until the keys unlock again (#704). The
         // first sync of a session unlocks them if nothing has yet; after
         // that, opening or sending mail unlocks them and asks for a sync
-        // when what it found changed (`Self::report_key_change`).
+        // when what it found changed (`Self::report_key_change`), and an
+        // address event read by this sync unlocked that address's keys
+        // again (#718).
         session.check_keys().await;
         if let Some(warning) = session.key_warning() {
             detail = format!("{}. {warning}", detail.trim_end_matches('.'));
@@ -1807,6 +1809,73 @@ mod tests {
                 .detail
                 .contains("Proton key with ID addr-2-key could not be unlocked")
         );
+        drop(server);
+    }
+
+    /// Issue #718: an address event unlocks that address's keys again, so
+    /// the account's status follows a key fixed or broken on Proton's
+    /// side at the sync that reads the event, without signing in again.
+    #[test]
+    fn an_address_event_updates_the_key_warning_in_the_status() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Stage 0: old@'s key is broken. Stage 1: it was fixed, and an
+        // event says the address changed. Stage 2: it broke again.
+        let stage = Arc::new(AtomicUsize::new(0));
+        let runtime = runtime();
+        let server = {
+            let stage = stage.clone();
+            runtime.block_on(MockServer::start(move |request, _| {
+                let stage = stage.load(Ordering::SeqCst);
+                let path = request.path.split('?').next().unwrap_or_default();
+                match (request.method.as_str(), path) {
+                    ("GET", "/core/v4/addresses") => {
+                        let old_key = if stage == 1 { ADDRESS_KEY } else { "not a key" };
+                        ok(serde_json::json!({"Addresses": [
+                            address("addr-1", "rob@proton.test", ADDRESS_KEY),
+                            address("addr-2", "old@proton.test", old_key),
+                        ]}))
+                    }
+                    ("GET", "/core/v4/events/e0") if stage >= 1 => {
+                        ok(serde_json::json!({"EventID": "e1", "More": 0,
+                            "Addresses": [{"ID": "addr-2", "Action": 2}]}))
+                    }
+                    ("GET", "/core/v4/events/e1") if stage >= 2 => {
+                        ok(serde_json::json!({"EventID": "e2", "More": 0,
+                            "Addresses": [{"ID": "addr-2", "Action": 2}]}))
+                    }
+                    ("GET", "/core/v4/events/e0" | "/core/v4/events/e1" | "/core/v4/events/e2") => {
+                        let id = path.rsplit('/').next().unwrap_or_default();
+                        ok(serde_json::json!({"EventID": id, "More": 0}))
+                    }
+                    _ => account_reply(request, &serde_json::json!([]))
+                        .unwrap_or_else(|| panic!("unexpected request {:?}", request.path)),
+                }
+            }))
+        };
+        let (store, service, account_id) = synced_proton_account(&runtime, &server);
+        let broken = "Zmail could not unlock the keys of old@proton.test, so its mail cannot be \
+                      read and Zmail cannot send from it: Proton key with ID addr-2-key could \
+                      not be unlocked";
+
+        service.sync_account_and_wait(account_id).expect("synced");
+        let status = sync_status(&store, account_id);
+        assert!(status.detail.contains(broken), "{:?}", status.detail);
+
+        stage.store(1, Ordering::SeqCst);
+        service.sync_account_and_wait(account_id).expect("synced");
+        let status = sync_status(&store, account_id);
+        assert_eq!(status.phase, zmail_core::SyncPhase::Idle);
+        assert!(
+            !status.detail.contains("could not unlock"),
+            "{:?}",
+            status.detail
+        );
+
+        stage.store(2, Ordering::SeqCst);
+        service.sync_account_and_wait(account_id).expect("synced");
+        let status = sync_status(&store, account_id);
+        assert!(status.detail.contains(broken), "{:?}", status.detail);
         drop(server);
     }
 }

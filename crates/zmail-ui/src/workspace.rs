@@ -31,6 +31,7 @@ use zmail_core::{
 use zmail_notify::ThreadRef;
 use zmail_security::SecretStore;
 use zmail_security::mailto::MailtoDraft;
+use zmail_setup::accounts::DownloadFailure;
 use zmail_store::LocalStore;
 use zmail_sync::SyncService;
 
@@ -56,9 +57,9 @@ pub(crate) enum BodyDownloadOutcome {
     /// The download stopped at its batch budget with messages still to
     /// download (#641): "More to download".
     MoreToDownload,
-    /// The download failed (offline, say): "Couldn't download this
-    /// message".
-    Failed,
+    /// The download failed: "Couldn't download this message", saying
+    /// what can fix it by the kind of failure (#718).
+    Failed(DownloadFailure),
 }
 
 use super::{DetailMode, InitialView, ListMode, WorkspaceView};
@@ -499,7 +500,7 @@ impl WorkspaceView {
                 }
                 match initial_view {
                     InitialView::ThreadDownloadFailed(_) => {
-                        view.body_download_failed = Some(thread_id);
+                        view.body_download_failed = Some((thread_id, DownloadFailure::Unreachable));
                     }
                     InitialView::ThreadMoreToDownload(_) => {
                         view.body_download_more = Some(thread_id);
@@ -778,8 +779,10 @@ impl WorkspaceView {
                 .map(|reply| reply.compose.clone()),
             sender_warnings: self.sender_warnings,
             remote_content_messages: self.remote_content_messages.clone(),
-            download_failed: self.body_download_failed.is_some()
-                && self.body_download_failed == self.selected_thread_id,
+            download_failed: self
+                .body_download_failed
+                .filter(|(thread_id, _)| Some(*thread_id) == self.selected_thread_id)
+                .map(|(_, failure)| failure),
             more_to_download: self.body_download_more.is_some()
                 && self.body_download_more == self.selected_thread_id,
             follow_up: self
@@ -1836,11 +1839,12 @@ impl WorkspaceView {
     /// Fetches the bodies of the selected thread's un-hydrated messages on
     /// demand; the reader shows the preview until the body lands.
     ///
-    /// When the download fails (offline, say) the reader keeps showing the
-    /// stored preview, with a "Couldn't download this message" banner and
-    /// Retry above it. When it stops at its batch budget with messages
-    /// still to download (#641), a "More to download" banner says so, with
-    /// Download More.
+    /// When the download fails the reader keeps showing the stored
+    /// preview, with a "Couldn't download this message" banner and Retry
+    /// above it; the banner says what can fix it by the kind of failure
+    /// (#718: the account's keys, signing in again, the connection). When
+    /// it stops at its batch budget with messages still to download
+    /// (#641), a "More to download" banner says so, with Download More.
     pub(crate) fn hydrate_selected_thread_bodies(&mut self, cx: &mut Context<Self>) {
         let (Some(account_id), Some(thread_id)) =
             (self.selected_account_id, self.selected_thread_id)
@@ -1864,11 +1868,11 @@ impl WorkspaceView {
                 Ok(download) if download.more_to_download => BodyDownloadOutcome::MoreToDownload,
                 Ok(_) => BodyDownloadOutcome::Downloaded,
                 Err(error) => {
-                    // The banner asks to check the connection; why it
-                    // failed (a Proton key that does not unlock, say) is
-                    // logged rather than dropped (#704).
+                    // The banner says what can fix it by the kind of
+                    // failure (#718); why it failed (a Proton key that does
+                    // not unlock, say) is logged rather than dropped (#704).
                     eprintln!("{}", body_download_failure(thread_id, &error));
-                    BodyDownloadOutcome::Failed
+                    BodyDownloadOutcome::Failed(zmail_setup::accounts::download_failure(&error))
                 }
             };
             let _ = this.update(cx, |view, cx| {
@@ -1888,12 +1892,16 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let others = |slot: Option<i64>| slot.filter(|id| *id != thread_id);
-        self.body_download_failed = others(self.body_download_failed);
+        self.body_download_failed = self
+            .body_download_failed
+            .filter(|(failed, _)| *failed != thread_id);
         self.body_download_more = others(self.body_download_more);
         match outcome {
             BodyDownloadOutcome::Downloaded => {}
             BodyDownloadOutcome::MoreToDownload => self.body_download_more = Some(thread_id),
-            BodyDownloadOutcome::Failed => self.body_download_failed = Some(thread_id),
+            BodyDownloadOutcome::Failed(failure) => {
+                self.body_download_failed = Some((thread_id, failure));
+            }
         }
         self.refresh_from_store(cx);
         cx.notify();
@@ -1907,7 +1915,10 @@ impl WorkspaceView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.body_download_failed == Some(action.thread_id) {
+        if self
+            .body_download_failed
+            .is_some_and(|(thread_id, _)| thread_id == action.thread_id)
+        {
             self.body_download_failed = None;
         }
         if self.body_download_more == Some(action.thread_id) {

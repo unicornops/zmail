@@ -6,10 +6,21 @@ use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 
 use super::{Setup, click, focus, open_workspace, search_input, selected_thread};
 use crate::WorkspaceView;
+use crate::reader::banners::download_failed_sentence;
 use crate::search::SearchScopeState;
 use crate::workspace::BodyDownloadOutcome;
+use zmail_setup::accounts::DownloadFailure;
 
 fn download_failed_shown(view: &Entity<WorkspaceView>, cx: &mut VisualTestContext) -> bool {
+    download_failure_shown(view, cx).is_some()
+}
+
+/// The kind of failure the reader's download-failed banner is for, if it
+/// shows one.
+fn download_failure_shown(
+    view: &Entity<WorkspaceView>,
+    cx: &mut VisualTestContext,
+) -> Option<DownloadFailure> {
     cx.read_entity(view, |view, cx| {
         view.reader.read(cx).state().download_failed
     })
@@ -20,7 +31,11 @@ fn a_failed_body_download_says_so_with_retry(cx: &mut TestAppContext) {
     let (view, cx, harness) = open_workspace(cx, Setup::Mail);
     let thread_id = selected_thread(&view, cx).expect("a conversation is open");
     view.update(cx, |view, cx| {
-        view.body_download_finished(thread_id, BodyDownloadOutcome::Failed, cx)
+        view.body_download_finished(
+            thread_id,
+            BodyDownloadOutcome::Failed(DownloadFailure::Unreachable),
+            cx,
+        )
     });
     cx.run_until_parked();
     assert!(download_failed_shown(&view, cx));
@@ -43,11 +58,77 @@ fn a_failed_body_download_says_so_with_retry(cx: &mut TestAppContext) {
 
     // A download that works clears it too.
     view.update(cx, |view, cx| {
-        view.body_download_finished(thread_id, BodyDownloadOutcome::Failed, cx);
+        view.body_download_finished(
+            thread_id,
+            BodyDownloadOutcome::Failed(DownloadFailure::Unreachable),
+            cx,
+        );
         view.body_download_finished(thread_id, BodyDownloadOutcome::Downloaded, cx);
     });
     cx.run_until_parked();
     assert!(!download_failed_shown(&view, cx));
+}
+
+/// Issue #718: the banner says what can fix the failure, by its kind, and
+/// the reader shows the kind the last download of that conversation hit.
+#[gpui::test]
+fn a_failed_body_download_says_what_can_fix_it(cx: &mut TestAppContext) {
+    let (view, cx, _harness) = open_workspace(cx, Setup::Mail);
+    let thread_id = selected_thread(&view, cx).expect("a conversation is open");
+    for failure in [
+        DownloadFailure::Keys,
+        DownloadFailure::SignIn,
+        DownloadFailure::Unreachable,
+        DownloadFailure::Other,
+    ] {
+        view.update(cx, |view, cx| {
+            view.body_download_finished(thread_id, BodyDownloadOutcome::Failed(failure), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(download_failure_shown(&view, cx), Some(failure));
+        assert!(cx.debug_bounds("reader-download-retry").is_some());
+    }
+}
+
+/// Issue #718: a key failure points at the account's status, which names
+/// the key and why, not at the connection.
+#[test]
+fn a_key_failure_points_at_the_account_status() {
+    assert_eq!(
+        download_failed_sentence(DownloadFailure::Keys),
+        "Zmail is showing the preview it has. It couldn't unlock this account's keys: \
+         Settings → Accounts says which, and why."
+    );
+}
+
+/// Issue #718: a network failure points at the connection.
+#[test]
+fn a_network_failure_points_at_the_connection() {
+    assert_eq!(
+        download_failed_sentence(DownloadFailure::Unreachable),
+        "Zmail is showing the preview it has. Check your connection, then try again."
+    );
+}
+
+/// Issue #718: a refused or ended sign-in points at signing in again.
+#[test]
+fn a_sign_in_failure_points_at_signing_in_again() {
+    assert_eq!(
+        download_failed_sentence(DownloadFailure::SignIn),
+        "Zmail is showing the preview it has. Sign in to this account again in Settings → \
+         Accounts, then try again."
+    );
+}
+
+/// Issue #718: any other failure says only to try again, blaming nothing.
+#[test]
+fn any_other_failure_gets_a_neutral_line() {
+    let sentence = download_failed_sentence(DownloadFailure::Other);
+    assert_eq!(
+        sentence,
+        "Zmail is showing the preview it has. Try again in a moment."
+    );
+    assert!(!sentence.contains("connection"));
 }
 
 fn more_to_download_shown(view: &Entity<WorkspaceView>, cx: &mut VisualTestContext) -> bool {
@@ -97,7 +178,11 @@ fn a_conversation_with_more_to_download_says_so(cx: &mut TestAppContext) {
     assert!(!more_to_download_shown(&view, cx));
     view.update(cx, |view, cx| {
         view.body_download_finished(thread_id, BodyDownloadOutcome::MoreToDownload, cx);
-        view.body_download_finished(thread_id, BodyDownloadOutcome::Failed, cx);
+        view.body_download_finished(
+            thread_id,
+            BodyDownloadOutcome::Failed(DownloadFailure::Unreachable),
+            cx,
+        );
     });
     cx.run_until_parked();
     assert!(!more_to_download_shown(&view, cx));

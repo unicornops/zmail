@@ -770,7 +770,7 @@ pub enum Notice {
         /// The conversation.
         thread_id: i64,
         /// What it stored, or what went wrong.
-        result: Result<zmail_sync::BodyDownload, String>,
+        result: Result<zmail_sync::BodyDownload, crate::downloads::DownloadError>,
     },
     /// An account's Snoozed folder was made on the server, or couldn't
     /// be, for a snooze waiting on it.

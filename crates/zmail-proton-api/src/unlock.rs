@@ -14,6 +14,10 @@
 // and say why (#694). Once the user keys open, an address key that does
 // not unlock is a key error, never a wrong password, and the reason is kept
 // in `UnlockedAccount::address_failures`.
+// Modified by UnicornOps on 2026-12-03: one address's keys can be unlocked
+// again on their own (`unlock_address`), for an address that changed on
+// Proton's side (#718); the unlocked key rings are shared (`Arc`), so a
+// session's keys can be updated without copying the rest.
 
 //! Unlocking an account: the user keys, then each address's keys.
 //!
@@ -25,8 +29,11 @@
 //!    this is the secret Zmail stores, never the password.
 //! 3. Unlock the user keys with it, then every address's keys with the user
 //!    keys (token) or the salted key password (legacy) ([`unlock`]).
+//!
+//! When an address changes on Proton's side, its keys alone can be unlocked
+//! again with the user keys already unlocked ([`unlock_address`]).
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use crate::{
     address::Address,
@@ -76,16 +83,53 @@ impl Client {
 }
 
 /// The unlocked user keys and, per address ID, that address's keys.
+///
+/// The key rings are shared, so an account whose address changed can be
+/// rebuilt with that address's keys unlocked again and the rest as they
+/// were, without copying any secret key.
 #[derive(Debug)]
 pub struct UnlockedAccount {
     /// The user keys.
-    pub user: KeyRing,
+    pub user: Arc<KeyRing>,
     /// The address keys, by address ID. Addresses whose keys could not be
     /// unlocked are missing.
-    pub addresses: HashMap<String, KeyRing>,
+    pub addresses: HashMap<String, Arc<KeyRing>>,
     /// Why each address that has keys but none unlocked is missing from
     /// [`UnlockedAccount::addresses`], by address ID.
     pub address_failures: HashMap<String, KeyUnlockError>,
+}
+
+/// What unlocking one address's keys found.
+#[derive(Debug)]
+pub enum AddressUnlock {
+    /// At least one of its keys unlocked.
+    Unlocked(KeyRing),
+    /// It has active keys, and none unlocked: the failure that explains
+    /// why.
+    Failed(KeyUnlockError),
+    /// It has no active key to try.
+    NoKeys,
+}
+
+/// Unlocks one address's keys with the user keys (token) or the salted
+/// key password (legacy), as [`unlock`] does for each address. The user
+/// keys have opened, so the password is right: a key that does not
+/// unlock is a key error naming the key, never a wrong password.
+pub fn unlock_address(
+    address: &Address,
+    user_keyring: &KeyRing,
+    salted_key_pass: &SaltedKeyPass,
+) -> AddressUnlock {
+    let (keyring, failures) = address
+        .keys
+        .unlock_each(salted_key_pass.as_bytes(), Some(user_keyring));
+    if !keyring.is_empty() {
+        return AddressUnlock::Unlocked(keyring);
+    }
+    match deciding_failure(failures) {
+        Some(failure) => AddressUnlock::Failed(failure),
+        None => AddressUnlock::NoKeys,
+    }
 }
 
 /// Unlocks the user keys, then the address keys (`Unlock`). Fails if no
@@ -106,27 +150,34 @@ pub fn unlock(
     let mut address_failures = HashMap::new();
     let mut first_failure = None;
     for address in addresses {
-        let (keyring, failures) = address
-            .keys
-            .unlock_each(salted_key_pass.as_bytes(), Some(&user_keyring));
-        if !keyring.is_empty() {
-            unlocked.insert(address.id.clone(), keyring);
-        } else if let Some(failure) = deciding_failure(failures) {
-            first_failure.get_or_insert_with(|| failure.clone());
-            address_failures.insert(address.id.clone(), failure);
+        match unlock_address(address, &user_keyring, salted_key_pass) {
+            AddressUnlock::Unlocked(keyring) => {
+                unlocked.insert(address.id.clone(), Arc::new(keyring));
+            }
+            AddressUnlock::Failed(failure) => {
+                first_failure.get_or_insert_with(|| failure.clone());
+                address_failures.insert(address.id.clone(), failure);
+            }
+            AddressUnlock::NoKeys => {}
         }
     }
     if unlocked.is_empty() {
-        return Err(match first_failure {
-            Some(failure) => Error::KeyUnlock(failure),
-            None => Error::Key("failed to unlock any address keys".to_owned()),
-        });
+        return Err(no_address_unlocked(first_failure));
     }
     Ok(UnlockedAccount {
-        user: user_keyring,
+        user: Arc::new(user_keyring),
         addresses: unlocked,
         address_failures,
     })
+}
+
+/// The error for an account none of whose addresses unlocked: the first
+/// address's failure, if any address had a key to try.
+pub fn no_address_unlocked(first_failure: Option<KeyUnlockError>) -> Error {
+    match first_failure {
+        Some(failure) => Error::KeyUnlock(failure),
+        None => Error::Key("failed to unlock any address keys".to_owned()),
+    }
 }
 
 #[cfg(test)]
@@ -298,5 +349,43 @@ mod tests {
         assert_eq!(failure.key_id, "garbled");
         assert_eq!(failure.failure, KeyUnlockFailure::Malformed);
         assert_eq!(account.address_failures.len(), 1);
+    }
+
+    /// #718: one address's keys unlock on their own with the user keys,
+    /// saying why when none does, and that there was nothing to try when it
+    /// has no active key.
+    #[test]
+    fn unlocks_one_address_with_the_user_keys() {
+        let key_pass = SaltedKeyPass::from_secret("password");
+        let user_keyring = Keys(vec![key("user", USER_KEY_PASSWORD)])
+            .unlock(key_pass.as_bytes(), None)
+            .expect("the user key opens");
+        let address = |keys| Address {
+            id: "addr".to_owned(),
+            keys: Keys(keys),
+            ..Address::default()
+        };
+
+        let unlocked = unlock_address(&address(vec![address_key()]), &user_keyring, &key_pass);
+        assert!(
+            matches!(&unlocked, AddressUnlock::Unlocked(keyring) if keyring.len() == 1),
+            "{unlocked:?}"
+        );
+        let failed = unlock_address(
+            &address(vec![key("garbled", "not a key")]),
+            &user_keyring,
+            &key_pass,
+        );
+        let AddressUnlock::Failed(failure) = failed else {
+            panic!("expected a failure, got {failed:?}");
+        };
+        assert_eq!(failure.key_id, "garbled");
+        assert_eq!(failure.failure, KeyUnlockFailure::Malformed);
+        let mut inactive = key("inactive", USER_KEY_PASSWORD);
+        inactive.active = false;
+        assert!(matches!(
+            unlock_address(&address(vec![inactive]), &user_keyring, &key_pass),
+            AddressUnlock::NoKeys
+        ));
     }
 }

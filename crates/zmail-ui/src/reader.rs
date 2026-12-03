@@ -34,7 +34,7 @@
 
 mod actions;
 mod attachments;
-mod banners;
+pub(crate) mod banners;
 mod body;
 mod conversation;
 mod header;
@@ -62,6 +62,7 @@ use gpui::{
     ListState, MouseButton, Render, Role, Subscription, Window, div, list, prelude::*, px, rgb,
 };
 use zmail_core::{MailboxSummary, ThreadView, preferences::SenderWarnings, time::HourCycle};
+use zmail_setup::accounts::DownloadFailure;
 
 use self::actions::{action_bar_buttons, more_menu_items};
 use self::body::{BodyContext, BodyModel, BodySelection};
@@ -148,9 +149,10 @@ pub(crate) struct ReaderState {
     pub(crate) sender_warnings: SenderWarnings,
     /// Messages whose remote content the user chose to load this session.
     pub(crate) remote_content_messages: std::collections::HashSet<i64>,
-    /// The conversation's message bodies could not be downloaded: a
-    /// banner over it says so, with Retry.
-    pub(crate) download_failed: bool,
+    /// The conversation's message bodies could not be downloaded, and
+    /// what kind of failure it was: a banner over it says so, with what
+    /// can fix it (#718) and Retry.
+    pub(crate) download_failed: Option<DownloadFailure>,
     /// The download stopped at its batch budget with messages still to
     /// download (#641): a banner over it says so, with Download More.
     pub(crate) more_to_download: bool,
@@ -801,22 +803,25 @@ impl Render for ReaderView {
             )
             .when_some(
                 thread
-                    .filter(|_| shows_list && self.state.download_failed)
-                    .map(|thread| thread.id),
-                |this, thread_id| {
+                    .filter(|_| shows_list)
+                    .zip(self.state.download_failed)
+                    .map(|(thread, failure)| (thread.id, failure)),
+                |this, (thread_id, failure)| {
                     this.child(
                         div()
                             .flex_none()
                             .px_4()
                             .pt_3()
-                            .child(banners::download_failed_banner(thread_id)),
+                            .child(banners::download_failed_banner(thread_id, failure)),
                     )
                 },
             )
             .when_some(
                 thread
                     .filter(|_| {
-                        shows_list && self.state.more_to_download && !self.state.download_failed
+                        shows_list
+                            && self.state.more_to_download
+                            && self.state.download_failed.is_none()
                     })
                     .map(|thread| thread.id),
                 |this, thread_id| {

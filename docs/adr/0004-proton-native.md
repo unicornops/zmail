@@ -409,6 +409,38 @@ the keys unlock. Copy Diagnostics also lists the last error of each
 outbox message that is retrying or failed, redacted as the rest of the
 report is and with the message's recipients and subject hidden too.
 
+**Address keys unlocked again when an address changes (December 3,
+2026).** Keys are no longer unlocked only once a session (#718). When the
+event stream says an address was created, changed or deleted, the sync
+that reads the event unlocks that address's keys again with the user keys
+already unlocked, from the addresses it reads anyway for the identities;
+the other addresses keep the keys they had, and nothing is asked of
+Proton for it. A deleted address's keys go. The key warning follows, so a
+key fixed on Proton's side leaves the account's status at that sync, and
+one that stopped unlocking joins it, without Sign In Again or a restart.
+If the change leaves no address unlocked, the status says the account's
+keys did not unlock, as a full unlock would, and the next use unlocks
+them all again. Keys whose last unlock failed outright have no user keys
+to unlock an address with, so an address event unlocks them all again;
+keys not unlocked yet this session are left to their first use. The
+unlock runs off the async workers, and only key IDs, fingerprints and
+addresses reach the status, never key material. A user event (the user
+keys changed) does not unlock anything again: a failed unlock is still
+retried by the next send or body download.
+
+The reader's "Couldn't download this message" banner says what can fix a
+failed body download by the kind of failure, where it always asked to
+check the connection: the account's keys point at the account's status
+in Settings → Accounts (the terminal UI: its sync report in Setup →
+Accounts), which names the key and why; a refused or ended sign-in at
+signing in again; a server that couldn't be reached at the connection;
+anything else says only to try again. The kind comes from the error's
+type where it says (a Proton key, network or session error), otherwise
+from its words, as the account's own sync failures are read. The banner
+stays short: the error itself is on stderr, and the terminal UI, which
+has no stderr to show, keeps it in the banner except for a key failure,
+whose detail is in the account's status.
+
 **SRP password hash versions, as Bridge (November 11, 2026).** Bridge
 signs in through go-proton-api's `NewClientWithLoginWithHVToken`, which
 passes the `Version` from `/auth/v4/info` straight to go-srp's `NewAuth`.

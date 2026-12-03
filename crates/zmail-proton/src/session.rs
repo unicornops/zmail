@@ -33,6 +33,12 @@
 //! session unlocks the keys if nothing has yet
 //! ([`ProtonSession::check_keys`]), so the report says so before mail is
 //! opened or sent.
+//!
+//! When an event says an address changed (its keys, say), that address's
+//! keys alone are unlocked again with the user keys already unlocked
+//! ([`ProtonSession::addresses_changed`], #718), and the key warning
+//! follows: a key fixed on Proton's side leaves the account's status, and
+//! one that stopped unlocking joins it, without signing in again.
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -45,10 +51,11 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 use zmail_proton_api::{
-    Auth, Client, ClientConfig, Error, KeyUnlockError, Manager, SaltedKeyPass, UnlockedAccount,
+    Address, AddressUnlock, Auth, Client, ClientConfig, Error, KeyUnlockError, Manager,
+    SaltedKeyPass, UnlockedAccount,
 };
 use zmail_security::{SecretSlot, SecretStore};
 
@@ -62,8 +69,11 @@ pub struct ProtonSession {
     /// Recipients whose contact card did not verify at the last send.
     contact_warnings: ContactWarnings,
     /// The unlocked user and address keys, unlocked on first use and kept
-    /// in memory only for the session's lifetime (zeroized on drop).
-    keys: OnceCell<Arc<UnlockedAccount>>,
+    /// in memory only for the session's lifetime (zeroized on drop). An
+    /// address that changes has its keys unlocked again
+    /// ([`Self::addresses_changed`]). The lock is held while they unlock,
+    /// so they are never unlocked twice at once.
+    keys: Mutex<Option<Arc<UnlockedAccount>>>,
     /// What the last attempt to unlock `keys` found.
     key_status: KeyStatus,
 }
@@ -87,30 +97,119 @@ impl ProtonSession {
     /// report ([`Self::key_warning`]): a failed unlock is tried again the
     /// next time the keys are needed, and the report follows.
     pub async fn unlocked_keys(&self) -> Result<Arc<UnlockedAccount>> {
-        self.keys
-            .get_or_try_init(|| async {
-                let user = self.client.get_user().await?;
-                let addresses = self.client.get_addresses().await?;
-                let emails: HashMap<String, String> = addresses
-                    .iter()
-                    .map(|address| (address.id.clone(), address.email.clone()))
-                    .collect();
-                let key_pass = self.key_pass.clone();
-                let unlocked = tokio::task::spawn_blocking(move || {
-                    zmail_proton_api::unlock(&user, &addresses, &key_pass)
-                })
-                .await
-                .context("the key unlock task stopped")?;
-                // Only the unlock itself is a key failure: a request that
-                // failed above says nothing about the keys.
-                self.key_status.record(match &unlocked {
-                    Ok(account) => address_keys_warning(&account.address_failures, &emails),
-                    Err(error) => Some(user_keys_warning(error)),
-                });
-                anyhow::Ok(Arc::new(unlocked?))
-            })
-            .await
+        let mut keys = self.keys.lock().await;
+        if let Some(account) = keys.as_ref() {
+            return Ok(account.clone());
+        }
+        let user = self.client.get_user().await?;
+        let addresses = self.client.get_addresses().await?;
+        let emails = address_emails(&addresses);
+        let key_pass = self.key_pass.clone();
+        let unlocked = tokio::task::spawn_blocking(move || {
+            zmail_proton_api::unlock(&user, &addresses, &key_pass)
+        })
+        .await
+        .context("the key unlock task stopped")?;
+        // Only the unlock itself is a key failure: a request that failed
+        // above says nothing about the keys.
+        self.key_status.record(match &unlocked {
+            Ok(account) => address_keys_warning(&account.address_failures, &emails),
+            Err(error) => Some(user_keys_warning(error)),
+        });
+        let account = Arc::new(unlocked?);
+        *keys = Some(account.clone());
+        Ok(account)
+    }
+
+    /// Unlocks again the keys of the addresses an event changed (#718),
+    /// by address ID; `addresses` are the account's addresses as Proton
+    /// has them now. Only those addresses' keys are unlocked, with the
+    /// user keys already unlocked; the rest stay as they are. An address
+    /// no longer in `addresses` was deleted, and its keys go.
+    ///
+    /// The key warning follows ([`Self::key_warning`]): an address whose
+    /// keys unlock now leaves it, and one whose keys stopped unlocking
+    /// joins it, so the account's status says so at the sync that read the
+    /// event. Keys not unlocked yet this session are left to their first
+    /// use; keys whose last unlock failed (no user key or no address
+    /// unlocked) are unlocked again in full, as there are no user keys to
+    /// unlock the address with.
+    ///
+    /// The unlock is local CPU work and runs off the async workers.
+    pub async fn addresses_changed(&self, changed: &BTreeSet<String>, addresses: &[Address]) {
+        if changed.is_empty() {
+            return;
+        }
+        let mut keys = self.keys.lock().await;
+        let Some(account) = keys.clone() else {
+            drop(keys);
+            if self.key_status.tried() {
+                // Recorded in the key status when it is a key failure; a
+                // request that fails leaves the keys to their next use.
+                let _ = self.unlocked_keys().await;
+            }
+            return;
+        };
+        let to_unlock: Vec<Address> = addresses
+            .iter()
+            .filter(|address| changed.contains(&address.id))
             .cloned()
+            .collect();
+        let user = account.user.clone();
+        let key_pass = self.key_pass.clone();
+        let Ok(unlocked) = tokio::task::spawn_blocking(move || {
+            to_unlock
+                .iter()
+                .map(|address| {
+                    let unlock = zmail_proton_api::unlock_address(address, &user, &key_pass);
+                    (address.id.clone(), unlock)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        else {
+            // The task stopped: the keys stay as they were.
+            return;
+        };
+
+        let mut address_keys = account.addresses.clone();
+        let mut address_failures = account.address_failures.clone();
+        for id in changed {
+            address_keys.remove(id);
+            address_failures.remove(id);
+        }
+        for (id, unlock) in unlocked {
+            match unlock {
+                AddressUnlock::Unlocked(keyring) => {
+                    address_keys.insert(id, Arc::new(keyring));
+                }
+                AddressUnlock::Failed(failure) => {
+                    address_failures.insert(id, failure);
+                }
+                AddressUnlock::NoKeys => {}
+            }
+        }
+        if address_keys.is_empty() {
+            // As a full unlock would: no address unlocks, so nothing can be
+            // read or sent, and the next use of the keys tries them all.
+            let first = addresses
+                .iter()
+                .find_map(|address| address_failures.get(&address.id).cloned());
+            self.key_status.record(Some(user_keys_warning(
+                &zmail_proton_api::no_address_unlocked(first),
+            )));
+            *keys = None;
+            return;
+        }
+        self.key_status.record(address_keys_warning(
+            &address_failures,
+            &address_emails(addresses),
+        ));
+        *keys = Some(Arc::new(UnlockedAccount {
+            user: account.user.clone(),
+            addresses: address_keys,
+            address_failures,
+        }));
     }
 
     /// Unlocks the keys if no unlock has been tried this session, so the
@@ -282,6 +381,14 @@ impl KeyStatus {
     fn changed(&self) -> bool {
         self.state().changed
     }
+}
+
+/// Each address's email, by address ID, for the key warning.
+fn address_emails(addresses: &[Address]) -> HashMap<String, String> {
+    addresses
+        .iter()
+        .map(|address| (address.id.clone(), address.email.clone()))
+        .collect()
 }
 
 /// The most addresses a key warning names; the rest are counted.
@@ -655,7 +762,7 @@ impl ProtonSessions {
             signed_out,
             tokens,
             contact_warnings: ContactWarnings::default(),
-            keys: OnceCell::new(),
+            keys: Mutex::new(None),
             key_status: KeyStatus::default(),
         })
     }
@@ -1008,7 +1115,7 @@ mod tests {
             signed_out: Arc::new(AtomicBool::new(false)),
             tokens: Arc::new(RefreshTokenSlot::new(InMemorySecretStore::shared(), 1)),
             contact_warnings: ContactWarnings::default(),
-            keys: OnceCell::new(),
+            keys: Mutex::new(None),
             key_status: KeyStatus::default(),
         };
         (manager, session)
@@ -1161,5 +1268,229 @@ mod tests {
              b@x.test: Proton key FPkc could not be unlocked: its key token did not decrypt \
              or verify with the user keys (bad token); and 1 more"
         );
+    }
+
+    // Issue #718: an address that changes on Proton's side has its keys
+    // unlocked again, and the key warning follows.
+
+    /// The addresses as Proton's events would read them.
+    fn addresses(values: &[serde_json::Value]) -> Vec<Address> {
+        serde_json::from_value(serde_json::Value::Array(values.to_vec())).expect("addresses")
+    }
+
+    /// The changed address IDs.
+    fn ids(ids: &[&str]) -> BTreeSet<String> {
+        ids.iter().map(|id| (*id).to_owned()).collect()
+    }
+
+    /// A session whose keys were unlocked from `initial` (the user key
+    /// opens), with the server that answered.
+    async fn unlocked_session(
+        initial: serde_json::Value,
+    ) -> (zmail_proton_api::mock::MockServer, Manager, ProtonSession) {
+        let server = zmail_proton_api::mock::MockServer::start(move |request, _| {
+            match request.path.split('?').next().unwrap_or_default() {
+                "/core/v4/users" => user_reply(true),
+                "/core/v4/addresses" => ok(serde_json::json!({"Addresses": initial.clone()})),
+                other => panic!("unexpected request {other}"),
+            }
+        })
+        .await;
+        let (manager, session) = session_on(&server);
+        session.check_keys().await;
+        (server, manager, session)
+    }
+
+    /// An address event that fixes a key takes the address out of the
+    /// warning, and its keys are unlocked, without asking Proton anything.
+    #[tokio::test]
+    async fn an_address_event_that_fixes_a_key_clears_the_warning() {
+        let (server, _manager, session) = unlocked_session(serde_json::json!([
+            good_address("addr-1", "me@proton.test"),
+            broken_address("addr-2", "old@proton.test"),
+        ]))
+        .await;
+        assert!(
+            session
+                .key_warning()
+                .expect("a warning")
+                .contains("old@proton.test")
+        );
+        let requests = server.requests().len();
+
+        session
+            .addresses_changed(
+                &ids(&["addr-2"]),
+                &addresses(&[
+                    good_address("addr-1", "me@proton.test"),
+                    good_address("addr-2", "old@proton.test"),
+                ]),
+            )
+            .await;
+        assert!(session.key_warning_changed(), "the status is out of date");
+        assert_eq!(session.key_warning(), None);
+        let keys = session.unlocked_keys().await.expect("unlocked");
+        assert!(keys.addresses.contains_key("addr-2"));
+        assert!(keys.address_failures.is_empty());
+        assert_eq!(server.requests().len(), requests, "nothing asked");
+    }
+
+    /// An address event that breaks a key adds the address to the
+    /// warning, with the key and why; the other address still unlocks.
+    #[tokio::test]
+    async fn an_address_event_that_breaks_a_key_adds_it_to_the_warning() {
+        let (_server, _manager, session) = unlocked_session(serde_json::json!([
+            good_address("addr-1", "me@proton.test"),
+            good_address("addr-2", "old@proton.test"),
+        ]))
+        .await;
+        assert_eq!(session.key_warning(), None);
+
+        session
+            .addresses_changed(
+                &ids(&["addr-2"]),
+                &addresses(&[
+                    good_address("addr-1", "me@proton.test"),
+                    broken_address("addr-2", "old@proton.test"),
+                ]),
+            )
+            .await;
+        assert!(session.key_warning_changed());
+        let warning = session.key_warning().expect("a warning");
+        assert!(
+            warning.starts_with(
+                "Zmail could not unlock the keys of old@proton.test, so its mail cannot be \
+                 read and Zmail cannot send from it: Proton key with ID addr-2-key could not \
+                 be unlocked: Zmail could not read it ("
+            ),
+            "{warning}"
+        );
+        let keys = session.unlocked_keys().await.expect("unlocked");
+        assert!(keys.addresses.contains_key("addr-1"));
+        assert!(!keys.addresses.contains_key("addr-2"));
+    }
+
+    /// Only the addresses the event names are unlocked again: the others
+    /// keep the keys they had, and the user keys are not unlocked again.
+    #[tokio::test]
+    async fn only_the_changed_address_is_unlocked_again() {
+        let (server, _manager, session) = unlocked_session(serde_json::json!([
+            good_address("addr-1", "me@proton.test"),
+            broken_address("addr-2", "old@proton.test"),
+            good_address("addr-3", "work@proton.test"),
+        ]))
+        .await;
+        let before = session.unlocked_keys().await.expect("unlocked");
+        let warning = session.key_warning();
+        let requests = server.requests().len();
+
+        // The event names addr-1 only. addr-2 would unlock now too, but
+        // waits for an event of its own.
+        session
+            .addresses_changed(
+                &ids(&["addr-1"]),
+                &addresses(&[
+                    good_address("addr-1", "me@proton.test"),
+                    good_address("addr-2", "old@proton.test"),
+                    good_address("addr-3", "work@proton.test"),
+                ]),
+            )
+            .await;
+        let after = session.unlocked_keys().await.expect("unlocked");
+        assert!(!Arc::ptr_eq(
+            &before.addresses["addr-1"],
+            &after.addresses["addr-1"]
+        ));
+        assert!(Arc::ptr_eq(
+            &before.addresses["addr-3"],
+            &after.addresses["addr-3"]
+        ));
+        assert!(Arc::ptr_eq(&before.user, &after.user));
+        assert!(after.address_failures.contains_key("addr-2"));
+        assert!(!session.key_warning_changed());
+        assert_eq!(session.key_warning(), warning);
+        assert_eq!(server.requests().len(), requests, "nothing asked");
+
+        // A deleted address goes, and with it its warning.
+        session
+            .addresses_changed(
+                &ids(&["addr-2"]),
+                &addresses(&[
+                    good_address("addr-1", "me@proton.test"),
+                    good_address("addr-3", "work@proton.test"),
+                ]),
+            )
+            .await;
+        assert_eq!(session.key_warning(), None);
+        let after = session.unlocked_keys().await.expect("unlocked");
+        assert!(!after.address_failures.contains_key("addr-2"));
+        assert!(Arc::ptr_eq(
+            &before.addresses["addr-3"],
+            &after.addresses["addr-3"]
+        ));
+    }
+
+    /// When the address that changed was the only one to unlock and now
+    /// does not, nothing can be read or sent, as a full unlock would say.
+    #[tokio::test]
+    async fn an_address_event_that_leaves_no_address_unlocked_is_a_keys_warning() {
+        let (_server, _manager, session) = unlocked_session(serde_json::json!([good_address(
+            "addr-1",
+            "me@proton.test"
+        )]))
+        .await;
+        session
+            .addresses_changed(
+                &ids(&["addr-1"]),
+                &addresses(&[broken_address("addr-1", "me@proton.test")]),
+            )
+            .await;
+        let warning = session.key_warning().expect("a warning");
+        assert!(
+            warning.starts_with(
+                "Zmail could not unlock this account's keys, so it cannot read or send mail: \
+                 Proton key with ID addr-1-key could not be unlocked"
+            ),
+            "{warning}"
+        );
+    }
+
+    /// Keys whose last unlock failed have no user keys to unlock an
+    /// address with: an address event unlocks them again in full. Keys
+    /// not tried yet are left to their first use.
+    #[tokio::test]
+    async fn an_address_event_after_a_failed_unlock_unlocks_the_keys_again() {
+        let fixed = Arc::new(AtomicBool::new(false));
+        let server = {
+            let fixed = fixed.clone();
+            zmail_proton_api::mock::MockServer::start(move |request, _| {
+                match request.path.split('?').next().unwrap_or_default() {
+                    "/core/v4/users" => user_reply(true),
+                    "/core/v4/addresses" => {
+                        let address = if fixed.load(Ordering::SeqCst) {
+                            good_address("addr-1", "me@proton.test")
+                        } else {
+                            broken_address("addr-1", "me@proton.test")
+                        };
+                        ok(serde_json::json!({"Addresses": [address]}))
+                    }
+                    other => panic!("unexpected request {other}"),
+                }
+            })
+            .await
+        };
+        let (_manager, session) = session_on(&server);
+        let changed = addresses(&[good_address("addr-1", "me@proton.test")]);
+
+        // Not tried yet: nothing happens.
+        session.addresses_changed(&ids(&["addr-1"]), &changed).await;
+        assert!(server.requests().is_empty());
+
+        session.check_keys().await;
+        assert!(session.key_warning().is_some());
+        fixed.store(true, Ordering::SeqCst);
+        session.addresses_changed(&ids(&["addr-1"]), &changed).await;
+        assert!(session.key_warning_changed());
+        assert_eq!(session.key_warning(), None);
     }
 }
