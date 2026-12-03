@@ -330,6 +330,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0051_address_history_draft_copies",
         address_history::ADDRESS_HISTORY_DRAFT_COPIES_SCHEMA,
     ),
+    (
+        "0052_address_history_outbox_names",
+        address_history::ADDRESS_HISTORY_OUTBOX_NAMES_SCHEMA,
+    ),
 ];
 
 /// Failed background body fetches after which a message is skipped by the
@@ -2893,8 +2897,11 @@ impl LocalStore {
     /// account's `Email/get` for mail stored before Zmail kept them).
     /// Returns whether the message exists.
     pub fn set_message_headers(&self, message_id: i64, headers: &MessageHeaders) -> Result<bool> {
-        let conn = self.connection()?;
-        let exists = conn
+        let mut conn = self.connection()?;
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("failed to begin the header transaction")?;
+        let exists = transaction
             .query_row(
                 "SELECT 1 FROM messages WHERE id = ?1",
                 params![message_id],
@@ -2904,8 +2911,11 @@ impl LocalStore {
             .context("failed to look up the message")?
             .is_some();
         if exists {
-            write_message_headers(&conn, message_id, headers)?;
+            write_message_headers(&transaction, message_id, headers)?;
         }
+        transaction
+            .commit()
+            .context("failed to commit the message headers")?;
         Ok(exists)
     }
 
@@ -5684,15 +5694,22 @@ fn new_message_id(from_email: &str) -> String {
 /// Overwrites one message's stored headers. A fetched message with no
 /// `Delivered-To` keeps the address stored from the sync (a Proton
 /// message's address, which its metadata names but its rebuilt header
-/// does not).
+/// does not). A changed Message-ID can change what the address history
+/// counts, which follows it (#709).
 fn write_message_headers(
-    conn: &Connection,
+    transaction: &Transaction<'_>,
     message_id: i64,
     headers: &MessageHeaders,
 ) -> Result<()> {
     let columns = HeaderColumns::of(headers);
-    conn.execute(
-        r#"
+    let change = address_history::MessageIdChange::before(
+        transaction,
+        message_id,
+        columns.message_id.as_deref(),
+    )?;
+    transaction
+        .execute(
+            r#"
         UPDATE messages
         SET message_id_header = ?2,
             in_reply_to = ?3,
@@ -5705,20 +5722,23 @@ fn write_message_headers(
             list_unsubscribe_post = ?10
         WHERE id = ?1
         "#,
-        params![
-            message_id,
-            columns.message_id,
-            columns.in_reply_to,
-            columns.references,
-            columns.cc,
-            columns.delivered_to,
-            columns.captured,
-            columns.authentication_results,
-            columns.list_unsubscribe,
-            columns.list_unsubscribe_post,
-        ],
-    )
-    .with_context(|| format!("failed to store the headers of message {message_id}"))?;
+            params![
+                message_id,
+                columns.message_id,
+                columns.in_reply_to,
+                columns.references,
+                columns.cc,
+                columns.delivered_to,
+                columns.captured,
+                columns.authentication_results,
+                columns.list_unsubscribe,
+                columns.list_unsubscribe_post,
+            ],
+        )
+        .with_context(|| format!("failed to store the headers of message {message_id}"))?;
+    if let Some(change) = change {
+        change.after(transaction)?;
+    }
     Ok(())
 }
 

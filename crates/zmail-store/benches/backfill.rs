@@ -20,10 +20,20 @@
 //! back out, each followed by the next stretch, a delta of one message
 //! deleted on the server, and an address added to the account, after which
 //! the next stretch still rebuilds the history (as the first sync after
-//! an upgrade does). Last, a send that stops without being sent after its
-//! Sent copy synced, and its retry. The tables are Markdown, for
+//! an upgrade does). Then a send that stops without being sent after its
+//! Sent copy synced, and its retry. Last, at the largest size, the
+//! account sends more and more mail from this device
+//! (`ZMAIL_BACKFILL_SENT_DRAFTS`, by default 0, 1,000 and 10,000 drafts
+//! sent in all), and three stretches are merged at each count (#709):
+//! the address history asks of every message row a stretch adds whether
+//! it was sent from here. The tables are Markdown, for
 //! `docs/performance.md`. Not part of CI: the scaling guard that is lives
 //! in the store's tests (`merge::incremental_tests`).
+//!
+//! ```sh
+//! ZMAIL_BACKFILL_SIZES=100000 ZMAIL_BACKFILL_SENT_DRAFTS=0,1000,10000 \
+//!     cargo bench -p zmail-store --bench backfill
+//! ```
 
 use std::time::{Duration, Instant};
 
@@ -172,6 +182,7 @@ fn main() {
     let mut bookkeeping = Vec::new();
     let mut removals = Vec::new();
     let mut held = 0usize;
+    let mut largest = String::new();
     for size in sizes {
         let seeding = Instant::now();
         while held < size {
@@ -190,6 +201,7 @@ fn main() {
             seeding.elapsed().as_secs_f64()
         );
         let label = thousands(size);
+        largest = label.clone();
 
         let mut samples = Vec::new();
         for _ in 0..SAMPLES {
@@ -261,6 +273,48 @@ fn main() {
         }
     }
 
+    let sent_counts: Vec<usize> = std::env::var("ZMAIL_BACKFILL_SENT_DRAFTS")
+        .unwrap_or_else(|_| "0,1000,10000".to_owned())
+        .split(',')
+        .filter_map(|count| count.trim().parse().ok())
+        .collect();
+    let mut sent_rows = Vec::new();
+    let mut sends = Vec::new();
+    let mut sent = 0;
+    for target in sent_counts {
+        let started = Instant::now();
+        let mut recorded = Vec::new();
+        while sent < target {
+            recorded.push(send_one(&store, account_id, sent));
+            sent += 1;
+        }
+        if !recorded.is_empty() {
+            recorded.sort();
+            eprintln!(
+                "{} drafts sent in all after {:.1} s",
+                thousands(sent),
+                started.elapsed().as_secs_f64()
+            );
+            sends.push((thousands(sent), recorded[recorded.len() / 2]));
+        }
+        let mut samples = Vec::new();
+        for _ in 0..SAMPLES {
+            let stretch = proton_mirror_stretch(OWN_ADDRESS, held..held + PROTON_STRETCH_MESSAGES);
+            let started = Instant::now();
+            let (result, profile) =
+                profile_merge(|| store.merge_account_snapshot(account_id, &stretch));
+            samples.push((started.elapsed(), profile));
+            result.expect("the stretch should merge");
+            held += PROTON_STRETCH_MESSAGES;
+        }
+        let (wall, profile) = median(samples);
+        sent_rows.push(Row {
+            label: format!("{largest}, {} drafts sent", thousands(sent)),
+            wall,
+            profile,
+        });
+    }
+
     print_table(
         "`merge_account_snapshot`, one stretch of 1,024 new messages (median of 3)",
         &merged,
@@ -293,6 +347,17 @@ fn main() {
             millis(removal.next_profile.phase(MergePhase::AddressHistory)),
             millis(removal.next),
         );
+    }
+    print_table(
+        "`merge_account_snapshot`, one stretch of 1,024 new messages, with drafts sent from this device (median of 3)",
+        &sent_rows,
+    );
+    println!(
+        "\n### Recording one send from the outbox (median of those sent to reach the count)\n"
+    );
+    println!("| Drafts sent in all | `record_outbox_sent` (ms) |\n|---|---|");
+    for (label, wall) in sends {
+        println!("| {label} | {} |", millis(wall));
     }
     println!("\n### The other store calls of one backfill sync\n");
     println!("| Mirror | total (ms) |\n|---|---|");
@@ -514,4 +579,33 @@ fn measure_failed_send(
         .record_outbox_sent(job.job_id)
         .expect("the send is recorded");
     held
+}
+
+/// Sends draft number `n` from the outbox, to one of fifty people, and
+/// returns how long recording its delivery took.
+fn send_one(store: &LocalStore, account_id: i64, n: usize) -> Duration {
+    let identity_id = store.list_identities(account_id).expect("identities")[0].id;
+    let person = n % 50;
+    let draft_id = store
+        .create_draft(&zmail_core::NewDraft {
+            account_id,
+            identity_id,
+            to: vec![format!("Contact {person} <contact-{person}@example.org>")],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: format!("Sent {n}"),
+            body: "Sent from here.".to_owned(),
+            threading: Default::default(),
+        })
+        .expect("the draft is created");
+    store.queue_draft(draft_id).expect("the draft is queued");
+    let job = store
+        .claim_due_outbox_job(Some(account_id))
+        .expect("the claim works")
+        .expect("the job is due");
+    let started = Instant::now();
+    store
+        .record_outbox_sent(job.job_id)
+        .expect("the send is recorded");
+    started.elapsed()
 }

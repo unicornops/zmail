@@ -1952,3 +1952,123 @@ Everything else is within the noise of these runs.
   million, after a change to the account's own addresses or a server
   move) and removing the old mirror on a server move. The window no
   longer waits for them, but its writes land after them.
+
+## Sent mail, outbox names and Message-IDs read again (2026-12-03, #709)
+
+Three loose ends of the incremental address history (#706, #708).
+
+- **Sync cost and mail sent from this device.** For every message row a
+  write adds or takes away, the history asks whether its Message-ID is
+  one this device sent (`SENT_FROM_HERE`): the outbox counts those sends,
+  so their copies in the mirror count nothing. Before #708 that question
+  read every draft of the account through `idx_drafts_account_updated`,
+  so each sync write cost more with every message ever sent from the
+  device. #708's index on `drafts(message_id_header)` was expected to
+  turn it into a lookup, but that was checked only in a standalone
+  SQLite, not measured in the store.
+- **Outbox display names.** A send from the outbox wrote the name the
+  user gave a recipient over the history's display name, where it stayed
+  until a sync next touched that address; a rebuild put the mirror's
+  newest name back. Which name the user saw depended on what had
+  happened since.
+- **Message-IDs read again.** When a message's headers are read again (a
+  body fetched, or a JMAP account's headers read for mail stored before
+  Zmail kept them) and its Message-ID changes, it can become, or stop
+  being, a copy of a send from here. `draft_copies` followed that, the
+  history did not.
+
+### What changed
+
+- The probe is a plain lookup (`SENT_FROM_HERE_PROBE`): the drafts with
+  that Message-ID, then the account and state. Its plan is pinned by a
+  test, and the planner already took the index for the old form too, so
+  #708's index is what fixed the cost; this change measures it and keeps
+  it.
+- The name shown for an address is the newest named use, whether that is
+  a message in the mirror or a send from the outbox, and of two equally
+  new the greater, as the mirror's own uses are chosen (`shown_name`).
+  The outbox counts a send in place of its Sent copy, which the mirror
+  leaves out (#205), so the name the user typed is a use like the copy's
+  would be: a rebuild here, or on another device that counts the copy as
+  ordinary mail, gives the same name. Migration **0052** keeps the
+  outbox's newest name and its time apart (`outbox_display_name`,
+  `outbox_named_at`); the sync's upsert, the rebuild and the outbox all
+  apply the same rule. A name the outbox gave before the upgrade (a row
+  sent to from the outbox whose name is not the mirror's newest) is kept
+  as the outbox's, as of its last send; the migration reads only rows
+  sent to from this device, and leaves stale accounts to their rebuild.
+  It marks nothing stale, so no account rebuilds for it.
+- Writing a message's headers reads the row first and, only when its
+  Message-ID changes, takes the row as it was away from the history and
+  adds the row as it is, through `follow_local_changes` (never a rebuild;
+  `MessageIdChange`). `set_message_headers` now writes in one
+  transaction, as `hydrate_message_body` already did.
+
+### Tests
+
+- `the_sent_from_here_probe_looks_the_message_id_up_in_the_index`:
+  `EXPLAIN QUERY PLAN` of the probe searches `idx_drafts_message_id` and
+  never scans `drafts` or uses `idx_drafts_account_updated`, in a new
+  store and with 5,000 sent drafts after `ANALYZE`.
+- `the_outbox_name_and_the_mirrors_are_the_newer_of_the_two_as_a_rebuild_gives`:
+  a named send, an unnamed one, newer mail under another name, a write
+  that does not touch the address and that mail deleted, each shown as a
+  rebuild gives it. It fails with the outbox writing its name as before.
+  `the_upgrade_keeps_a_name_the_outbox_gave_as_the_outboxs` runs the
+  migration's update on rows made as before.
+- `a_message_id_read_again_moves_its_message_into_or_out_of_the_sent_from_here`:
+  a Sent copy listed without headers counts, stops counting once its
+  headers name a send from here, and counts again under another
+  Message-ID, through both header writes, without a rebuild or a stale
+  mark.
+- `any_sequence_of_writes_matches_counting_and_rebuilding_every_time`:
+  the outbox's drafts now give names (or none), recorded at a time that
+  moves twelve hours with each write through the mirror's dates and past
+  them, so either side wins; one write in about twelve reads a message's
+  headers again under one of the outbox's Message-IDs, another or none,
+  half of them with its body. After every step the history also matches
+  a rebuild of the store itself. Across the seeds 21 header reads move a
+  message into or out of the outbox's Message-IDs; 51 step ends show an
+  outbox name and 107 a newer mirror name for an address the outbox
+  named. Leaving out the Message-ID follow-up, or writing the outbox's
+  name as before, fails it.
+
+### Numbers
+
+`cargo bench -p zmail-store --bench backfill` with
+`ZMAIL_BACKFILL_SIZES=100000` and `ZMAIL_BACKFILL_SENT_DRAFTS=0,1000,10000`
+(new: at the largest size, the account sends that many drafts from the
+outbox, to fifty people, and three stretches of 1,024 new messages are
+merged at each count), release, AMD Ryzen 5 3600, Rust 1.98.1, the same
+bench on the commit before #708 (2603e7ee), on `main` (f5959eab) and on
+this branch, one after the other. Load average 3.5 falling to 1.7 over
+the three runs. Medians of three stretches, in ms; the address history
+phase, then the whole stretch:
+
+| Drafts sent from this device | before #708 | `main` | this branch |
+|---|---|---|---|
+| 0 | 18.6 / 279 | 17.9 / 218 | 17.7 / 211 |
+| 1,000 | 464 / 732 | 19.0 / 234 | 18.9 / 227 |
+| 10,000 | 4,998 / 5,249 | 22.5 / 214 | 21.9 / 214 |
+
+| | before #708 | `main` | this branch |
+|---|---|---|---|
+| `record_outbox_sent`, with 10,000 sent (median) | 0.26 | 0.28 | 0.28 |
+| a stretch of 1,024 new messages, no drafts sent (median) | 278 | 219 | 216 |
+
+Before #708 the history phase grew by about 0.5 ms per draft sent: a
+user who had sent 10,000 messages from Zmail paid 5 s of write lock on
+every stretch of new mail. With the index it grows by about 4 ms
+between none and 10,000 (one index step a message row, a little deeper
+as the index grows), within the noise of the stretch. Recording a send
+costs the same with the outbox name kept apart.
+
+### What it costs
+
+- **Disk**: two columns on `address_history`, empty except for
+  addresses sent to from this device with a name.
+- **A send** reads each recipient's newest mirror name through the
+  primary key of `address_history_times` (one step a recipient).
+- **A header write** reads its row (by id) before writing; only a
+  changed Message-ID adjusts the history, which then costs what any
+  write of one message row costs.

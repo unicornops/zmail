@@ -25,7 +25,7 @@ use zmail_test_support::{
 use super::snapshot::{CHUNK_EVENTS, CHUNK_ROWS_FOR_TESTS, ChunkEvent};
 use crate::{
     LocalStore,
-    address_history::{ALWAYS_REBUILD, REBUILDS, rebuild_account_address_history},
+    address_history::{ALWAYS_REBUILD, OUTBOX_NOW, REBUILDS, rebuild_account_address_history},
 };
 
 /// The demo Proton account's addresses.
@@ -56,6 +56,9 @@ const PEOPLE: &[&str] = &[
 
 /// Who the outbox's drafts go to.
 const OUTBOX_TO: &[&str] = &["ann@example.com", "bea@example.com", "cy@example.org"];
+
+/// The names the outbox's drafts give them, or none (#709).
+const OUTBOX_NAMES: &[&str] = &["Pen Name", "", "Other Name", "Zed Name"];
 
 pub(super) struct Random(pub(super) u64);
 
@@ -240,6 +243,19 @@ pub(super) enum Write {
     Read(&'static str, String, bool),
     /// The outbox sends, or stops sending, one of its drafts.
     Outbox(OutboxStep),
+    /// A message's headers read again, with another Message-ID or none.
+    Headers(HeaderRead),
+}
+
+/// The headers of every stored row of message `remote_id` read again, as
+/// fetching its body (`hydrate`) or a JMAP account's header read does,
+/// now with Message-ID `message_id` (#709).
+pub(super) struct HeaderRead {
+    remote_id: String,
+    message_id: Option<String>,
+    hydrate: bool,
+    /// The Message-ID the message had, for the test's tally.
+    was: Option<String>,
 }
 
 /// What the outbox does with draft number `n` of a session, which goes
@@ -296,6 +312,9 @@ pub(super) struct Mirror {
     interrupted: usize,
     /// Each outbox draft's id and its job's.
     outbox: Vec<(i64, i64)>,
+    /// Writes applied: the outbox records a send at a time that moves
+    /// twelve hours with each, through the mirror's times and past them (#709).
+    clock: i64,
 }
 
 impl Mirror {
@@ -310,6 +329,7 @@ impl Mirror {
             interrupt: None,
             interrupted: 0,
             outbox: Vec::new(),
+            clock: 0,
         }
     }
 
@@ -327,6 +347,7 @@ impl Mirror {
             interrupt: None,
             interrupted: 0,
             outbox: Vec::new(),
+            clock: 0,
         }
     }
 
@@ -354,6 +375,13 @@ impl Mirror {
     pub(super) fn apply(&mut self, write: &Write) {
         ALWAYS_REBUILD.with(|always| always.set(self.counting));
         let before = REBUILDS.with(std::cell::Cell::get);
+        // From 2026-10-01, the first of the mirror's days.
+        let now = zmail_core::time::Stamp::from_seconds(1_790_812_800 + self.clock * 12 * 3_600)
+            .expect("a time")
+            .format_utc();
+        assert!(now.starts_with("2026-"), "{now}");
+        OUTBOX_NOW.with(|outbox_now| *outbox_now.borrow_mut() = Some(now));
+        self.clock += 1;
         match write {
             Write::Merge(snapshot) => self
                 .store
@@ -413,9 +441,61 @@ impl Mirror {
                 }
             }
             Write::Outbox(step) => self.outbox(*step),
+            Write::Headers(read) => self.read_headers(read),
         }
         self.rebuilds += REBUILDS.with(std::cell::Cell::get) - before;
         ALWAYS_REBUILD.with(|always| always.set(false));
+        OUTBOX_NOW.with(|outbox_now| *outbox_now.borrow_mut() = None);
+    }
+
+    /// Reads the headers of each stored row of a message again.
+    fn read_headers(&self, read: &HeaderRead) {
+        let rows: Vec<i64> = {
+            let conn = self.store.connection().expect("connection");
+            let mut statement = conn
+                .prepare(
+                    "SELECT messages.id FROM messages \
+                     JOIN threads ON threads.id = messages.thread_id \
+                     JOIN mailboxes ON mailboxes.id = threads.mailbox_id \
+                     WHERE mailboxes.account_id = ?1 AND messages.remote_id = ?2 \
+                     ORDER BY messages.id",
+                )
+                .expect("statement");
+            statement
+                .query_map(params![self.account_id, read.remote_id], |row| row.get(0))
+                .expect("rows")
+                .collect::<rusqlite::Result<_>>()
+                .expect("rows")
+        };
+        let headers = zmail_core::MessageHeaders {
+            captured: true,
+            message_id: read.message_id.clone(),
+            ..Default::default()
+        };
+        for row in rows {
+            if read.hydrate {
+                self.store
+                    .hydrate_message_body(
+                        row,
+                        &zmail_core::HydratedBody {
+                            body_text: Some("Fetched.".to_owned()),
+                            sanitized_html: None,
+                            raw_html: None,
+                            has_remote_content: false,
+                            body_preview: "Fetched.".to_owned(),
+                            attachments: Vec::new(),
+                            headers: headers.clone(),
+                        },
+                    )
+                    .expect("hydrate");
+            } else {
+                assert!(
+                    self.store
+                        .set_message_headers(row, &headers)
+                        .expect("headers")
+                );
+            }
+        }
     }
 
     /// Runs one outbox step.
@@ -440,11 +520,12 @@ impl Mirror {
                     .create_draft(&zmail_core::NewDraft {
                         account_id: self.account_id,
                         identity_id,
-                        // Without a display name: the outbox's name for an
-                        // address and the mirror's are each the last one
-                        // written, which a rebuild after every write would
-                        // not keep, and that is not what this compares.
-                        to: vec![OUTBOX_TO[n % OUTBOX_TO.len()].to_owned()],
+                        // With a display name or without, which the outbox
+                        // keeps apart from the mirror's names (#709).
+                        to: vec![match OUTBOX_NAMES[(n / 2) % OUTBOX_NAMES.len()] {
+                            "" => OUTBOX_TO[n % OUTBOX_TO.len()].to_owned(),
+                            name => format!("{name} <{}>", OUTBOX_TO[n % OUTBOX_TO.len()]),
+                        }],
                         cc: Vec::new(),
                         bcc: Vec::new(),
                         subject: format!("Outbox {n}"),
@@ -510,6 +591,21 @@ impl Mirror {
             |row| row.get(0),
         )
         .expect("copies")
+    }
+
+    /// Of the addresses the outbox has named, how many are shown under
+    /// the outbox's name, and how many under another (the mirror's,
+    /// newer).
+    fn outbox_names_shown(&self) -> (usize, usize) {
+        let conn = self.store.connection().expect("connection");
+        conn.query_row(
+            "SELECT COALESCE(SUM(display_name = outbox_display_name), 0), \
+                    COALESCE(SUM(display_name <> outbox_display_name), 0) \
+             FROM address_history WHERE account_id = ?1 AND outbox_display_name <> ''",
+            params![self.account_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("names")
     }
 
     /// Every address history row of the account.
@@ -827,6 +923,34 @@ pub(super) fn next_write(
     }
 }
 
+/// A listed message's headers read again under another Message-ID: one
+/// of the outbox's, which puts it among the mail sent from here or the
+/// copies of a send not yet made, another, or none. The server has the
+/// message so, for later writes to list it again.
+fn next_header_read(
+    random: &mut Random,
+    server: &mut BTreeMap<String, ServerMessage>,
+    listed: &BTreeSet<String>,
+    outbox: &Outbox,
+) -> Write {
+    let known: Vec<&String> = listed.iter().collect();
+    let remote_id = known[random.below(known.len())].clone();
+    let message_id = match random.below(10) {
+        0..=4 if outbox.drafts > 0 => Some(outbox_message_id(random.below(outbox.drafts))),
+        0..=6 => Some(format!("other-{}@example.com", random.below(4))),
+        _ => None,
+    };
+    let was = server
+        .get_mut(&remote_id)
+        .and_then(|message| std::mem::replace(&mut message.message_id, message_id.clone()));
+    Write::Headers(HeaderRead {
+        remote_id,
+        message_id,
+        hydrate: random.chance(50),
+        was,
+    })
+}
+
 /// The outbox's next step, or the copy of one of its drafts reaching the
 /// server (in Sent, as a JMAP server keeps it while sending, or as a
 /// send that failed after the server had it), written as a stretch. The
@@ -888,8 +1012,11 @@ fn next_outbox_write(
 /// user's and the outbox's too: a conversation deleted for good (the
 /// account has no Trash) or moved into or out of Spam, and a send that
 /// stops without being sent or starts again after its copy synced,
-/// change the history at once (#629). Only a change to the account's
-/// own addresses rebuilds it.
+/// change the history at once (#629). So do a message's headers read
+/// again under another Message-ID, which can make it a copy of a send
+/// from here or stop it being one, and the names the outbox gives its
+/// recipients, which compete with the mirror's (#709). Only a change to
+/// the account's own addresses rebuilds it.
 ///
 /// A full snapshot is written in transactions of five rows (#629), and
 /// gives exactly the store that writing it in one transaction gives;
@@ -902,6 +1029,11 @@ fn any_sequence_of_writes_matches_counting_and_rebuilding_every_time() {
     // Sends that stopped or started again with a copy the history counts
     // or will.
     let mut copies_followed = 0;
+    // Header reads that moved a message into or out of the outbox's.
+    let mut outbox_ids_read = 0;
+    // Steps that ended with an outbox name shown, and with a mirror name
+    // shown for an address the outbox named.
+    let (mut outbox_names_shown, mut mirror_names_shown) = (0, 0);
     let mut interrupted = 0;
     for seed in 0..8 {
         // A new account's history starts stale, and a change to its own
@@ -917,13 +1049,17 @@ fn any_sequence_of_writes_matches_counting_and_rebuilding_every_time() {
         let mut next_number = 0;
         let mut outbox = Outbox::default();
         for step in 0..80 {
-            let write = next_write(
-                &mut random,
-                &mut server,
-                &mut listed,
-                &mut next_number,
-                &mut outbox,
-            );
+            let write = if random.chance(8) && !listed.is_empty() {
+                next_header_read(&mut random, &mut server, &listed, &outbox)
+            } else {
+                next_write(
+                    &mut random,
+                    &mut server,
+                    &mut listed,
+                    &mut next_number,
+                    &mut outbox,
+                )
+            };
             if let Write::Delta(delta) = &write
                 && delta.identities.is_some()
             {
@@ -938,6 +1074,15 @@ fn any_sequence_of_writes_matches_counting_and_rebuilding_every_time() {
                 && incremental.counted_copies(*n) > 0
             {
                 copies_followed += 1;
+            }
+            if let Write::Headers(read) = &write {
+                let outbox_id =
+                    |id: &Option<String>| id.as_deref().is_some_and(|id| id.starts_with("outbox-"));
+                if read.message_id != read.was
+                    && (outbox_id(&read.message_id) || outbox_id(&read.was))
+                {
+                    outbox_ids_read += 1;
+                }
             }
             if matches!(write, Write::Replace(_)) && random.chance(50) {
                 incremental.interrupt = Some(random.below(8));
@@ -970,6 +1115,16 @@ fn any_sequence_of_writes_matches_counting_and_rebuilding_every_time() {
                 incremental.counted(),
                 "counted threads, seed {seed} step {step}"
             );
+            // A rebuild now, after the outbox's writes too, gives the same
+            // history, names included (#709).
+            assert_eq!(
+                incremental.history(),
+                incremental.rebuilt_history_unkept(),
+                "rebuilt address history, seed {seed} step {step}"
+            );
+            let (outbox_shown, mirror_shown) = incremental.outbox_names_shown();
+            outbox_names_shown += outbox_shown;
+            mirror_names_shown += mirror_shown;
         }
         let history = incremental.history();
         let times = incremental.times();
@@ -988,6 +1143,13 @@ fn any_sequence_of_writes_matches_counting_and_rebuilding_every_time() {
     assert!(interrupted > 3, "{interrupted} snapshots stopped part way");
     eprintln!("{saved_rebuilds} rebuilds saved, {copies_followed} sends with copies followed");
     assert!(copies_followed > 10, "{copies_followed} sends with copies");
+    eprintln!(
+        "{outbox_ids_read} header reads into or out of the outbox's Message-IDs; \
+         {outbox_names_shown} outbox names and {mirror_names_shown} newer mirror names shown"
+    );
+    assert!(outbox_ids_read > 10, "{outbox_ids_read} header reads");
+    assert!(outbox_names_shown > 20, "{outbox_names_shown} outbox names");
+    assert!(mirror_names_shown > 20, "{mirror_names_shown} mirror names");
     // Every write that changes mail rebuilt before; now only the few that
     // change the account's addresses do.
     assert!(saved_rebuilds > 400, "{saved_rebuilds} rebuilds saved");
