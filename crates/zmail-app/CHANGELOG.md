@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.65.12](https://github.com/unicornops/zmail/compare/v0.65.11...v0.65.12) (2026-12-03)
+
+
+### Bug Fixes
+
+* **proton:** unlock a changed address's keys again and say why a body download failed ([#725](https://github.com/unicornops/zmail/issues/725)) ([0c022ed](https://github.com/unicornops/zmail/commit/0c022edd0b467a48df37b7da55b1e6b655c3c241)), closes [#718](https://github.com/unicornops/zmail/issues/718)
+
 ## [0.65.11](https://github.com/unicornops/zmail/compare/v0.65.10...v0.65.11) (2026-12-03)
 
 
