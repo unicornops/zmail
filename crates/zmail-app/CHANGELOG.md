@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.65.11](https://github.com/unicornops/zmail/compare/v0.65.10...v0.65.11) (2026-12-03)
+
+
+### Performance Improvements
+
+* **store:** gather planner statistics in the background and pin the hot plans ([#722](https://github.com/unicornops/zmail/issues/722)) ([8d9887f](https://github.com/unicornops/zmail/commit/8d9887fa9dc2d9661ddf834472c1787df358e715)), closes [#650](https://github.com/unicornops/zmail/issues/650)
+
 ## [0.65.10](https://github.com/unicornops/zmail/compare/v0.65.9...v0.65.10) (2026-12-03)
 
 
