@@ -38,7 +38,12 @@
 //! [`USER_KEYMAP_FILE`] beside the store (the terminal UI's is
 //! `tui-keymap.json`, ADR 0007 section 2) is a keymap in the same format,
 //! bound after the bundled ones so it can add keys and take keys over in a
-//! context. [`load_user_keymap`] reads it once, when the store is open:
+//! context, and remove keys: `null` (or Zed's `zed::NoAction`) removes the
+//! bindings of that key in that context or one it covers ([`covers`]),
+//! the bundled ones and the file's own further up. A removal is not bound
+//! as a `NoAction` binding: the bindings it removes are left out, so the
+//! menus, the palette, the cheat sheet and the keys themselves all agree.
+//! [`load_user_keymap`] reads it once, when the store is open:
 //! there is no file watcher, so a change applies when Zmail restarts, and
 //! Settings → Keyboard says so. [`parse_user_keymap`] holds it to the rules
 //! the bundled keymaps' tests hold them to, and a few more so a file can
@@ -50,7 +55,10 @@
 //!   in a context with `!TextInput`, and inside a pane rather than on the
 //!   bare window; and only for an action the bundled
 //!   keymap binds, so a menu never shows it as the key equivalent;
-//! - the keys of Quit, Settings… and the command palette stay theirs;
+//! - the keys of Quit, Settings… and the command palette stay theirs:
+//!   never bound to anything else nor removed; and Esc, Cancel's key,
+//!   isn't bound in the file at all, so it always closes what is on top;
+//! - a removal removes a key that is bound there;
 //! - no action loses its only key, nor its only chord, so every command
 //!   keeps a key and the menus keep showing a chord.
 //!
@@ -123,18 +131,68 @@ pub(crate) const KNOWN_CONTEXTS: &[&str] = &[
 ];
 
 /// The action namespaces a user keymap can bind: Zmail's commands, the
-/// components' and the text fields'. Not GPUI's own (`zed::NoAction`),
-/// which would unbind keys.
+/// components' and the text fields'. Of GPUI's own only `zed::NoAction`,
+/// which removes keys as `null` does (see [`is_removal`]).
 const USER_ACTION_NAMESPACES: &[&str] = &["zmail::", "zmail_components::", "text_input::"];
 
 /// The actions whose bundled keys a user keymap can't give to anything
-/// else: the ways to quit, to Settings (where the keymap choice is) and to
-/// every other command.
+/// else or remove: the ways to quit, to Settings (where the keymap choice
+/// is) and to every other command.
 const RESERVED_ACTIONS: &[&str] = &[
     "zmail::Quit",
     "zmail::OpenSettings",
     "zmail::ToggleCommandPalette",
 ];
+
+/// The actions whose Esc a user keymap can't bind or remove, so Esc always
+/// closes what is on top: the window's Cancel and the components' (menus,
+/// selects, dialogs and suggestions). Not even to the other Cancel, which
+/// the part where Esc is bound may not handle. Their other keys (Tab
+/// leaves a menu) are not reserved, and they can gain keys.
+const RESERVED_ESCAPE_ACTIONS: &[&str] = &["zmail::Cancel", "zmail_components::Cancel"];
+
+/// Whether `binding` is a bundled binding whose key a user keymap can't
+/// give to anything else or remove.
+fn reserved(binding: &KeyBinding) -> bool {
+    let name = binding.action().name();
+    RESERVED_ACTIONS.contains(&name)
+        || (RESERVED_ESCAPE_ACTIONS.contains(&name)
+            && keys_of(binding).first().is_some_and(|key| key == "escape"))
+}
+
+/// Whether `binding` is a user keymap's removal of a key (`null` or
+/// `zed::NoAction`) rather than a binding.
+pub(crate) fn is_removal(binding: &KeyBinding) -> bool {
+    gpui::is_no_action(binding.action())
+}
+
+/// Whether the removal `removal` removes `binding`: the same keys, in a
+/// context the removal's covers (no context covers every one).
+fn removes(removal: &KeyBinding, binding: &KeyBinding) -> bool {
+    let covered = match (removal.predicate(), binding.predicate()) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(removal), Some(binding)) => covers(&removal, &binding),
+    };
+    covered && keys_of(removal) == keys_of(binding)
+}
+
+/// Whether `wider` holds wherever `narrower` does, by their shape: the
+/// same, `narrower` is `wider && …` or `… > wider`, or `wider` is
+/// `… || …` with a side that covers it. So `MessageList || Reader` covers
+/// `(MessageList || Reader) && !TextInput`, and `MessageList` covers
+/// `MessageList && !TextInput` but not `MessageList || Reader`. GPUI's
+/// `is_superset` is the same rule, but stops at an `||` in `wider`.
+fn covers(wider: &KeyBindingContextPredicate, narrower: &KeyBindingContextPredicate) -> bool {
+    use KeyBindingContextPredicate as Predicate;
+    wider == narrower
+        || match narrower {
+            Predicate::And(left, right) => covers(wider, left) || covers(wider, right),
+            Predicate::Descendant(_, child) => covers(wider, child),
+            _ => false,
+        }
+        || matches!(wider, Predicate::Or(left, right) if covers(left, narrower) || covers(right, narrower))
+}
 
 /// The bundled keymaps this platform loads, in order.
 pub(crate) fn platform_keymaps() -> &'static [&'static str] {
@@ -196,9 +254,8 @@ fn parse_entries(source: &str, cx: &App) -> Result<Vec<Entry>> {
                     [Value::String(name), arguments] => (name.as_str(), Some(arguments.clone())),
                     _ => bail!("{place}: expected [\"action\", {{arguments}}]"),
                 },
-                Value::Null => bail!(
-                    "{place}: a key can't be bound to null; bind it to another action instead"
-                ),
+                // As Zed reads it: the key is removed.
+                Value::Null => ("zed::NoAction", None),
                 other => bail!("{place}: bad action {other}"),
             };
             let action = cx
@@ -346,21 +403,37 @@ fn takes_over(user: &KeyBinding, bundled: &KeyBinding) -> bool {
     user.predicate() == bundled.predicate() && keys_of(user) == keys_of(bundled)
 }
 
+/// The user's bindings that are bound: every binding no removal further
+/// down the file removes. Removals themselves are never bound.
+fn kept_user_bindings(user: &[KeyBinding]) -> Vec<KeyBinding> {
+    user.iter()
+        .enumerate()
+        .filter(|(index, binding)| {
+            !is_removal(binding)
+                && !user[index + 1..]
+                    .iter()
+                    .any(|later| is_removal(later) && removes(later, binding))
+        })
+        .map(|(_, binding)| binding.clone())
+        .collect()
+}
+
 /// The bindings to bind, in order: the user's chorded keys (so menus and
-/// the palette show them), the bundled bindings the user's don't take over,
-/// then all the user's (so they win).
+/// the palette show them), the bundled bindings the user's don't take over
+/// or remove, then all the user's that are kept (so they win).
 fn layered(bundled: Vec<KeyBinding>, user: &[KeyBinding]) -> Vec<KeyBinding> {
-    let mut bindings: Vec<KeyBinding> = user
+    let kept = kept_user_bindings(user);
+    let removals: Vec<&KeyBinding> = user.iter().filter(|binding| is_removal(binding)).collect();
+    let mut bindings: Vec<KeyBinding> = kept
         .iter()
         .filter(|binding| chorded(binding))
         .cloned()
         .collect();
-    bindings.extend(
-        bundled
-            .into_iter()
-            .filter(|bundled| !user.iter().any(|user| takes_over(user, bundled))),
-    );
-    bindings.extend(user.iter().cloned());
+    bindings.extend(bundled.into_iter().filter(|bundled| {
+        !kept.iter().any(|user| takes_over(user, bundled))
+            && !removals.iter().any(|removal| removes(removal, bundled))
+    }));
+    bindings.extend(kept);
     bindings
 }
 
@@ -371,11 +444,17 @@ pub(crate) fn parse_user_keymap(source: &str, cx: &App) -> Result<Vec<KeyBinding
     let bundled = bundled_bindings(KeymapName::Default, cx);
     let window = [window_context()];
 
-    for Entry { place, binding } in &entries {
+    // The Gmail keys too, so a removal can name one; only built when the
+    // file removes a key.
+    let mut removable: Option<Vec<KeyBinding>> = None;
+
+    for (index, Entry { place, binding }) in entries.iter().enumerate() {
         let name = binding.action().name();
-        if !USER_ACTION_NAMESPACES
-            .iter()
-            .any(|namespace| name.starts_with(namespace))
+        let removal = is_removal(binding);
+        if !removal
+            && !USER_ACTION_NAMESPACES
+                .iter()
+                .any(|namespace| name.starts_with(namespace))
         {
             bail!("{place}: {name} is not one of Zmail's actions");
         }
@@ -392,7 +471,7 @@ pub(crate) fn parse_user_keymap(source: &str, cx: &App) -> Result<Vec<KeyBinding
                 bail!("{place}: {:?} is not a key", keystroke.key());
             }
         }
-        if binding.keystrokes().iter().any(types_in_text_fields) {
+        if !removal && binding.keystrokes().iter().any(types_in_text_fields) {
             let predicate = binding.predicate();
             if !predicate.as_deref().is_some_and(excludes_text_input) {
                 bail!(
@@ -417,17 +496,46 @@ pub(crate) fn parse_user_keymap(source: &str, cx: &App) -> Result<Vec<KeyBinding
             }
         }
         let keys = keys_of(binding);
-        if let Some(reserved) = bundled.iter().find(|bundled| {
-            let owner = bundled.action().name();
-            RESERVED_ACTIONS.contains(&owner)
-                && owner != name
-                && keys.first() == keys_of(bundled).first()
-        }) {
-            bail!(
-                "{place}: {} is {}'s key and can't be bound to anything else",
-                keys_of(reserved).join(" "),
-                reserved.action().name()
-            );
+        let owners: Vec<&KeyBinding> = bundled
+            .iter()
+            .filter(|bundled| reserved(bundled) && keys.first() == keys_of(bundled).first())
+            .collect();
+        let escape = owners
+            .iter()
+            .any(|owner| RESERVED_ESCAPE_ACTIONS.contains(&owner.action().name()));
+        if !owners.is_empty()
+            && (escape || !owners.iter().any(|owner| owner.action().name() == name))
+        {
+            // Name the window's action rather than a component's.
+            let owner = owners
+                .iter()
+                .find(|owner| owner.action().name().starts_with("zmail::"))
+                .unwrap_or(&owners[0]);
+            let (keys, owner) = (keys_of(owner).join(" "), owner.action().name());
+            if removal {
+                bail!("{place}: {keys} is {owner}'s key and can't be removed");
+            } else if escape {
+                bail!(
+                    "{place}: {keys} is {owner}'s key and can't be bound in the file; give \
+                     {owner} another key instead"
+                );
+            }
+            bail!("{place}: {keys} is {owner}'s key and can't be bound to anything else");
+        }
+        if removal {
+            let removable =
+                removable.get_or_insert_with(|| bundled_bindings(KeymapName::Gmail, cx));
+            let removes_something = removable
+                .iter()
+                .chain(entries[..index].iter().map(|entry| &entry.binding))
+                .any(|bound| !is_removal(bound) && removes(binding, bound));
+            if !removes_something {
+                bail!(
+                    "{place}: null removes nothing, as {} isn't bound in that context; name \
+                     the context it is bound in, or a wider one",
+                    keys.join(" ")
+                );
+            }
         }
     }
 
@@ -436,6 +544,17 @@ pub(crate) fn parse_user_keymap(source: &str, cx: &App) -> Result<Vec<KeyBinding
     // menus show an action's first key, and a plain one there would fire
     // from panes that never bound it.
     let layered = layered(bundled.clone(), &bindings);
+    // Whether the file took `lost` over or removed it, for the reason.
+    let verb = |lost: &KeyBinding| {
+        if bindings
+            .iter()
+            .any(|binding| is_removal(binding) && removes(binding, lost))
+        {
+            "removes"
+        } else {
+            "takes"
+        }
+    };
     let still_bound = layered
         .iter()
         .map(|binding| binding.action().name())
@@ -451,7 +570,8 @@ pub(crate) fn parse_user_keymap(source: &str, cx: &App) -> Result<Vec<KeyBinding
     {
         let name = lost.action().name();
         bail!(
-            "it takes {}, the only key of {name}; bind {name} to another key in the file too",
+            "it {} {}, the only key of {name}; bind {name} to another key in the file too",
+            verb(lost),
             keys_of(lost).join(" ")
         );
     }
@@ -461,8 +581,9 @@ pub(crate) fn parse_user_keymap(source: &str, cx: &App) -> Result<Vec<KeyBinding
     {
         let name = lost.action().name();
         bail!(
-            "it takes {}, the only key with secondary-, ctrl- or alt- of {name}; give {name} \
+            "it {} {}, the only key with secondary-, ctrl- or alt- of {name}; give {name} \
              another such key in the file too",
+            verb(lost),
             keys_of(lost).join(" ")
         );
     }
@@ -474,7 +595,8 @@ pub(crate) fn parse_user_keymap(source: &str, cx: &App) -> Result<Vec<KeyBinding
 pub(crate) struct UserKeymap {
     /// Where the file is (beside the store).
     pub(crate) path: Option<PathBuf>,
-    /// Its bindings, when it loaded.
+    /// Its bindings, when it loaded, in file order: the keys it binds, and
+    /// the keys it removes (bound to `zed::NoAction`, see [`is_removal`]).
     pub(crate) bindings: Vec<KeyBinding>,
     /// Why it was ignored, when it was.
     pub(crate) error: Option<String>,
@@ -524,21 +646,35 @@ impl UserKeymap {
     /// did, and that a change needs a restart.
     pub(crate) fn summary(&self) -> Option<String> {
         let path = self.path.as_ref()?.display();
-        Some(match (&self.error, self.bindings.len()) {
-            (Some(error), _) => format!(
+        let removed = self
+            .bindings
+            .iter()
+            .filter(|binding| is_removal(binding))
+            .count();
+        let added = self.bindings.len() - removed;
+        Some(match &self.error {
+            Some(error) => format!(
                 "Your keymap file, {path}, isn't used: {error}. Fix it, then restart Zmail."
             ),
-            (None, 0) if !self.path.as_ref()?.exists() => format!(
+            None if self.bindings.is_empty() && !self.path.as_ref()?.exists() => format!(
                 "To choose your own shortcuts, write a keymap file at {path}. Zmail reads it \
                  when it starts."
             ),
-            (None, 1) => format!(
-                "Your keymap file, {path}, adds 1 shortcut. Restart Zmail after changing it."
-            ),
-            (None, count) => format!(
-                "Your keymap file, {path}, adds {count} shortcuts. Restart Zmail after \
-                 changing it."
-            ),
+            None => {
+                let shortcuts = |count: usize| {
+                    if count == 1 {
+                        "1 shortcut".to_owned()
+                    } else {
+                        format!("{count} shortcuts")
+                    }
+                };
+                let what = match (added, removed) {
+                    (_, 0) => format!("adds {}", shortcuts(added)),
+                    (0, _) => format!("removes {}", shortcuts(removed)),
+                    _ => format!("adds {} and removes {removed}", shortcuts(added)),
+                };
+                format!("Your keymap file, {path}, {what}. Restart Zmail after changing it.")
+            }
         })
     }
 }
@@ -622,7 +758,7 @@ mod tests {
         active_keymap, bind_keymap, chorded, excludes_text_input, load_user_keymap, parse_keymap,
         parse_user_keymap, unknown_context, use_keymap, user_keymap_path, window_context,
     };
-    use crate::actions::{ACTIONS_WITHOUT_KEYS, Archive, Forward, NewMessage, Reply};
+    use crate::actions::{ACTIONS_WITHOUT_KEYS, Archive, Forward, GoBack, NewMessage, Reply};
     use crate::components::text_input;
     use crate::menus::{MACOS_ONLY_ACTIONS, MenuModel, binding_label, menu_binding};
     use crate::styles::Platform;
@@ -936,6 +1072,118 @@ mod tests {
         });
     }
 
+    /// A user keymap file that removes keys every way the checks allow:
+    /// one of two keys of an action with `null`, one of an action's keys in
+    /// one pane with `zed::NoAction`, a key moved to another (removed, then
+    /// given to Reply), a Gmail key named by a wider context than the Gmail
+    /// keymap's, and a key the file bound itself further up.
+    const UNBINDING_KEYMAP: &str = r#"[
+        { "context": "Workspace", "bindings": { "secondary-k": "zmail::ToggleCommandPalette" } },
+        { "context": "Workspace", "bindings": { "secondary-alt-b": "zmail::ToggleSidebar" } },
+        {
+            "context": "Workspace",
+            "bindings": { "secondary-[": null, "secondary-alt-b": null }
+        },
+        { "context": "Sidebar", "bindings": { "secondary-z": "zed::NoAction" } },
+        {
+            "context": "MessageList || Reader",
+            "bindings": { "secondary-r": null, "e": null, "secondary-shift-y": "zmail::Reply" }
+        }
+    ]"#;
+
+    #[gpui::test]
+    fn a_user_keymap_removes_keys_with_null(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let user = parse_user_keymap(UNBINDING_KEYMAP, cx).expect("the file is accepted");
+            let removed = user
+                .iter()
+                .filter(|binding| gpui::is_no_action(binding.action()))
+                .count();
+            assert_eq!(
+                removed, 5,
+                "each null and zed::NoAction is kept as a removal"
+            );
+
+            bind_with_user_keymap(UNBINDING_KEYMAP, KeymapName::Default, cx);
+            let window = ["Workspace"];
+            let list = ["Workspace", "MessageList"];
+            assert_eq!(
+                action_for("secondary-[", &window, cx),
+                None,
+                "null removes a key"
+            );
+            assert_eq!(
+                action_for("alt-left", &window, cx).as_deref(),
+                Some("zmail::GoBack"),
+                "the action's other key keeps working"
+            );
+            assert_eq!(
+                action_for("secondary-z", &["Workspace", "Sidebar"], cx),
+                None,
+                "so does zed::NoAction"
+            );
+            assert_eq!(
+                action_for("secondary-z", &list, cx).as_deref(),
+                Some("zmail::Undo"),
+                "in its context only"
+            );
+            assert_eq!(
+                action_for("secondary-alt-b", &window, cx),
+                None,
+                "a null removes the file's own key bound above it"
+            );
+            assert_eq!(
+                action_for("secondary-b", &window, cx).as_deref(),
+                Some("zmail::ToggleSidebar")
+            );
+            assert_eq!(action_for("secondary-r", &list, cx), None);
+            assert_eq!(
+                action_for("secondary-shift-y", &list, cx).as_deref(),
+                Some("zmail::Reply")
+            );
+            assert_eq!(
+                action_for("secondary-k", &window, cx).as_deref(),
+                Some("zmail::ToggleCommandPalette"),
+                "a reserved action can be bound to its own key again"
+            );
+
+            // A removed key is gone from the menus, the palette and the
+            // cheat sheet, and nothing lists the removals themselves.
+            assert_eq!(menu_label(&GoBack, cx), Some(spelled("alt-left")));
+            assert_eq!(menu_label(&Reply, cx), Some(spelled("secondary-shift-y")));
+            {
+                let keymap = cx.key_bindings();
+                let keymap = keymap.borrow();
+                assert!(
+                    keymap
+                        .bindings()
+                        .all(|binding| !gpui::is_no_action(binding.action())),
+                    "a removal is not bound itself"
+                );
+                let removed = ["secondary-[", "secondary-alt-b", "secondary-r"].map(spelled);
+                for binding in keymap.bindings() {
+                    let keys = super::keys_of(binding).join(" ");
+                    assert!(!removed.contains(&keys), "{keys} is still bound");
+                    let context = binding.predicate().map(|predicate| predicate.to_string());
+                    assert!(
+                        !(keys == spelled("secondary-z") && context.as_deref() == Some("Sidebar")),
+                        "the Sidebar's Undo is still bound"
+                    );
+                }
+            }
+
+            // The Gmail key the file removes, by a wider context.
+            bind_keymap(KeymapName::Gmail, cx);
+            assert_eq!(action_for("e", &list, cx), None);
+            assert_eq!(
+                action_for("j", &list, cx).as_deref(),
+                Some("zmail::SelectNext"),
+                "the other Gmail keys keep working"
+            );
+            assert_eq!(action_for("secondary-[", &window, cx), None);
+        });
+    }
+
     #[gpui::test]
     fn the_user_keymap_is_bound_once_more_and_replaced_by_the_next(cx: &mut TestAppContext) {
         let count =
@@ -948,6 +1196,11 @@ mod tests {
         assert_eq!(count(cx), standard + 4 + 3 - 1);
         cx.update(|cx| bind_with_user_keymap("[]", KeymapName::Default, cx));
         assert_eq!(count(cx), standard);
+        // Two bindings left once the file's own null takes one back, both
+        // chorded; the four bundled keys taken over or removed dropped,
+        // and the removals not bound at all.
+        cx.update(|cx| bind_with_user_keymap(UNBINDING_KEYMAP, KeymapName::Default, cx));
+        assert_eq!(count(cx), standard + 2 * 2 - 4);
     }
 
     #[gpui::test]
@@ -957,8 +1210,10 @@ mod tests {
                 ("{}", "JSON array"),
                 ("[", "not valid JSON"),
                 (r#"[{"bindings": {"secondary-y": "zmail::Nope"}}]"#, "zmail::Nope"),
-                (r#"[{"bindings": {"secondary-y": "zed::NoAction"}}]"#, "zed::NoAction"),
-                (r#"[{"bindings": {"secondary-y": null}}]"#, "null"),
+                (
+                    r#"[{"bindings": {"secondary-y": ["zed::Unbind", "zmail::Archive"]}}]"#,
+                    "zed::Unbind is not one of Zmail's actions",
+                ),
                 (
                     r#"[{"context": "MessageLst", "bindings": {"secondary-y": "zmail::Archive"}}]"#,
                     "\"MessageLst\" is not a context",
@@ -1008,6 +1263,60 @@ mod tests {
                     r#"[{"context": "MessageList || Reader", "bindings": {"secondary-r": "zmail::Forward"}}]"#,
                     "the only key of zmail::Reply",
                 ),
+                // Removing keys: never the reserved ones, Esc included,
+                // never an action's only key, and only keys that are
+                // bound there.
+                (
+                    r#"[{"context": "Workspace", "bindings": {"secondary-q": null}}]"#,
+                    "is zmail::Quit's key and can't be removed",
+                ),
+                (
+                    r#"[{"bindings": {"secondary-k": "zed::NoAction"}}]"#,
+                    "zmail::ToggleCommandPalette's key and can't be removed",
+                ),
+                (
+                    r#"[{"context": "Workspace", "bindings": {"escape": null}}]"#,
+                    "escape is zmail::Cancel's key and can't be removed",
+                ),
+                (
+                    r#"[{"context": "Modal", "bindings": {"escape": null}}]"#,
+                    "escape is zmail::Cancel's key and can't be removed",
+                ),
+                (
+                    r#"[{"context": "Modal", "bindings": {"escape": "zmail::Cancel"}}]"#,
+                    "escape is zmail::Cancel's key and can't be bound in the file",
+                ),
+                (
+                    r#"[{"context": "MessageList", "bindings": {"escape": "zmail::Archive"}}]"#,
+                    "escape is zmail::Cancel's key and can't be bound in the file; give \
+                     zmail::Cancel another key instead",
+                ),
+                (
+                    r#"[{"context": "MessageList || Reader", "bindings": {"secondary-r": null}}]"#,
+                    "the only key of zmail::Reply; bind zmail::Reply to another key in the file too",
+                ),
+                (
+                    r#"[{"bindings": {"secondary-r": "zed::NoAction"}}]"#,
+                    "it removes"),
+                (
+                    r#"[{"bindings": {"secondary-r": "zed::NoAction"}}]"#,
+                    "the only key of zmail::Reply",
+                ),
+                (
+                    r#"[
+                        {"context": "MessageList && !TextInput", "bindings": {"y": "zmail::Reply"}},
+                        {"context": "MessageList || Reader", "bindings": {"secondary-r": null}}
+                    ]"#,
+                    "the only key with secondary-, ctrl- or alt- of zmail::Reply",
+                ),
+                (
+                    r#"[{"context": "MessageList", "bindings": {"secondary-r": null}}]"#,
+                    "keymap section 1, \"secondary-r\": null removes nothing",
+                ),
+                (
+                    r#"[{"context": "MessageList", "bindings": {"x": null}}]"#,
+                    "null removes nothing",
+                ),
                 (
                     r#"[
                         {"context": "MessageList || Reader", "bindings": {"secondary-r": "zmail::Forward"}},
@@ -1022,12 +1331,17 @@ mod tests {
                     "{source}: {error:#}"
                 );
             }
-            // Adding keys for the reserved actions is fine.
+            // Adding keys for the reserved actions is fine, Cancel's too.
             parse_user_keymap(
                 r#"[{"bindings": {"secondary-alt-q": "zmail::Quit"}}]"#,
                 cx,
             )
             .expect("another key for Quit is accepted");
+            parse_user_keymap(
+                r#"[{"context": "Workspace", "bindings": {"ctrl-g": "zmail::Cancel"}}]"#,
+                cx,
+            )
+            .expect("another key for Cancel is accepted");
         });
     }
 
@@ -1036,9 +1350,12 @@ mod tests {
         // The bundled keymaps' rules, checked on what is bound with the
         // user's file on top.
         const WORKSPACE_PLAIN_KEYS: &[&str] = &["tab", "f5", "f6", "escape"];
-        for keymap in [KeymapName::Default, KeymapName::Gmail] {
+        for (keymap, source) in [KeymapName::Default, KeymapName::Gmail]
+            .into_iter()
+            .flat_map(|keymap| [(keymap, USER_KEYMAP), (keymap, UNBINDING_KEYMAP)])
+        {
             cx.update(|cx| {
-                bind_with_user_keymap(USER_KEYMAP, keymap, cx);
+                bind_with_user_keymap(source, keymap, cx);
                 let user = UserKeymap::get(cx)
                     .expect("the user keymap is set")
                     .bindings
@@ -1090,7 +1407,7 @@ mod tests {
                     }
                 }
                 for binding in &user {
-                    if !chorded(binding) {
+                    if !chorded(binding) && !gpui::is_no_action(binding.action()) {
                         assert!(
                             binding
                                 .predicate()
@@ -1158,6 +1475,42 @@ mod tests {
                 .expect("Settings describes the file");
             assert!(summary.contains("adds 4 shortcuts"), "{summary}");
             assert!(summary.contains("Restart Zmail"), "{summary}");
+        });
+
+        // One that removes keys says so.
+        std::fs::write(&path, UNBINDING_KEYMAP).expect("the file is written");
+        cx.update(|cx| {
+            assert_eq!(load_user_keymap(&store, cx), None);
+            let summary = UserKeymap::get(cx)
+                .and_then(UserKeymap::summary)
+                .expect("Settings describes the file");
+            assert!(
+                summary.contains("adds 3 shortcuts and removes 5"),
+                "{summary}"
+            );
+        });
+        std::fs::write(
+            &path,
+            r#"[{ "context": "MessageList || Reader", "bindings": { "secondary-r": null } }]"#,
+        )
+        .expect("the file is written");
+        cx.update(|cx| {
+            // An action's only key can't be removed: the window and
+            // Settings → Keyboard say which, and what to do.
+            let notice = load_user_keymap(&store, cx).expect("the window says why");
+            assert!(notice.contains("isn't used: it removes"), "{notice}");
+            assert!(
+                notice.contains("the only key of zmail::Reply; bind zmail::Reply to another key"),
+                "{notice}"
+            );
+            let summary = UserKeymap::get(cx)
+                .and_then(UserKeymap::summary)
+                .expect("Settings says why");
+            assert!(
+                summary.contains("the only key of zmail::Reply"),
+                "{summary}"
+            );
+            assert!(summary.contains("restart Zmail"), "{summary}");
         });
 
         // An invalid file: ignored as a whole, and the reason shown.

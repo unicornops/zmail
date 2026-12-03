@@ -114,3 +114,56 @@ fn a_broken_keymap_file_is_ignored_and_says_why(cx: &mut TestAppContext) {
     assert!(summary.contains("zmail::Nope"), "{summary}");
     assert!(summary.contains("restart Zmail"), "{summary}");
 }
+
+#[gpui::test]
+fn null_in_the_keymap_file_removes_keys_in_the_window(cx: &mut TestAppContext) {
+    let (_view, cx, harness) = open_with_keymap_file(
+        cx,
+        r#"[
+            { "context": "MessageList || Reader", "bindings": { "delete": null, "backspace": "zed::NoAction" } }
+        ]"#,
+    );
+    let first = harness.threads[0];
+
+    // Delete and Backspace no longer delete in the list.
+    keys("delete", cx);
+    keys("backspace", cx);
+    assert_eq!(mailbox_of(&harness, first), harness.inbox_id);
+
+    // Delete's chord still does.
+    keys("secondary-backspace", cx);
+    assert_eq!(mailbox_of(&harness, first), harness.trash_id);
+    let notice = cx.update(|_, cx| UserKeymap::get(cx).and_then(UserKeymap::notice));
+    assert_eq!(notice, None, "the file is used");
+}
+
+#[gpui::test]
+fn a_keymap_file_that_removes_an_only_key_is_ignored_and_says_why(cx: &mut TestAppContext) {
+    let (_view, cx, harness) = open_with_keymap_file(
+        cx,
+        r#"[
+            { "context": "MessageList || Reader", "bindings": { "secondary-e": null, "delete": null } }
+        ]"#,
+    );
+    let first = harness.threads[0];
+
+    // Nothing of the file applies: Delete still deletes.
+    keys("delete", cx);
+    assert_eq!(mailbox_of(&harness, first), harness.trash_id);
+    let (notice, summary) = cx.update(|_, cx| {
+        let user = UserKeymap::get(cx).expect("the file was read");
+        (user.notice(), user.summary())
+    });
+    let notice = notice.expect("the window says why");
+    assert!(
+        notice.contains("it removes")
+            && notice
+                .contains("the only key of zmail::Archive; bind zmail::Archive to another key"),
+        "{notice}"
+    );
+    let summary = summary.expect("Settings says why");
+    assert!(
+        summary.contains("the only key of zmail::Archive"),
+        "{summary}"
+    );
+}

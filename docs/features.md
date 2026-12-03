@@ -176,7 +176,7 @@ In the terminal UI, answer `l` at Send's question (`Ctrl-X`), then pick a preset
 
 ## Your own keys in the desktop app
 
-The desktop app reads a keymap file of your own, `keymap.json` in the store's folder, beside the terminal UI's `tui-keymap.json` (see [Where Zmail keeps its data](./install.md#where-zmail-keeps-its-data): `~/.local/share/zmail/keymap.json` on Linux, `~/Library/Application Support/zmail/keymap.json` on macOS, `%APPDATA%\zmail\keymap.json` on Windows, or in `ZMAIL_DATA_DIR`). Zmail reads it when it starts, so restart Zmail after changing it; Settings → Keyboard shows where it is, how many shortcuts it adds, or why it isn't used. The format is the one of the keymaps Zmail ships (`crates/zmail-ui/keymaps/default.json` in the source, Zed's format): a JSON array of sections, each with an optional `context` and `bindings` from keys to actions:
+The desktop app reads a keymap file of your own, `keymap.json` in the store's folder, beside the terminal UI's `tui-keymap.json` (see [Where Zmail keeps its data](./install.md#where-zmail-keeps-its-data): `~/.local/share/zmail/keymap.json` on Linux, `~/Library/Application Support/zmail/keymap.json` on macOS, `%APPDATA%\zmail\keymap.json` on Windows, or in `ZMAIL_DATA_DIR`). Zmail reads it when it starts, so restart Zmail after changing it; Settings → Keyboard shows where it is, how many shortcuts it adds and removes, or why it isn't used. The format is the one of the keymaps Zmail ships (`crates/zmail-ui/keymaps/default.json` in the source, Zed's format): a JSON array of sections, each with an optional `context` and `bindings` from keys to actions:
 
 ```json
 [
@@ -185,6 +185,7 @@ The desktop app reads a keymap file of your own, `keymap.json` in the store's fo
     "bindings": { "secondary-r": "zmail::Forward", "secondary-shift-y": "zmail::Reply" }
   },
   { "context": "MessageList && !TextInput", "bindings": { "x": "zmail::Archive" } },
+  { "context": "MessageList || Reader", "bindings": { "delete": null, "backspace": null } },
   { "context": "Workspace", "bindings": { "secondary-alt-n": "zmail::NewMessage" } }
 ]
 ```
@@ -193,8 +194,10 @@ The desktop app reads a keymap file of your own, `keymap.json` in the store's fo
 - Keys as Zed writes them: `secondary-` is Cmd on macOS and Ctrl elsewhere; then `ctrl-`, `alt-`, `shift-`, and a key: a character such as `x` or `/`, `enter`, `escape`, `tab`, `space`, `backspace`, `delete`, `up`, `pageup`, `home`, `f1` to `f24`. `g i` is two keys in turn.
 - Actions are Zmail's (`zmail::Archive`; Settings → Keyboard lists what each key does, and `default.json` names them all), and contexts the window's parts: `Workspace` (the whole window), `Sidebar`, `MessageList`, `Reader`, `OutboxDetail`, `ComposeWindow`, `Compose`, `RecipientField`, `AccountSetup`, `CommandPalette`, `SettingsWindow`, `SettingsNav`, `Menu`, `Select`, `Modal` and `TextInput` (any text field), combined with `&&`, `||` and `!`.
 - A key without `secondary-`, `ctrl-` or `alt-` (other than Tab, Esc and the function keys) would fire while you type, so it needs `&& !TextInput` in its context, and a pane (`MessageList`, `Reader`, `Sidebar`, …) rather than the whole window, as the Gmail keys have. It can only go to an action that already has a key, so the menus keep showing a chord.
-- The keys of Quit, Settings… and the command palette stay theirs; you can add others for them. A key can't be bound to `null`, and a file that takes an action's only key (or its only one with `secondary-`, `ctrl-` or `alt-`) must give it another, so every command keeps a key.
-- The menus and the command palette show your key for an action, and the keyboard shortcut cheat sheet and Settings → Keyboard list it.
+- `null` (or Zed's `zed::NoAction`) removes a key: the example's third section stops Delete and Backspace deleting in the list and the reader, and Delete keeps Ctrl+Backspace (Cmd+Backspace on a Mac). It removes Zmail's binding of that key in the section's context or a narrower one (`MessageList || Reader` covers `(MessageList || Reader) && !TextInput`, the Gmail keys' context, and a section without a context covers them all), and the file's own bindings of it further up; a binding further down the file can give the key to another action. A `null` that removes nothing there is a mistake, and the file isn't used.
+- The keys of Quit, Settings… and the command palette stay theirs: you can add other keys for them, but not bind theirs to anything else or remove them. Esc always closes whatever is on top: the file can give Cancel (`zmail::Cancel`) other keys, but can't bind or remove Esc anywhere.
+- Every command keeps a key: a file that takes or removes an action's only key (or its only one with `secondary-`, `ctrl-` or `alt-`) must give it another. Otherwise the file isn't used, and the window and Settings → Keyboard say which key and which action, such as "it removes ctrl-r, the only key of zmail::Reply; bind zmail::Reply to another key in the file too".
+- The menus and the command palette show your key for an action, and the keyboard shortcut cheat sheet and Settings → Keyboard list it. A key you removed is gone from all of them.
 - A file that isn't valid JSON, names an unknown action, context or key, or breaks one of the rules above is ignored as a whole (nothing of it applies): the window says why when it opens, and so does Settings → Keyboard. Zmail always starts.
 
 ## Templates
