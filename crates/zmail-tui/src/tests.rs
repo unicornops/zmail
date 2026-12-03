@@ -31,6 +31,7 @@ use crate::{
 mod accounts;
 mod attachments;
 mod compose;
+mod downloads;
 mod keymap;
 mod mailto;
 mod palette;

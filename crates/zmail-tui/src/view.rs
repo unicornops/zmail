@@ -207,9 +207,25 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
                         .set_string(left, y, theme.vertical(), theme.faint());
                 }
                 // "Looks safe" works in Message Text, not on the preview.
-                let lines = match app.preview_conversation() {
+                let banner = app
+                    .preview_conversation()
+                    .map(|conversation| conversation.thread_id)
+                    .and_then(|thread_id| app.download_banner(thread_id));
+                let lines = match app.preview.as_ref() {
                     Some(conversation) => {
-                        message_lines(conversation, preview_area.width, theme, None, None, None).0
+                        let mut lines = download_lines(banner.as_ref(), preview_area.width, theme);
+                        lines.extend(
+                            message_lines(
+                                conversation,
+                                preview_area.width,
+                                theme,
+                                None,
+                                None,
+                                None,
+                            )
+                            .0,
+                        );
+                        lines
                     }
                     None => Vec::new(),
                 };
@@ -1031,10 +1047,14 @@ fn index_lines(app: &App, theme: Theme, width: u16) -> Vec<PaneLine> {
 
 fn draw_message(app: &mut App, frame: &mut Frame, theme: Theme, area: Rect) {
     let looks_safe = app.looks_safe_key();
+    let banner = app
+        .message
+        .as_ref()
+        .and_then(|state| app.download_banner(state.conversation.thread_id));
     let Some(state) = app.message.as_mut() else {
         return;
     };
-    let (lines, starts) = message_lines(
+    let (mut lines, mut starts) = message_lines(
         &state.conversation,
         area.width,
         theme,
@@ -1042,6 +1062,15 @@ fn draw_message(app: &mut App, frame: &mut Frame, theme: Theme, area: Rect) {
         state.find.as_deref(),
         Some(&looks_safe),
     );
+    // What the download is doing, above the messages.
+    let mut above = download_lines(banner.as_ref(), area.width, theme);
+    if !above.is_empty() {
+        for start in &mut starts {
+            *start += above.len();
+        }
+        above.append(&mut lines);
+        lines = above;
+    }
     state.drawn_warnings = state
         .conversation
         .warnings
@@ -1088,6 +1117,60 @@ fn draw_message(app: &mut App, frame: &mut Frame, theme: Theme, area: Rect) {
         if reveal { link_line } else { None },
     );
     app.reveal.remove(&PaneId::Message);
+}
+
+/// A conversation's download banner (#665) wrapped to `width`, with the key
+/// that downloads again, then a blank line; nothing without one.
+pub(crate) fn download_lines(
+    banner: Option<&crate::downloads::DownloadBanner>,
+    width: u16,
+    theme: Theme,
+) -> Vec<PaneLine> {
+    let Some(banner) = banner else {
+        return Vec::new();
+    };
+    let width = usize::from(width.max(1));
+    let style = if banner.failed {
+        theme.warning(SafetyTier::Caution)
+    } else {
+        theme.faint().add_modifier(Modifier::ITALIC)
+    };
+    let mut lines: Vec<PaneLine> = wrap(&format!("[{}]", banner.text), width)
+        .into_iter()
+        .map(|row| PaneLine {
+            joiner: row.joiner,
+            ..PaneLine::new(Span::styled(row.text, style))
+        })
+        .collect();
+    match &banner.action {
+        // The user's keymap took the key away: the palette has it.
+        Some((key, action)) if key.is_empty() => lines.push(PaneLine::new(Span::styled(
+            fit(
+                &format!("  {action}, in the command palette (:), downloads it again"),
+                width,
+                theme.ellipsis(),
+            ),
+            theme.faint(),
+        ))),
+        Some((key, action)) => lines.push(PaneLine {
+            spans: vec![
+                Span::raw("  "),
+                Span::styled(key.clone(), theme.reversed()),
+                Span::styled(
+                    fit(
+                        &format!(" {action}"),
+                        width.saturating_sub(2 + text::width(key)),
+                        theme.ellipsis(),
+                    ),
+                    theme.faint(),
+                ),
+            ],
+            ..PaneLine::default()
+        }),
+        None => {}
+    }
+    lines.push(PaneLine::default());
+    lines
 }
 
 /// The lines of `conversation` wrapped to `width`, and the first line of
@@ -1455,7 +1538,7 @@ fn setup_lines(app: &App, theme: Theme, width: u16) -> Vec<PaneLine> {
     lines
 }
 
-const HELP: &str = "\
+pub(crate) const HELP: &str = "\
 ZMAIL IN THE TERMINAL
 
 Zmail's terminal screens work like Pine and Alpine: the keys that work on a \
@@ -1525,6 +1608,13 @@ on. Settings in the Zmail window can leave out the mildest (a related \
 domain).
   X          Looks safe: hide the warning in view, for that message only \
 (the Zmail window hides it too)
+  G          Download More: a message whose text hasn't been downloaded \
+shows its preview, and opening the conversation downloads the rest. Large \
+conversations come a part at a time, and the conversation then says there \
+is more to download; a download that failed says why. G (in Message Text, \
+or on the conversation under the cursor in the Message Index) downloads the \
+next part or tries again, as opening the conversation again does. Zmail \
+never downloads one conversation twice at once.
   V          the Attachment Index: the conversation's attachments, with \
 their names, types and sizes
   S or Enter there saves the attachment under the cursor. The path starts \

@@ -34,6 +34,7 @@ use crate::{
     accounts::{AddAccount, EditAccount, SetupEvent},
     compose::{Compose, Confirm, PathPrompt, PendingSend, Pico},
     data::{Folder, FolderRow, IndexEntry, LocalFolder, folder_rows, index_entries},
+    downloads::Opening,
     links::misleading_host,
     message::{self, Conversation},
     outbox::OutboxRow,
@@ -254,6 +255,9 @@ pub enum Cmd {
     SaveAllAttachments,
     /// Hide the sender-safety warning in view ("Looks safe").
     LooksSafe,
+    /// Download the rest of the conversation, or try a failed download
+    /// again (the desktop app's Download More and Retry, #665).
+    DownloadMore,
     /// Unsubscribe from the mailing list of the newest message that
     /// offers it, after asking (#138).
     Unsubscribe,
@@ -321,6 +325,7 @@ impl Cmd {
             Self::SaveAttachment => "Save the attachment",
             Self::SaveAllAttachments => "Save every attachment into a folder",
             Self::LooksSafe => "Looks safe: hide the sender warning",
+            Self::DownloadMore => "Download More: the rest of the conversation, or try again",
             Self::Unsubscribe => "Unsubscribe from the mailing list, after asking",
             Self::Palette => "Every command of this screen, searchable",
             Self::Privacy => "Privacy mode: hide every message but the one under the cursor",
@@ -665,8 +670,13 @@ pub struct App {
     /// The query whose results, when they arrive, the status line counts
     /// (Enter on a query read off the UI thread).
     search_announce: Option<String>,
-    /// Threads whose bodies have been asked for.
-    hydrating: HashSet<i64>,
+    /// Each conversation's last body download this session (#665).
+    pub(crate) downloads: HashMap<i64, crate::downloads::DownloadState>,
+    /// What downloads bodies: the sync service, or a fake in tests.
+    pub(crate) body_downloads: Option<Arc<dyn crate::downloads::BodyDownloader>>,
+    /// The conversation the preview pane last opened, so that reading it
+    /// again (the store changed) is not opening it again.
+    preview_thread: Option<i64>,
     quit: bool,
 
     /// The mail actions, the GUI's own: kept for the session, so Undo
@@ -755,6 +765,13 @@ pub enum Notice {
     },
     /// Background work for Setup → Accounts.
     Setup(Box<SetupEvent>),
+    /// A conversation's body download ended (#665).
+    BodyDownload {
+        /// The conversation.
+        thread_id: i64,
+        /// What it stored, or what went wrong.
+        result: Result<zmail_sync::BodyDownload, String>,
+    },
     /// An account's Snoozed folder was made on the server, or couldn't
     /// be, for a snooze waiting on it.
     SnoozedFolder {
@@ -808,6 +825,8 @@ impl App {
                 .update_ui_preferences(|preferences| preferences.privacy.on = true);
         }
         let actions = MailActions::new(options.store.clone());
+        let body_downloads =
+            crate::downloads::sync_downloads(options.sync.as_ref(), options.runtime.as_ref());
         let mut app = Self {
             store: options.store,
             sync: options.sync,
@@ -844,7 +863,9 @@ impl App {
             notices: mpsc::channel(),
             search_reading: None,
             search_announce: None,
-            hydrating: HashSet::new(),
+            downloads: HashMap::new(),
+            body_downloads,
+            preview_thread: None,
             quit: false,
             actions,
             selected: BTreeSet::new(),
@@ -1302,16 +1323,19 @@ impl App {
         }
     }
 
-    fn load_conversation(&mut self, thread_id: i64, account_id: i64) -> Option<Conversation> {
+    /// Reads a conversation, and downloads its missing bodies when
+    /// `opening` calls for it ([`App::download_if_needed`]).
+    fn load_conversation(
+        &mut self,
+        thread_id: i64,
+        account_id: i64,
+        opening: Opening,
+    ) -> Option<Conversation> {
         let zone = self.now().time_zone().clone();
         match message::load(&self.store, thread_id, account_id, &zone, self.hour_cycle) {
             Ok(Some(conversation)) => {
-                if conversation.missing_bodies && self.hydrating.insert(thread_id) {
-                    // Fetching a body only reads from the server, so it
-                    // runs whichever process syncs.
-                    if let Some(sync) = &self.sync {
-                        let _ = sync.hydrate_thread_body(account_id, thread_id);
-                    }
+                if conversation.missing_bodies {
+                    self.download_if_needed(account_id, thread_id, opening);
                 }
                 Some(conversation)
             }
@@ -1324,7 +1348,7 @@ impl App {
     }
 
     pub(crate) fn reload_message(&mut self, thread_id: i64, account_id: i64) {
-        match self.load_conversation(thread_id, account_id) {
+        match self.load_conversation(thread_id, account_id, Opening::Reread) {
             Some(conversation) => {
                 if let Some(state) = self.message.as_mut() {
                     state.conversation = conversation;
@@ -1348,7 +1372,15 @@ impl App {
             .as_ref()
             .is_none_or(|preview| preview.thread_id != entry.thread_id)
         {
-            self.preview = self.load_conversation(entry.thread_id, entry.account_id);
+            // The cursor moved onto it: opening it. Read again (the store
+            // changed): not.
+            let opening = if self.preview_thread == Some(entry.thread_id) {
+                Opening::Reread
+            } else {
+                Opening::Opened
+            };
+            self.preview_thread = Some(entry.thread_id);
+            self.preview = self.load_conversation(entry.thread_id, entry.account_id, opening);
         }
         self.preview.as_ref()
     }
@@ -1442,6 +1474,9 @@ impl App {
                     wake,
                     result,
                 } => self.snoozed_folder_made(thread_ids, wake, result),
+                Notice::BodyDownload { thread_id, result } => {
+                    self.download_finished(thread_id, result);
+                }
                 Notice::ServerSearchDone { query, result } => {
                     if self.index.search.as_deref() == Some(query.as_str()) {
                         self.load_index(None);
@@ -1677,6 +1712,7 @@ impl App {
                 '/' => Cmd::Threads,
                 'v' if in_message => Cmd::Attachments,
                 'x' if self.shows_sender_warning() => Cmd::LooksSafe,
+                'g' if triage && self.can_download_more() => Cmd::DownloadMore,
                 ':' if self.palette_available() => Cmd::Palette,
                 'v' => Cmd::Preview,
                 'm' => Cmd::MainMenu,
@@ -1978,6 +2014,7 @@ impl App {
                 entry("Q", "Quit", Quit),
             ]
             .into_iter()
+            .chain(self.download_more_entry())
             .chain(self.unsnooze_entry())
             .collect(),
             Screen::Message => {
@@ -2016,6 +2053,10 @@ impl App {
                         2,
                         entry(crate::warnings::LOOKS_SAFE_KEY, "LooksSafe", LooksSafe),
                     );
+                }
+                // On the first page too while there is more to download.
+                if let Some(download) = self.download_more_entry() {
+                    entries.insert(2, download);
                 }
                 // No key of its own: the palette runs it (#138).
                 if self.can_unsubscribe() {
@@ -2172,6 +2213,10 @@ impl App {
             Cmd::Attachments | Cmd::SaveAttachment | Cmd::SaveAllAttachments => {}
             Cmd::LooksSafe if self.screen == Screen::Message => self.looks_safe(),
             Cmd::LooksSafe => {}
+            Cmd::DownloadMore if matches!(self.screen, Screen::Index | Screen::Message) => {
+                self.download_more();
+            }
+            Cmd::DownloadMore => {}
             Cmd::Unsubscribe if self.screen == Screen::Message => self.unsubscribe(),
             Cmd::Unsubscribe => {}
             Cmd::Palette if self.palette_available() => self.open_palette(),
@@ -2479,7 +2524,9 @@ impl App {
             return;
         };
         self.index.cursor = position;
-        let Some(conversation) = self.load_conversation(entry.thread_id, entry.account_id) else {
+        let Some(conversation) =
+            self.load_conversation(entry.thread_id, entry.account_id, Opening::Opened)
+        else {
             self.status = Some("That conversation is gone".to_owned());
             return;
         };

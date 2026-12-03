@@ -32,6 +32,7 @@ mod auto_reply;
 mod clipboard;
 mod compose;
 mod data;
+mod downloads;
 mod editor;
 mod identities;
 mod keymap;

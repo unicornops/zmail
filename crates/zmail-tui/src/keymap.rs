@@ -108,6 +108,7 @@ pub const ACTIONS: &[(&str, Cmd)] = &[
     ("SaveAttachment", Cmd::SaveAttachment),
     ("SaveAllAttachments", Cmd::SaveAllAttachments),
     ("LooksSafe", Cmd::LooksSafe),
+    ("DownloadMore", Cmd::DownloadMore),
     ("Unsubscribe", Cmd::Unsubscribe),
     ("Palette", Cmd::Palette),
     ("Privacy", Cmd::Privacy),
