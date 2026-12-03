@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.65.9](https://github.com/unicornops/zmail/compare/v0.65.8...v0.65.9) (2026-12-03)
+
+
+### Bug Fixes
+
+* **proton:** show a key unlock failure in the account status and Copy Diagnostics ([#717](https://github.com/unicornops/zmail/issues/717)) ([71fa90f](https://github.com/unicornops/zmail/commit/71fa90fd9d5438e9aa11409efbdad5e338c2267b)), closes [#704](https://github.com/unicornops/zmail/issues/704)
+
 ## [0.65.8](https://github.com/unicornops/zmail/compare/v0.65.7...v0.65.8) (2026-12-03)
 
 
