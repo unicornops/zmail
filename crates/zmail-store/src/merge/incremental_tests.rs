@@ -1454,7 +1454,9 @@ fn steps(store: &LocalStore, write: impl FnOnce()) -> u64 {
 /// written as a relist delta of mail the mirror does not hold, that delta
 /// again, when it changes nothing, and merged while counting the
 /// mailboxes and rebuilding the history as every stretch did before.
-fn stretch_steps(messages: usize) -> [u64; 4] {
+/// With `statistics`, the query planner's statistics are gathered once
+/// the mirror is seeded, as the app does (#650).
+fn stretch_steps(messages: usize, statistics: bool) -> [u64; 4] {
     let store = LocalStore::open_ephemeral().expect("store should open");
     let account_id = store
         .create_demo_account(ProtocolKind::Proton)
@@ -1466,6 +1468,9 @@ fn stretch_steps(messages: usize) -> [u64; 4] {
             .merge_account_snapshot(account_id, &proton_mirror_stretch(OWN, held..end))
             .expect("the mirror should grow");
         held = end;
+    }
+    if statistics {
+        store.optimize().expect("the statistics are gathered");
     }
 
     let merged = steps(&store, || {
@@ -1508,26 +1513,36 @@ fn stretch_steps(messages: usize) -> [u64; 4] {
 fn writing_a_stretch_costs_the_same_in_a_small_and_a_large_mirror() {
     const SMALL: usize = 2 * PROTON_STRETCH_MESSAGES;
     const LARGE: usize = 16 * SMALL;
-    let small = stretch_steps(SMALL);
-    let large = stretch_steps(LARGE);
-    for (name, small, large) in [
-        ("a merged stretch", small[0], large[0]),
-        ("a relisted stretch of new mail", small[1], large[1]),
-        (
-            "a relisted stretch that changes nothing",
-            small[2],
-            large[2],
-        ),
-    ] {
-        eprintln!("{name}: {small} steps into {SMALL} messages, {large} into {LARGE}");
-        // Deeper indexes cost a little more; reading the mirror would cost
-        // several times more.
-        assert!(
-            large * 4 < small * 5,
-            "{name} took {small} steps into a mirror of {SMALL} messages \
-             and {large} into one of {LARGE}"
-        );
+    // Without the query planner's statistics, as every store was before
+    // #650, then with them.
+    let mut without = None;
+    for statistics in [false, true] {
+        let small = stretch_steps(SMALL, statistics);
+        let large = stretch_steps(LARGE, statistics);
+        for (name, small, large) in [
+            ("a merged stretch", small[0], large[0]),
+            ("a relisted stretch of new mail", small[1], large[1]),
+            (
+                "a relisted stretch that changes nothing",
+                small[2],
+                large[2],
+            ),
+        ] {
+            eprintln!(
+                "{name}, statistics {statistics}: {small} steps into {SMALL} messages, \
+                 {large} into {LARGE}"
+            );
+            // Deeper indexes cost a little more; reading the mirror would
+            // cost several times more.
+            assert!(
+                large * 4 < small * 5,
+                "{name}, statistics {statistics}, took {small} steps into a mirror of \
+                 {SMALL} messages and {large} into one of {LARGE}"
+            );
+        }
+        without.get_or_insert((small, large));
     }
+    let (small, large) = without.expect("measured without statistics");
 
     // The measure sees what it guards against: counting and rebuilding on
     // every stretch, as before, costs far more in the larger mirror.
@@ -1685,7 +1700,9 @@ fn the_sync_write_after_an_archive_costs_what_any_other_does() {
 /// Trash, one moved into Spam and one moved out (each with the stretch
 /// written after it, which is where the rebuild the change asked for used
 /// to run), and a delta of one message deleted on the server.
-fn removal_steps(messages: usize) -> [u64; 4] {
+/// With `statistics`, the query planner's statistics are gathered once
+/// the mirror is seeded, as the app does (#650).
+fn removal_steps(messages: usize, statistics: bool) -> [u64; 4] {
     let store = LocalStore::open_ephemeral().expect("store should open");
     let account_id = store
         .create_demo_account(ProtocolKind::Proton)
@@ -1697,6 +1714,9 @@ fn removal_steps(messages: usize) -> [u64; 4] {
             .merge_account_snapshot(account_id, &proton_mirror_stretch(OWN, held..end))
             .expect("the mirror should grow");
         held = end;
+    }
+    if statistics {
+        store.optimize().expect("the statistics are gathered");
     }
     let role = |role: &str| {
         store
@@ -1754,31 +1774,38 @@ fn removal_steps(messages: usize) -> [u64; 4] {
 fn taking_mail_away_costs_the_same_in_a_small_and_a_large_mirror() {
     const SMALL: usize = 2 * PROTON_STRETCH_MESSAGES;
     const LARGE: usize = 16 * SMALL;
-    let small = removal_steps(SMALL);
-    let large = removal_steps(LARGE);
-    for (index, name) in [
-        "a delete for good from the Trash, and the next stretch",
-        "a move into Spam, and the next stretch",
-        "a move out of Spam, and the next stretch",
-        "a delta of one message deleted on the server",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let (small, large) = (small[index], large[index]);
-        eprintln!("{name}: {small} steps in {SMALL} messages, {large} in {LARGE}");
-        assert!(
-            large * 4 < small * 5,
-            "{name} took {small} steps in a mirror of {SMALL} messages and {large} in one \
-             of {LARGE}"
-        );
+    // Without the query planner's statistics, as every store was before
+    // #650, then with them.
+    for statistics in [false, true] {
+        let small = removal_steps(SMALL, statistics);
+        let large = removal_steps(LARGE, statistics);
+        for (index, name) in [
+            "a delete for good from the Trash, and the next stretch",
+            "a move into Spam, and the next stretch",
+            "a move out of Spam, and the next stretch",
+            "a delta of one message deleted on the server",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (small, large) = (small[index], large[index]);
+            eprintln!(
+                "{name}, statistics {statistics}: {small} steps in {SMALL} messages, \
+                 {large} in {LARGE}"
+            );
+            assert!(
+                large * 4 < small * 5,
+                "{name}, statistics {statistics}, took {small} steps in a mirror of {SMALL} \
+                 messages and {large} in one of {LARGE}"
+            );
+        }
     }
 
     // The measure sees what it guards against: rebuilding the history on
     // each of these changes, as before, costs far more in the larger
     // mirror.
     ALWAYS_REBUILD.with(|always| always.set(true));
-    let (small, large) = (removal_steps(SMALL), removal_steps(LARGE));
+    let (small, large) = (removal_steps(SMALL, false), removal_steps(LARGE, false));
     ALWAYS_REBUILD.with(|always| always.set(false));
     for index in 0..4 {
         eprintln!(
@@ -1794,7 +1821,9 @@ fn taking_mail_away_costs_the_same_in_a_small_and_a_large_mirror() {
 /// take in it, each with the stretch written after it: the send stopping
 /// without being sent, when the copy counts again, and its retry starting,
 /// when it stops counting.
-fn failed_send_steps(messages: usize) -> [u64; 2] {
+/// With `statistics`, the query planner's statistics are gathered once
+/// the mirror is seeded, as the app does (#650).
+fn failed_send_steps(messages: usize, statistics: bool) -> [u64; 2] {
     let store = LocalStore::open_ephemeral().expect("store should open");
     let account_id = store
         .create_demo_account(ProtocolKind::Proton)
@@ -1806,6 +1835,9 @@ fn failed_send_steps(messages: usize) -> [u64; 2] {
             .merge_account_snapshot(account_id, &proton_mirror_stretch(OWN, held..end))
             .expect("the mirror should grow");
         held = end;
+    }
+    if statistics {
+        store.optimize().expect("the statistics are gathered");
     }
     let identity_id = store.list_identities(account_id).expect("identities")[0].id;
     let draft_id = store
@@ -1886,29 +1918,39 @@ fn failed_send_steps(messages: usize) -> [u64; 2] {
 fn a_send_that_stops_costs_the_same_in_a_small_and_a_large_mirror() {
     const SMALL: usize = 2 * PROTON_STRETCH_MESSAGES;
     const LARGE: usize = 16 * SMALL;
-    let small = failed_send_steps(SMALL);
-    let large = failed_send_steps(LARGE);
-    for (index, name) in [
-        "a send that stopped without being sent, and the next stretch",
-        "its retry starting, and the next stretch",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let (small, large) = (small[index], large[index]);
-        eprintln!("{name}: {small} steps in {SMALL} messages, {large} in {LARGE}");
-        assert!(
-            large * 4 < small * 5,
-            "{name} took {small} steps in a mirror of {SMALL} messages and {large} in one \
-             of {LARGE}"
-        );
+    // Without the query planner's statistics, as every store was before
+    // #650, then with them.
+    for statistics in [false, true] {
+        let small = failed_send_steps(SMALL, statistics);
+        let large = failed_send_steps(LARGE, statistics);
+        for (index, name) in [
+            "a send that stopped without being sent, and the next stretch",
+            "its retry starting, and the next stretch",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (small, large) = (small[index], large[index]);
+            eprintln!(
+                "{name}, statistics {statistics}: {small} steps in {SMALL} messages, \
+                 {large} in {LARGE}"
+            );
+            assert!(
+                large * 4 < small * 5,
+                "{name}, statistics {statistics}, took {small} steps in a mirror of {SMALL} \
+                 messages and {large} in one of {LARGE}"
+            );
+        }
     }
 
     // The measure sees what it guards against: rebuilding the history on
     // each of these changes, as before, costs far more in the larger
     // mirror.
     ALWAYS_REBUILD.with(|always| always.set(true));
-    let (small, large) = (failed_send_steps(SMALL), failed_send_steps(LARGE));
+    let (small, large) = (
+        failed_send_steps(SMALL, false),
+        failed_send_steps(LARGE, false),
+    );
     ALWAYS_REBUILD.with(|always| always.set(false));
     for index in 0..2 {
         eprintln!(

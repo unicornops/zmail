@@ -211,12 +211,13 @@ pub(crate) fn compile_search(
         "SELECT t.mailbox_id, b.name, t.id, t.subject, m.sender, t.participants, t.preview, \
          t.unread_count, t.is_flagged, t.has_attachments, t.latest_message_at, b.account_id\n",
     );
-    sql.push_str(
-        "FROM threads t\n\
+    sql.push_str(&format!(
+        "FROM {}\n\
          CROSS JOIN mailboxes b ON b.id = t.mailbox_id\n\
          JOIN messages m ON m.id = t.latest_message_id\n\
          WHERE ",
-    );
+        threads_table(scope, query)
+    ));
     let (scope_condition, scope_params) = scope_condition(scope, query);
     sql.push_str(&scope_condition);
     params.extend(scope_params);
@@ -242,6 +243,29 @@ pub(crate) fn compile_search(
     params.push(Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
 
     Some(CompiledSearch { sql, params })
+}
+
+/// The threads table as the search reads it, `t`.
+///
+/// A search in one folder walks the folder's order index newest first
+/// and stops at the limit, whatever the query, as the planner chose
+/// without statistics. With the planner's statistics (#650) it chose
+/// instead to look up every thread the full-text index matched and sort
+/// them, which costs about as much for a rare word and far more for the
+/// short prefixes the field searches for while the user types: the
+/// keystroke's results took a median of 141 ms rather than 18 at 100,000
+/// conversations, and 1.5 s rather than 175 ms at a million. So the index
+/// is named. Wider scopes are left to the planner, which the statistics
+/// only helped (`virtual_folder_scale_tests`).
+fn threads_table(scope: &SearchScope, query: &SearchQuery) -> &'static str {
+    match scope {
+        SearchScope::Folder(MailboxSelection::Mailbox { .. })
+            if query.mailbox_clause().is_none() =>
+        {
+            "threads t INDEXED BY idx_threads_mailbox_order"
+        }
+        _ => "threads t",
+    }
 }
 
 /// The `WHERE` condition (on `t`, the threads, and `b`, their mailboxes)

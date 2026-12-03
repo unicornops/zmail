@@ -110,30 +110,47 @@ fn row_lookups(store: &LocalStore, page: &[i64]) -> (u64, usize) {
     (steps, states.len())
 }
 
+/// Each test measures its stores without the query planner's statistics,
+/// as every store was before #650, then with them.
+const STATISTICS: [&str; 2] = ["without statistics", "with statistics"];
+
+/// Gathers the planner's statistics on `stores` when `statistics` says
+/// so.
+fn gather(statistics: &str, stores: [&LocalStore; 2]) {
+    if statistics == STATISTICS[1] {
+        for store in stores {
+            store.optimize().expect("the statistics are gathered");
+        }
+    }
+}
+
 #[test]
 fn counting_the_reminders_view_costs_the_same_in_a_small_and_a_large_mailbox() {
     for reminders in [0, REMINDERS] {
         let (small_store, _) = inbox(1_000, reminders);
         let (large_store, _) = inbox(20_000, reminders);
-        let (small, small_counts) = reminder_count(&small_store);
-        let (large, large_counts) = reminder_count(&large_store);
-        assert_eq!(small_counts.total_threads, reminders);
-        assert_eq!(large_counts.total_threads, reminders);
-        eprintln!(
-            "the Reminders count with {reminders} reminders: {small} steps at 1,000 \
-             conversations, {large} at 20,000"
-        );
-        assert!(
-            large * 2 < small * 3,
-            "with {reminders} reminders, counting the Reminders view took {small} steps \
-             at 1,000 conversations and {large} at 20,000"
-        );
-        // A few steps per reminder, not per conversation in the store.
-        assert!(
-            large < 200 + 200 * reminders as u64,
-            "with {reminders} reminders, counting the Reminders view at 20,000 \
-             conversations took {large} steps"
-        );
+        for statistics in STATISTICS {
+            gather(statistics, [&small_store, &large_store]);
+            let (small, small_counts) = reminder_count(&small_store);
+            let (large, large_counts) = reminder_count(&large_store);
+            assert_eq!(small_counts.total_threads, reminders);
+            assert_eq!(large_counts.total_threads, reminders);
+            eprintln!(
+                "the Reminders count with {reminders} reminders, {statistics}: {small} steps \
+                 at 1,000 conversations, {large} at 20,000"
+            );
+            assert!(
+                large * 2 < small * 3,
+                "with {reminders} reminders, {statistics}, counting the Reminders view took \
+                 {small} steps at 1,000 conversations and {large} at 20,000"
+            );
+            // A few steps per reminder, not per conversation in the store.
+            assert!(
+                large < 200 + 200 * reminders as u64,
+                "with {reminders} reminders, {statistics}, counting the Reminders view at \
+                 20,000 conversations took {large} steps"
+            );
+        }
     }
 }
 
@@ -142,19 +159,22 @@ fn looking_up_a_pages_reminders_costs_the_same_in_a_small_and_a_large_mailbox() 
     for reminders in [0, REMINDERS] {
         let (small_store, small_page) = inbox(1_000, reminders);
         let (large_store, large_page) = inbox(20_000, reminders);
-        let (small, small_found) = row_lookups(&small_store, &small_page);
-        let (large, large_found) = row_lookups(&large_store, &large_page);
-        assert_eq!(small_found, PAGE.min(reminders));
-        assert_eq!(large_found, PAGE.min(reminders));
-        eprintln!(
-            "a page's reminders with {reminders} reminders: {small} steps at 1,000 \
-             conversations, {large} at 20,000"
-        );
-        assert!(
-            large * 2 < small * 3,
-            "with {reminders} reminders, looking up a page's reminders took {small} steps \
-             at 1,000 conversations and {large} at 20,000"
-        );
+        for statistics in STATISTICS {
+            gather(statistics, [&small_store, &large_store]);
+            let (small, small_found) = row_lookups(&small_store, &small_page);
+            let (large, large_found) = row_lookups(&large_store, &large_page);
+            assert_eq!(small_found, PAGE.min(reminders));
+            assert_eq!(large_found, PAGE.min(reminders));
+            eprintln!(
+                "a page's reminders with {reminders} reminders, {statistics}: {small} steps \
+                 at 1,000 conversations, {large} at 20,000"
+            );
+            assert!(
+                large * 2 < small * 3,
+                "with {reminders} reminders, {statistics}, looking up a page's reminders \
+                 took {small} steps at 1,000 conversations and {large} at 20,000"
+            );
+        }
     }
 }
 
@@ -171,17 +191,20 @@ fn opening_the_reminders_view_costs_the_same_in_a_small_and_a_large_mailbox() {
     };
     let (small_store, _) = inbox(1_000, REMINDERS);
     let (large_store, _) = inbox(20_000, REMINDERS);
-    let (small, small_listed) = open(&small_store);
-    let (large, large_listed) = open(&large_store);
-    assert_eq!(small_listed, PAGE);
-    assert_eq!(large_listed, PAGE);
-    eprintln!(
-        "the Reminders view's first page: {small} steps at 1,000 conversations, \
-         {large} at 20,000"
-    );
-    assert!(
-        large * 2 < small * 3,
-        "the Reminders view's first page took {small} steps at 1,000 conversations \
-         and {large} at 20,000"
-    );
+    for statistics in STATISTICS {
+        gather(statistics, [&small_store, &large_store]);
+        let (small, small_listed) = open(&small_store);
+        let (large, large_listed) = open(&large_store);
+        assert_eq!(small_listed, PAGE);
+        assert_eq!(large_listed, PAGE);
+        eprintln!(
+            "the Reminders view's first page, {statistics}: {small} steps at 1,000 \
+             conversations, {large} at 20,000"
+        );
+        assert!(
+            large * 2 < small * 3,
+            "the Reminders view's first page, {statistics}, took {small} steps at 1,000 \
+             conversations and {large} at 20,000"
+        );
+    }
 }

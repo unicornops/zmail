@@ -55,6 +55,7 @@ mod list_page_tests;
 mod lock;
 mod merge;
 pub mod merge_profile;
+mod planner_statistics;
 mod quarantine;
 mod refusal;
 mod remote_content;
@@ -69,6 +70,8 @@ mod templates;
 mod thread_changes;
 #[cfg(test)]
 mod thread_changes_tests;
+#[cfg(test)]
+mod virtual_folder_scale_tests;
 #[cfg(test)]
 mod write_back_scale_tests;
 
@@ -86,6 +89,7 @@ pub use follow_ups::{FiredReminder, FollowUpReminder, FollowUpSettlement};
 pub use identities::{HiddenIdentity, IdentityLink, IdentityMergeReport};
 pub use lock::SyncLock;
 use merge_profile::{Lap, MergePhase};
+pub use planner_statistics::PlannerStatistics;
 pub use refusal::Refusal;
 pub use remote_content::RemoteContentSender;
 use scheduled_sends::QueueDue;
@@ -2070,6 +2074,7 @@ impl LocalStore {
 
         let (filter, mut values) = selection_filter(selection);
         let filter = format!("{filter}{}", thread_filter_clause(thread_filter));
+        let source = threads_source(selection, thread_filter);
         let mut conn = self.connection()?;
         let (conn, anchors) = conn.with_anchors();
         // A deep page seeks to the list anchor at or before its row and
@@ -2125,7 +2130,7 @@ impl LocalStore {
                 mailboxes.account_id
             FROM (
                 SELECT threads.id
-                FROM threads
+                FROM {source}
                 WHERE {filter}{seek}
                 ORDER BY threads.latest_message_at DESC, threads.id DESC
                 LIMIT ?{next} OFFSET ?{}
@@ -2284,8 +2289,10 @@ impl LocalStore {
         conn.query_row(
             &format!(
                 // The filter's anonymous `?`s come first, so they number
-                // 1, 2, … before the explicit `?{thread}`.
-                "SELECT EXISTS(SELECT 1 FROM threads WHERE {filter} AND threads.id = ?{thread})"
+                // 1, 2, … before the explicit `?{thread}`. By id, whatever
+                // the planner's statistics say (#650).
+                "SELECT EXISTS(SELECT 1 FROM threads NOT INDEXED \
+                 WHERE {filter} AND threads.id = ?{thread})"
             ),
             rusqlite::params_from_iter(values),
             |row| row.get::<_, bool>(0),
@@ -2309,11 +2316,12 @@ impl LocalStore {
         let conn = self.connection()?;
         let (filter, values) = selection_filter(selection);
         let filter = format!("{filter}{}", thread_filter_clause(thread_filter));
+        let source = threads_source(selection, thread_filter);
         conn.query_row(
             &format!(
                 r#"
                 SELECT COUNT(*), COALESCE(SUM(threads.unread_count > 0), 0)
-                FROM threads
+                FROM {source}
                 WHERE {filter}
                 "#
             ),
@@ -2383,6 +2391,10 @@ impl LocalStore {
             Some(selection) => selection_filter(selection),
             None => ("1".to_owned(), Vec::new()),
         };
+        // The threads are read by id (`NOT INDEXED` leaves the rowid). With
+        // the planner's statistics gathered with `PRAGMA analysis_limit`,
+        // which put 401 conversations in each mailbox, SQLite walked the
+        // whole folder instead to find 500 selected ones (#650).
         let mut marks = Vec::with_capacity(thread_ids.len());
         // Stay well inside SQLite's bound-parameter limit.
         for chunk in thread_ids.chunks(500) {
@@ -2397,7 +2409,7 @@ impl LocalStore {
                 r#"
                 SELECT threads.id, mailboxes.account_id, threads.mailbox_id,
                        threads.is_flagged, threads.unread_count > 0
-                FROM threads
+                FROM threads NOT INDEXED
                 JOIN mailboxes ON mailboxes.id = threads.mailbox_id
                 WHERE {filter} AND threads.id IN ({placeholders})
                 "#
@@ -6467,6 +6479,38 @@ fn thread_filter_clause(filter: ThreadFilter) -> &'static str {
     }
 }
 
+/// The `FROM` clause a count or a page of `selection`'s threads under
+/// `filter` reads them through (#650): the index whose walk costs what
+/// the answer needs, named so that the plan does not depend on what
+/// SQLite knows or guesses about the tables.
+///
+/// Without `ANALYZE` statistics SQLite guessed, and some guesses read a
+/// whole folder by `idx_threads_mailbox_remote` and sorted it for a page
+/// that its order index reads in order, or walked a folder for the
+/// first page of its flagged conversations. With statistics it chose
+/// worse: they give the average number of conversations in a mailbox,
+/// which makes a Unified view's small folders (Snoozed, Drafts, Trash)
+/// look as large as any, so their counts scanned every conversation in
+/// the store, and the first page of Flagged read a folder's.
+///
+/// - A mailbox, or a Unified view's mailboxes, walk
+///   `idx_threads_mailbox_order` (mailbox, newest first): a page reads its
+///   rows in order and stops, and a count reads the folder.
+/// - Flagged conversations, the Flagged view and the Flagged filter, are
+///   read from `idx_threads_flagged`, which holds them alone: a count or a
+///   page reads the flagged conversations, not the folder.
+/// - The Reminders view picks its conversations by id, from the
+///   reminders, and the join order of its filter is pinned already.
+fn threads_source(selection: &MailboxSelection, filter: ThreadFilter) -> &'static str {
+    match (selection, filter) {
+        (MailboxSelection::Virtual(VirtualMailbox::Reminders), _) => "threads",
+        (MailboxSelection::Virtual(VirtualMailbox::Flagged), _) | (_, ThreadFilter::Flagged) => {
+            "threads INDEXED BY idx_threads_flagged"
+        }
+        _ => "threads INDEXED BY idx_threads_mailbox_order",
+    }
+}
+
 fn selection_filter(selection: &MailboxSelection) -> (String, Vec<rusqlite::types::Value>) {
     match selection {
         MailboxSelection::Mailbox { mailbox_id, .. } => (
@@ -6503,7 +6547,11 @@ fn selection_filter(selection: &MailboxSelection) -> (String, Vec<rusqlite::type
         // copies instead (`ROW_NUMBER()`) took about 97 VM steps for each
         // flagged conversation in the store, whichever one was asked
         // about: 106 ms of the 110 ms refresh after a change at a million
-        // conversations, 51,000 of them flagged.
+        // conversations, 51,000 of them flagged. The index and the join
+        // order are named, so the lookup does not depend on the planner's
+        // statistics: with them it read every mailbox in the store for
+        // each flagged conversation, then looked for its copy in each
+        // (#650).
         MailboxSelection::Virtual(VirtualMailbox::Flagged) => (
             r#"threads.is_flagged = 1
             AND threads.mailbox_id IN (
@@ -6512,8 +6560,8 @@ fn selection_filter(selection: &MailboxSelection) -> (String, Vec<rusqlite::type
             )
             AND NOT EXISTS (
                 SELECT 1
-                FROM threads AS other
-                JOIN mailboxes AS other_mailbox ON other_mailbox.id = other.mailbox_id
+                FROM threads AS other INDEXED BY idx_threads_flagged_conversation
+                CROSS JOIN mailboxes AS other_mailbox ON other_mailbox.id = other.mailbox_id
                 WHERE other.is_flagged = 1
                   AND other.remote_thread_id = NULLIF(threads.remote_thread_id, '')
                   AND other.id <> threads.id
@@ -6543,7 +6591,10 @@ fn selection_filter(selection: &MailboxSelection) -> (String, Vec<rusqlite::type
         // SQLite to that order. With a plain `JOIN` it walked every
         // thread in the store and looked each one's reminder up instead,
         // even with no reminders at all, and every refresh after a
-        // change counts this view (#628).
+        // change counts this view (#628). With the planner's statistics
+        // it read every mailbox in the store for each reminder rather
+        // than its account's, so the account's are named by their index
+        // too (#650).
         MailboxSelection::Virtual(VirtualMailbox::Reminders) => (
             r#"threads.id IN (
                 SELECT thread_id FROM (
@@ -6562,6 +6613,7 @@ fn selection_filter(selection: &MailboxSelection) -> (String, Vec<rusqlite::type
                         ) AS copy
                     FROM follow_up_reminders AS reminders
                     CROSS JOIN mailboxes AS reminded_mailbox
+                        INDEXED BY idx_mailboxes_account_sort
                       ON reminded_mailbox.account_id = reminders.account_id
                     CROSS JOIN threads AS reminded
                       ON reminded.mailbox_id = reminded_mailbox.id

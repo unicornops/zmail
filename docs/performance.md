@@ -70,6 +70,16 @@ due long after the run (default none). #628 measured 100:
 ZMAIL_PERF_REMINDERS=100 cargo test --release -p zmail-ui --lib performance_budgets -- --ignored --nocapture
 ```
 
+Since #650 the seeded store gets the query planner's statistics before
+anything is measured, as the app gathers them a minute after it starts
+(`LocalStore::optimize`); the first run, its longest write transaction
+and five runs that find nothing to do are reported.
+`ZMAIL_PERF_STATISTICS=0` leaves them out, as every store was before:
+
+```sh
+ZMAIL_PERF_STATISTICS=0 cargo test --release -p zmail-ui --lib performance_budgets -- --ignored --nocapture
+```
+
 On the machine below, seeding takes about 4 s for 10,000, 14 s for
 100,000 and 3 minutes for 1,000,000, whose store is 5.4 GB on disk (the
 database and its write-ahead log) and whose seeding snapshot takes about
@@ -2072,3 +2082,203 @@ costs the same with the outbox name kept apart.
 - **A header write** reads its row (by id) before writing; only a
   changed Message-ID adjusts the history, which then costs what any
   write of one message row costs.
+
+## The query planner's statistics (2026-12-03, #650)
+
+#628's slowdown came from SQLite choosing a walk of every conversation
+for the Reminders count, because the store had no `ANALYZE` statistics;
+#630 pinned that query's join order. #650 asked for both of the
+follow-ups (decided 2026-11-30): gather the statistics, and test every
+folder's count and first page for a plan that grows with the mailbox,
+with and without them. Gathering them showed the second was needed
+first: with statistics SQLite chose worse plans for several of the
+queries the window runs most.
+
+### What changed
+
+- **Statistics are gathered** (`LocalStore::optimize`,
+  `crates/zmail-store/src/planner_statistics.rs`), by the process that
+  holds the sync lock, on a thread of its own, which quitting does not
+  wait for: a minute after it starts (or takes the sync over), then every
+  hour, and again a minute later when another connection held the write
+  lock
+  (`crates/zmail-sync/src/maintenance.rs`; the window and the terminal UI
+  start it). `PRAGMA optimize = 0x10003` lists the tables that need it
+  (an index with no statistics, or a tenfold change in size since), empty
+  tables are left out, and each index is analysed in a write transaction
+  of its own, never waiting for the lock and letting a writer that waited
+  in between. Most runs find nothing to do.
+- **Not on close.** SQLite's advice for connections that stay open as
+  long as the app is `PRAGMA optimize` when they start and every so
+  often, not on close. A store's connections are kept per thread
+  (`connection.rs`) and close only when the app quits, on whichever
+  thread held them, the UI thread among them, where the work would hold
+  up quitting; a short-lived command (`zmail-app sync`) does not run it.
+- **Counts, not samples.** `PRAGMA analysis_limit = 1000000` for the
+  run: the counts in `sqlite_stat1` are exact up to a million rows an
+  index, and no `sqlite_stat4` samples are gathered. With samples (a plain
+  `ANALYZE`) the first run took 3.0 s rather than 2.5 s at a million
+  conversations, and SQLite prepares a statement again whenever it binds a
+  value it has samples for: moving 200 conversations to Spam ran 5% more
+  VM steps, and the 500 of the performance runs took 245 ms rather than
+  192 at 100,000. A small limit is no cheaper and its counts are wrong
+  where it matters: at 400 (SQLite suggests 100 to 1,000) it put 401
+  conversations in each mailbox of a store where a million share one, and
+  the planner then walked the whole Inbox to find 500 selected
+  conversations by id: 215 ms on the UI thread rather than 27.
+- **The plans the window depends on are named**, so they are the same
+  with statistics, without them, and with statistics that are out of
+  date:
+  - a folder's or a Unified view's count, first page and deep pages
+    (and the walk that finds a deep page's anchor, #660) read
+    `idx_threads_mailbox_order`, and Flagged (the view and the filter)
+    `idx_threads_flagged` (`threads_source` in `lib.rs`);
+  - Flagged's lookup of a conversation's other copies reads
+    `idx_threads_flagged_conversation`, then each copy's mailbox, in that
+    order (`CROSS JOIN`); with statistics it read every mailbox for each
+    flagged conversation, about twice the steps;
+  - the Reminders view reads each reminder's account's mailboxes by
+    `idx_mailboxes_account_sort`; with statistics it read every mailbox
+    in the store for each reminder;
+  - a multi-row selection's marks (`thread_marks`) and "does the folder
+    list this conversation" read the conversations by id (`NOT
+    INDEXED`): without statistics the marks of 500 conversations walked
+    the folder, 166,043 steps in a 20,000-conversation Archive;
+  - a search in one folder walks the folder newest first
+    (`idx_threads_mailbox_order`), as SQLite chose without statistics.
+    With them it looked up every match of the full-text index and sorted
+    them: cheaper for a rare word, but the prefixes the field searches
+    while the user types match thousands, and a keystroke's results took
+    a median of 141 ms rather than 18 at 100,000 conversations and 1.5 s
+    rather than 175 ms at a million. Wider searches are left to the
+    planner, which statistics only helped (`is:flagged` in one account,
+    116,944 VM steps to 2,891).
+- Two first pages that grew with the mailbox before any statistics now
+  read their index in order: the Flagged filter in a folder walked the
+  folder for its few flagged conversations, and the Unread and Has
+  attachments filters in a Unified view read and sorted the folders
+  through `idx_threads_mailbox_remote`.
+
+### Tests
+
+- `virtual_folder_scale_tests` (new): a small and a large store of two
+  accounts with the same folders, the Inbox four times larger in the
+  large one, the Archive twenty, Snoozed, Drafts, Spam and Trash the
+  same; 3,360 and 28,960 conversations. For each of one account's Inbox
+  and Drafts, the seven Unified views, Flagged and Reminders, under each
+  filter (All, Unread, Flagged, Has attachments): the count must cost a
+  few VM steps per conversation it has to read (at most 40, 300 for
+  Reminders) and as many in both stores, give or take half again; the
+  first page, "does it list this conversation" and the marks of 500
+  selected conversations must cost the same in both. Once without
+  statistics and once with them, as the app gathers them. Every count is
+  checked against the same filter read with no index. On `main` it fails
+  without statistics on 11 rows (the Flagged filter's first page in a
+  folder, the Unread and Has attachments first pages and the marks in the
+  Unified views) and with them on 25 (among them every count of
+  Snoozed, Drafts, Junk and Trash, which scanned the store).
+- `statistics_make_no_search_dearer` (new): 40 searches (a rare word, a
+  common one, `from:`, `is:unread`, `has:attachment`, `is:flagged`) in a
+  folder, the Unified Inbox, Flagged, one account and every account, in
+  the large store, without statistics and then with them: none may cost
+  more than a fifth more. On `main` the three common-word searches in a
+  folder cost 2.2 times as much.
+- The scale tests of #628, #633, #660, #187, #478, #629 and #711
+  (`follow_ups_scale_tests`, `flagged_scale_tests`,
+  `list_anchor_scale_tests`, `write_back_scale_tests`,
+  `merge/incremental_tests` and `merge/snapshot_tests`) now measure with
+  statistics too: on the same stores after the first measurement where
+  they only read, and in mirrors seeded again where they write.
+  `counting_flagged_takes_a_few_steps_per_flagged_conversation` failed
+  with statistics (49 steps a flagged conversation, against 40 allowed)
+  until the copy lookup's join order was named.
+- `planner_statistics::tests`: the first run analyses the tables and
+  gathers exact counts and no samples, the next finds nothing to do, a
+  table that grows tenfold is analysed again, and a run while another
+  connection holds the write lock returns at once, leaving the work to
+  the next. `maintenance::tests`: the sync service gathers them in the
+  background; the sync lock test checks it is deferred to the holder.
+- Also tried, not kept: every store test with statistics gathered after
+  every snapshot and merge. Nothing failed but tests that count the
+  steps of a write, whose count then included the analysis.
+
+### Numbers
+
+VM steps in the large store of `virtual_folder_scale_tests`: the
+queries of `main` without statistics and with the app's, and this
+change, which costs the same with or without them.
+
+| Query | `main` | `main`, statistics | This change |
+|---|---|---|---|
+| Unified Snoozed count (20 conversations) | 356 | 231,987 | 356 |
+| Unified Inbox count (4,000) | 34,870 | 258,541 | 34,870 |
+| Flagged, first page | 4,818 | 148,813 | 4,740 |
+| Unified Archive, Flagged filter, first page | 1,230 | 101,171 | 1,218 |
+| One account's Inbox, Flagged filter, first page | 10,878 | 1,078 | 1,054 |
+| Unified Inbox, Unread filter, first page | 31,177 | 10,551 | 4,741 |
+| Unified Archive, Unread filter, first page | 143,499 | 4,181 | 4,630 |
+| Marks of 500 selected in the Unified Archive | 166,043 | 13,019 | 13,013 |
+| Reminders count (40 reminders) | 7,682 | 11,222 | 7,680 |
+| Search "quarterly" in one account's Inbox | 146,530 | 321,290 | 146,751 |
+
+`performance_budgets`, release, AMD Ryzen 5 3600, Rust 1.98.1. `main`
+is a83193e8 (0.65.10) without statistics, this change with them
+gathered after seeding, one after the other: 100,000 at load average 7.3
+to 5.3 (the build had just finished), a million at 5.3 to 2.2. Medians,
+in ms:
+
+| Measurement | 100,000 `main` | 100,000 this change | 1,000,000 `main` | 1,000,000 this change |
+|---|---|---|---|---|
+| Gathering the statistics, the first run (every table) | none | 243.6 | none | 2,520.2 |
+| Its longest write transaction (one index) | none | 49.8 | none | 647.8 |
+| A run with nothing to do | none | 0.03 | none | 0.03 |
+| Cold start to the first painted list | 62.5 | 63.5 | 176.6 | 192.9 |
+| Open folder (the Inbox) | 10.8 | 12.1 | 11.0 | 11.0 |
+| Mark read (UI thread) | 3.82 | 3.73 | 4.03 | 4.08 |
+| The write and the reads after a change (background) | 6.24 | 6.17 | 29.17 | 29.21 |
+| Move 500 selected to Spam (UI thread) | 10.67 | 11.37 | 27.43 | 13.14 |
+| Its write and the reads after it (background) | 194.5 | 199.1 | 289.9 | 309.9 |
+| Search keystroke, results | 17.2 | 18.9 | 173.2 | 174.0 |
+| Periodic refresh's reads (background) | 3.96 | 3.94 | 26.89 | 26.31 |
+| Sync write of 1,024 messages | 181.4 | 186.7 | 165.1 | 180.6 |
+
+Moving 500 selected conversations to Spam at a million now reads their
+marks by id rather than walking the Inbox (27 ms to 13 on the UI
+thread). Its write is 7% slower at a million and 2% at 100,000 in these
+runs, as it was with every kind of statistics tried; one run each, three
+moves, so that is about the size of the noise here, and not looked into
+further. The cold start at a million took 179 and 180 ms in two earlier
+runs of this change with statistics (176.7 and 176.6 on `main`), and the
+sync write differs by as much between two runs of `main` (183.6 and
+165.1 ms). The rest is within the noise of these runs.
+
+Earlier runs of this change before the plans were named, at a million:
+with statistics gathered at `analysis_limit` 400 the search keystroke's
+median was 1,514 ms (p95 4,568) and the 500-conversation move's UI
+thread 215 ms.
+
+### What it costs
+
+- **Once per store, and after a tenfold change**: the first run reads
+  every index, 0.24 s at 100,000 conversations and 2.5 s at a million
+  (5.4 GB), on a background thread. The longest single index holds the
+  write lock for 50 ms and 0.65 s: a sync, or a change the window's
+  writer saves, that wants the lock then waits for it once.
+- **Every hour**: a run that finds nothing to do, 0.03 ms.
+- **Disk**: `sqlite_stat1`, a row an index.
+- Statistics gathered later reach the connections already open at their
+  next start (`ANALYZE` does not change the schema's version); the first
+  run's do at once, as it creates `sqlite_stat1`.
+
+### What is left
+
+- A search in one folder still walks the folder for a rare word (41,011
+  steps in a 2,000-conversation Inbox of the large store, against 1,892
+  for the full-text index first); the prefixes typed before it
+  cost more the other way. A plan by the word's frequency would need a
+  query to ask it first.
+- A search in a Unified view reads the views' folders whole to list
+  their conversations (130,401 steps for a rare word in the large
+  store's Unified Inbox), with or without statistics.
+- The 7% on a 500-conversation Spam move's write at a million, if
+  later runs keep showing it.

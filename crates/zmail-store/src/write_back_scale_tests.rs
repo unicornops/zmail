@@ -117,20 +117,34 @@ fn steps(store: &LocalStore, write: impl FnOnce()) -> u64 {
     counter.load(Ordering::Relaxed)
 }
 
+/// Without the query planner's statistics, as every store was before
+/// #650, then with them: unflagging another conversation.
 #[test]
 fn a_change_costs_the_same_however_much_write_back_is_queued() {
-    let unflag = |(store, threads): (LocalStore, Vec<i64>)| {
-        steps(&store, || {
+    let unflag = |store: &LocalStore, thread_id: i64| {
+        steps(store, || {
             store
-                .set_thread_flagged(threads[0], false)
+                .set_thread_flagged(thread_id, false)
                 .expect("unflag works");
         })
     };
-    let small = unflag(queued(20));
-    let large = unflag(queued(1_000));
-    assert!(
-        large < small * 2,
-        "unflagging one conversation took {small} steps with 20 changes queued \
-         and {large} with 1,000"
-    );
+    let (small_store, small_threads) = queued(20);
+    let (large_store, large_threads) = queued(1_000);
+    for (index, statistics) in ["without statistics", "with statistics"]
+        .into_iter()
+        .enumerate()
+    {
+        if index > 0 {
+            for store in [&small_store, &large_store] {
+                store.optimize().expect("the statistics are gathered");
+            }
+        }
+        let small = unflag(&small_store, small_threads[index]);
+        let large = unflag(&large_store, large_threads[index]);
+        assert!(
+            large < small * 2,
+            "{statistics}, unflagging one conversation took {small} steps with 20 changes \
+             queued and {large} with 1,000"
+        );
+    }
 }

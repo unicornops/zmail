@@ -121,6 +121,7 @@ pub fn run(launch: Launch) -> Result<()> {
         let _ = sync.bootstrap_existing_accounts();
         let _ = sync.start_mail_watcher();
         sync.start_background_indexing();
+        sync.start_store_maintenance();
     }
 
     let mut app = App::new(AppOptions {

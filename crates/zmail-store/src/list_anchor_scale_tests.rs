@@ -271,6 +271,8 @@ fn read_again_after(
 /// Reading the page on screen again after a change costs the same deep in
 /// the list as near its top: the read finds its place from the anchors it
 /// had, instead of walking the order index from the top.
+///
+/// Then the same again with the query planner's statistics (#650).
 #[test]
 fn reading_a_page_again_after_a_change_does_not_grow_with_its_row() {
     let (store, _, inbox, archive) = inbox();
@@ -282,26 +284,31 @@ fn reading_a_page_again_after_a_change_does_not_grow_with_its_row() {
         MailboxSelection::Virtual(VirtualMailbox::Unified(MailboxRole::Inbox)),
     ];
     let mut failures = Vec::new();
-    for selection in selections {
-        for change in [
-            Change::MarkRead,
-            Change::Flag,
-            Change::ArchiveAbove,
-            Change::SyncCommit,
-        ] {
-            let near_the_top =
-                read_again_after(&store, &selection, change, (inbox, archive), NEAR_THE_TOP);
-            let near_the_end =
-                read_again_after(&store, &selection, change, (inbox, archive), NEAR_THE_END);
-            println!(
-                "{selection:?}, {change:?}: {near_the_top} VM steps at row {NEAR_THE_TOP}, \
-                 {near_the_end} at row {NEAR_THE_END}"
-            );
-            if near_the_end > near_the_top * 3 / 2 {
-                failures.push(format!(
-                    "{selection:?}, {change:?}: {near_the_top} VM steps at row \
+    for statistics in ["without statistics", "with statistics"] {
+        if statistics == "with statistics" {
+            store.optimize().expect("the statistics are gathered");
+        }
+        for selection in selections {
+            for change in [
+                Change::MarkRead,
+                Change::Flag,
+                Change::ArchiveAbove,
+                Change::SyncCommit,
+            ] {
+                let near_the_top =
+                    read_again_after(&store, &selection, change, (inbox, archive), NEAR_THE_TOP);
+                let near_the_end =
+                    read_again_after(&store, &selection, change, (inbox, archive), NEAR_THE_END);
+                println!(
+                    "{selection:?}, {change:?}, {statistics}: {near_the_top} VM steps at row \
                      {NEAR_THE_TOP}, {near_the_end} at row {NEAR_THE_END}"
-                ));
+                );
+                if near_the_end > near_the_top * 3 / 2 {
+                    failures.push(format!(
+                        "{selection:?}, {change:?}, {statistics}: {near_the_top} VM steps at \
+                         row {NEAR_THE_TOP}, {near_the_end} at row {NEAR_THE_END}"
+                    ));
+                }
             }
         }
     }
@@ -313,7 +320,8 @@ fn reading_a_page_again_after_a_change_does_not_grow_with_its_row() {
 }
 
 /// The same with a filter on: marking a conversation read takes it out of
-/// the Unread filter's list, which moves every row below it up one.
+/// the Unread filter's list, which moves every row below it up one. Then
+/// the same again with the query planner's statistics (#650).
 #[test]
 fn reading_an_unread_page_again_after_mark_read_does_not_grow_with_its_row() {
     let (store, _, inbox, _) = inbox();
@@ -321,36 +329,49 @@ fn reading_an_unread_page_again_after_mark_read_does_not_grow_with_its_row() {
         account_id: 0,
         mailbox_id: inbox,
     };
+    unread_page_again_after_mark_read(&store, &selection, "without statistics");
+    store.optimize().expect("the statistics are gathered");
+    unread_page_again_after_mark_read(&store, &selection, "with statistics");
+}
+
+/// Marks a conversation above the Unread page near the top, then one
+/// near the end, read, and fails unless reading each page again costs
+/// the same.
+fn unread_page_again_after_mark_read(
+    store: &LocalStore,
+    selection: &MailboxSelection,
+    statistics: &str,
+) {
     let filter = ThreadFilter::Unread;
     let total = store
-        .filtered_counts(&selection, filter)
+        .filtered_counts(selection, filter)
         .expect("counts")
         .total_threads;
     let deep = total - PAGE - 10;
     let mut costs = Vec::new();
     for start in [NEAR_THE_TOP, deep] {
-        let shown = page(&store, &selection, filter, start);
+        let shown = page(store, selection, filter, start);
         // A conversation above the page, so the page moves up one.
-        let above = page(&store, &selection, filter, start / 2)[0].id;
+        let above = page(store, selection, filter, start / 2)[0].id;
         assert!(!shown.iter().any(|row| row.id == above));
         store
             .set_thread_read(above, true)
             .expect("the conversation is marked read");
-        let (cost, rows) = steps(&store, || page(&store, &selection, filter, start));
+        let (cost, rows) = steps(store, || page(store, selection, filter, start));
         assert_eq!(
             rows.into_iter().map(|row| row.id).collect::<Vec<_>>(),
-            offset_page(&store, &selection, filter, start),
-            "the Unread page at row {start} moved up one"
+            offset_page(store, selection, filter, start),
+            "the Unread page at row {start} moved up one, {statistics}"
         );
         costs.push(cost);
     }
     println!(
-        "Unread filter: {} VM steps at row {NEAR_THE_TOP}, {} at row {deep}",
+        "Unread filter, {statistics}: {} VM steps at row {NEAR_THE_TOP}, {} at row {deep}",
         costs[0], costs[1]
     );
     assert!(
         costs[1] <= costs[0] * 3 / 2,
-        "reading the Unread page again grew with its row: {} VM steps at row \
+        "reading the Unread page again grew with its row, {statistics}: {} VM steps at row \
          {NEAR_THE_TOP}, {} at row {deep}",
         costs[0],
         costs[1]

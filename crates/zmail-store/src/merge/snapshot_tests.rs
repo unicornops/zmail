@@ -363,8 +363,10 @@ fn imap_snapshot(size: usize, generation: usize) -> AccountSyncSnapshot {
 /// each snapshot written into a mirror of `size` conversations, with
 /// `rows` rows a transaction: the first sync, the same snapshot again, and
 /// one with changes. Steps outside the transactions (the plan, read
-/// without the lock) are not counted.
-fn largest_transactions(size: usize, rows: usize) -> [u64; 3] {
+/// without the lock) are not counted. With `statistics`, the query
+/// planner's statistics are gathered after the first sync, as the app
+/// does (#650).
+fn largest_transactions(size: usize, rows: usize, statistics: bool) -> [u64; 3] {
     let store = LocalStore::open_ephemeral().expect("store opens");
     let account_id = store
         .create_demo_account(ProtocolKind::Imap)
@@ -407,8 +409,12 @@ fn largest_transactions(size: usize, rows: usize) -> [u64; 3] {
                 *largest.lock().expect("lock")
             };
             let first = imap_snapshot(size, 0);
+            let first_sync = largest_of(&first);
+            if statistics {
+                store.optimize().expect("the statistics are gathered");
+            }
             [
-                largest_of(&first),
+                first_sync,
                 largest_of(&first),
                 largest_of(&imap_snapshot(size, 1)),
             ]
@@ -444,28 +450,35 @@ fn the_largest_transaction_of_a_snapshot_does_not_grow_with_the_mirror() {
     // Few enough that the smaller mirror's removals fill transactions
     // too.
     const ROWS: usize = 60;
-    let small = largest_transactions(SMALL, ROWS);
-    let large = largest_transactions(LARGE, ROWS);
-    for (name, small, large) in [
-        ("the first sync", small[0], large[0]),
-        ("nothing new", small[1], large[1]),
-        ("a fifth changed", small[2], large[2]),
-    ] {
-        eprintln!("{name}: {small} steps at most in {SMALL} conversations, {large} in {LARGE}");
-        // Deeper indexes cost a little more, and so does the search
-        // index, which merges its segments a bounded amount at a time,
-        // a little more for each level a larger index has: 9,866,
-        // 10,555, 13,257 and 20,226 steps for the first sync of 400,
-        // 1,600, 6,400 and 25,600 conversations.
-        assert!(
-            large * 2 < small * 3,
-            "{name}: the largest transaction took {small} steps in {SMALL} conversations \
-             and {large} in {LARGE}"
-        );
+    // Without the query planner's statistics, as every store was before
+    // #650, then with them.
+    for statistics in [false, true] {
+        let small = largest_transactions(SMALL, ROWS, statistics);
+        let large = largest_transactions(LARGE, ROWS, statistics);
+        for (name, small, large) in [
+            ("the first sync", small[0], large[0]),
+            ("nothing new", small[1], large[1]),
+            ("a fifth changed", small[2], large[2]),
+        ] {
+            eprintln!(
+                "{name}, statistics {statistics}: {small} steps at most in {SMALL} \
+                 conversations, {large} in {LARGE}"
+            );
+            // Deeper indexes cost a little more, and so does the search
+            // index, which merges its segments a bounded amount at a time,
+            // a little more for each level a larger index has: 9,866,
+            // 10,555, 13,257 and 20,226 steps for the first sync of 400,
+            // 1,600, 6,400 and 25,600 conversations.
+            assert!(
+                large * 2 < small * 3,
+                "{name}, statistics {statistics}: the largest transaction took {small} \
+                 steps in {SMALL} conversations and {large} in {LARGE}"
+            );
+        }
     }
 
-    let whole_small = largest_transactions(SMALL, usize::MAX);
-    let whole_large = largest_transactions(LARGE, usize::MAX);
+    let whole_small = largest_transactions(SMALL, usize::MAX, false);
+    let whole_large = largest_transactions(LARGE, usize::MAX, false);
     eprintln!("in one transaction: {whole_small:?} steps in {SMALL}, {whole_large:?} in {LARGE}");
     for (small, large) in whole_small.iter().zip(&whole_large) {
         assert!(*large > 8 * small, "one transaction grows with the mirror");

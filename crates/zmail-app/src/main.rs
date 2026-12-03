@@ -270,6 +270,7 @@ fn launch_gui(mailto: Option<String>) -> Result<()> {
             let _ = sync_service.bootstrap_existing_accounts();
             let _ = sync_service.start_mail_watcher();
             sync_service.start_background_indexing();
+            sync_service.start_store_maintenance();
             *os_wake_slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =

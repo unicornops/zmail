@@ -137,6 +137,20 @@ fn reference(store: &LocalStore) -> (Vec<i64>, usize) {
     (rows.into_iter().map(|(id, _)| id).collect(), unread)
 }
 
+/// Each test measures its stores without the query planner's statistics,
+/// as every store was before #650, then with them.
+const STATISTICS: [&str; 2] = ["without statistics", "with statistics"];
+
+/// Gathers the planner's statistics on `stores` when `statistics` says
+/// so.
+fn gather(statistics: &str, stores: &[&LocalStore]) {
+    if statistics == STATISTICS[1] {
+        for store in stores {
+            store.optimize().expect("the statistics are gathered");
+        }
+    }
+}
+
 /// With the same number of flagged conversations, counting Flagged costs
 /// the same in an Inbox of 1,000 conversations and one of 20,000: the
 /// count reads the flagged conversations, not the mailbox.
@@ -145,19 +159,22 @@ fn counting_flagged_costs_the_same_in_a_small_and_a_large_mailbox() {
     for flagged in [0, 100] {
         let small_store = inbox(1_000, Some(flagged));
         let large_store = inbox(20_000, Some(flagged));
-        let (small, small_counts) = flagged_count(&small_store);
-        let (large, large_counts) = flagged_count(&large_store);
-        assert_eq!(small_counts.total_threads, flagged);
-        assert_eq!(large_counts.total_threads, flagged);
-        eprintln!(
-            "the Flagged count with {flagged} flagged: {small} steps at 1,000 \
-             conversations, {large} at 20,000"
-        );
-        assert!(
-            large * 2 < small * 3 + 100,
-            "with {flagged} flagged, counting Flagged took {small} steps at 1,000 \
-             conversations and {large} at 20,000"
-        );
+        for statistics in STATISTICS {
+            gather(statistics, &[&small_store, &large_store]);
+            let (small, small_counts) = flagged_count(&small_store);
+            let (large, large_counts) = flagged_count(&large_store);
+            assert_eq!(small_counts.total_threads, flagged);
+            assert_eq!(large_counts.total_threads, flagged);
+            eprintln!(
+                "the Flagged count with {flagged} flagged, {statistics}: {small} steps at \
+                 1,000 conversations, {large} at 20,000"
+            );
+            assert!(
+                large * 2 < small * 3 + 100,
+                "with {flagged} flagged, {statistics}, counting Flagged took {small} steps \
+                 at 1,000 conversations and {large} at 20,000"
+            );
+        }
     }
 }
 
@@ -170,27 +187,30 @@ fn counting_flagged_takes_a_few_steps_per_flagged_conversation() {
     for conversations in [1_000, 20_000] {
         let store = inbox(conversations, None);
         let (ids, unread) = reference(&store);
-        let (steps, counts) = flagged_count(&store);
-        assert_eq!(
-            counts,
-            ThreadCounts {
-                total_threads: ids.len(),
-                unread_threads: unread,
-            },
-            "the count is the reference's"
-        );
-        let per_flagged = steps / ids.len() as u64;
-        eprintln!(
-            "the Flagged count at {conversations} conversations ({} flagged): {steps} \
-             steps, {per_flagged} a flagged conversation",
-            ids.len()
-        );
-        assert!(
-            steps < 200 + 40 * ids.len() as u64,
-            "at {conversations} conversations, counting Flagged's {} conversations took \
-             {steps} steps ({per_flagged} each)",
-            ids.len()
-        );
+        for statistics in STATISTICS {
+            gather(statistics, &[&store]);
+            let (steps, counts) = flagged_count(&store);
+            assert_eq!(
+                counts,
+                ThreadCounts {
+                    total_threads: ids.len(),
+                    unread_threads: unread,
+                },
+                "the count is the reference's"
+            );
+            let per_flagged = steps / ids.len() as u64;
+            eprintln!(
+                "the Flagged count at {conversations} conversations ({} flagged), \
+                 {statistics}: {steps} steps, {per_flagged} a flagged conversation",
+                ids.len()
+            );
+            assert!(
+                steps < 200 + 40 * ids.len() as u64,
+                "at {conversations} conversations, {statistics}, counting Flagged's {} \
+                 conversations took {steps} steps ({per_flagged} each)",
+                ids.len()
+            );
+        }
     }
 }
 
@@ -199,28 +219,34 @@ fn counting_flagged_takes_a_few_steps_per_flagged_conversation() {
 /// conversations there are: it looks at that conversation's own copies.
 #[test]
 fn whether_flagged_lists_a_conversation_costs_the_same_in_a_small_and_a_large_mailbox() {
-    let mut costs = Vec::new();
-    for conversations in [1_000, 20_000] {
-        let store = inbox(conversations, None);
-        let (ids, _) = reference(&store);
-        let listed = ids[ids.len() / 2];
-        let (cost, contains) = steps(&store, || {
-            store
-                .selection_contains(&FLAGGED, listed)
-                .expect("the lookup works")
-        });
-        assert!(contains, "Flagged lists a flagged conversation");
-        costs.push(cost);
+    let stores = [inbox(1_000, None), inbox(20_000, None)];
+    for statistics in STATISTICS {
+        gather(statistics, &[&stores[0], &stores[1]]);
+        let mut costs = Vec::new();
+        for store in &stores {
+            let (ids, _) = reference(store);
+            let listed = ids[ids.len() / 2];
+            let (cost, contains) = steps(store, || {
+                store
+                    .selection_contains(&FLAGGED, listed)
+                    .expect("the lookup works")
+            });
+            assert!(contains, "Flagged lists a flagged conversation");
+            costs.push(cost);
+        }
+        let [small, large] = costs[..] else {
+            unreachable!("two sizes")
+        };
+        eprintln!(
+            "whether Flagged lists a conversation, {statistics}: {small} steps at 1,000, \
+             {large} at 20,000"
+        );
+        assert!(
+            large * 2 < small * 3 && large < 1_000,
+            "whether Flagged lists a conversation, {statistics}, took {small} steps at 1,000 \
+             conversations and {large} at 20,000"
+        );
     }
-    let [small, large] = costs[..] else {
-        unreachable!("two sizes")
-    };
-    eprintln!("whether Flagged lists a conversation: {small} steps at 1,000, {large} at 20,000");
-    assert!(
-        large * 2 < small * 3 && large < 1_000,
-        "whether Flagged lists a conversation took {small} steps at 1,000 conversations \
-         and {large} at 20,000"
-    );
 }
 
 /// A small pseudo-random sequence, so the mailbox below is the same on
@@ -352,7 +378,15 @@ fn mailbox_with_copies() -> LocalStore {
 #[test]
 fn flagged_lists_each_conversation_once_as_numbering_its_copies_does() {
     let store = mailbox_with_copies();
-    let (expected, unread) = reference(&store);
+    flagged_lists_what_the_reference_does(&store);
+    store.optimize().expect("the statistics are gathered");
+    flagged_lists_what_the_reference_does(&store);
+}
+
+/// Fails unless the Flagged view lists, counts and says it lists exactly
+/// what [`REFERENCE_FLAGGED`] does in `store`.
+fn flagged_lists_what_the_reference_does(store: &LocalStore) {
+    let (expected, unread) = reference(store);
     assert!(
         expected.len() > 100,
         "the mailbox has flagged conversations: {}",

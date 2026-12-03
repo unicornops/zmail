@@ -19,8 +19,11 @@
 //! (CI uses 5: a gross-regression gate, not the budget).
 //! `ZMAIL_PERF_ACTION_GATE=<factor>` fails the run when the median of mark
 //! read, flag or archive is over its budget times `factor` (CI's run at a
-//! million conversations uses 1, #633). `docs/performance.md` has the
-//! budgets and the recorded baseline.
+//! million conversations uses 1, #633). `ZMAIL_PERF_STATISTICS=0` leaves
+//! the store without the query planner's statistics, as every store was
+//! before #650 (by default they are gathered after seeding, as the app
+//! does a minute after it starts). `docs/performance.md` has the budgets
+//! and the recorded baseline.
 //!
 //! # What is measured
 //!
@@ -39,6 +42,11 @@
 //! The store is seeded once, on disk in a temporary directory, with its
 //! key in a keychain of files there ([`FileKeychain`]), then closed.
 //!
+//! - **Planner statistics** (reported, not gated, #650): the app gathers
+//!   them on a background thread (`LocalStore::optimize`); the first run
+//!   on the seeded store analyses every table, an index per write
+//!   transaction (the longest is reported too), and five more find
+//!   nothing to do. Every measurement after it runs with the statistics.
 //! - **Cold start** (reported, not gated): [`cold_start_child`] in a fresh
 //!   process of this test binary, five times: unlocking the store as the
 //!   app does (`LocalStore::unlock`), the sync service, the keymaps, then
@@ -1034,6 +1042,30 @@ fn seed_store(dir: &Path, total: usize, reminders: usize) -> Duration {
     started.elapsed()
 }
 
+/// Gathers the query planner's statistics on the store seeded in `dir`
+/// as the app's background maintenance does (#650): the first run, which
+/// analyses every table, then five that find nothing to do. Returns
+/// their rows.
+fn gather_statistics(dir: &Path) -> Vec<Samples> {
+    let store = unlock(dir);
+    let mut first = Samples::without_budget("planner statistics: the first run (every table)");
+    let gathered = first.time(|| store.optimize().expect("the statistics are gathered"));
+    assert!(
+        gathered.analysed.iter().any(|table| table == "threads") && !gathered.stopped_by_lock,
+        "the first run analyses the store: {gathered:?}"
+    );
+    let mut longest = Samples::without_budget(
+        "planner statistics: the first run's longest write transaction (one index)",
+    );
+    longest.times.push(gathered.longest_transaction);
+    let mut again = Samples::without_budget("planner statistics: a run with nothing to do");
+    for _ in 0..5 {
+        let nothing = again.time(|| store.optimize().expect("the run works"));
+        assert!(nothing.analysed.is_empty(), "{nothing:?}");
+    }
+    vec![first, longest, again]
+}
+
 /// The size of the store's database files.
 fn store_bytes(dir: &Path) -> u64 {
     fs::read_dir(dir)
@@ -1336,6 +1368,7 @@ fn performance_budgets() {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(0);
+    let statistics = std::env::var("ZMAIL_PERF_STATISTICS").map_or(true, |value| value != "0");
     let dir = PerfDir::new();
     let seed_time = seed_store(&dir.0, total, reminders);
     let disk = store_bytes(&dir.0);
@@ -1343,6 +1376,12 @@ fn performance_budgets() {
         "seeded {total} Inbox threads (+20k Archive, {reminders} with a reminder) in {seed_time:.1?}; the store is {:.0} MiB on disk",
         disk as f64 / 1_048_576.
     );
+    let planner_statistics = if statistics {
+        gather_statistics(&dir.0)
+    } else {
+        println!("left without the planner's statistics (ZMAIL_PERF_STATISTICS=0)");
+        Vec::new()
+    };
 
     // Each in a fresh process, while nothing here has the store open.
     let cold_starts = measure_cold_starts(&dir.0, COLD_STARTS);
@@ -1370,6 +1409,11 @@ fn performance_budgets() {
     // refresh after that reads the deep page on screen again.
     let idle_scroll = during_sync.remove(0);
     let groups = [
+        Group {
+            title: "Planner statistics, gathered after seeding (#650): wall time",
+            gate: Gate::No,
+            samples: planner_statistics,
+        },
         Group {
             title: "Cold start, a fresh process each: CPU and I/O time",
             gate: Gate::No,

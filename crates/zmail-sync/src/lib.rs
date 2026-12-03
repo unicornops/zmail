@@ -7,6 +7,7 @@ mod backoff;
 mod identities;
 mod imap_watch;
 mod interrupted;
+mod maintenance;
 mod outbox_sender;
 mod proton;
 mod snooze;
@@ -244,6 +245,8 @@ struct SyncServiceInner {
     watcher_poll_interval: Mutex<Option<Duration>>,
     notifier: Mutex<Option<Arc<dyn Notifier>>>,
     indexer_started: AtomicBool,
+    /// Whether the store's upkeep (`maintenance.rs`) is running.
+    maintenance_started: AtomicBool,
     /// Wakes the background indexer, for example after a sync.
     index_wake: tokio::sync::Notify,
     /// Accounts with an indexing pass running.
@@ -292,6 +295,7 @@ struct Deferred {
     bootstrap: bool,
     watchers: bool,
     indexing: bool,
+    maintenance: bool,
 }
 
 /// An outbox job a pass in this process is sending: taken off
@@ -455,6 +459,7 @@ impl SyncService {
                 watcher_poll_interval: Mutex::new(None),
                 notifier: Mutex::new(None),
                 indexer_started: AtomicBool::new(false),
+                maintenance_started: AtomicBool::new(false),
                 index_wake: tokio::sync::Notify::new(),
                 indexing_accounts: Mutex::new(HashSet::new()),
                 power_monitor: Mutex::new(Arc::new(power::SystemPowerMonitor)),
@@ -590,6 +595,9 @@ impl SyncService {
         }
         if deferred.indexing {
             self.start_background_indexing();
+        }
+        if deferred.maintenance {
+            self.start_store_maintenance();
         }
     }
 
@@ -2566,6 +2574,7 @@ mod tests {
         assert_eq!(second.bootstrap_existing_accounts().expect("bootstrap"), 0);
         assert_eq!(second.start_mail_watcher().expect("watchers"), 0);
         second.start_background_indexing();
+        second.start_store_maintenance();
         assert!(!second.sync_account(account_id).expect("sync request"));
         second.request_sync(account_id);
         assert!(!second.is_syncing(account_id));
@@ -2584,6 +2593,7 @@ mod tests {
             "no watcher runs in the second frontend"
         );
         assert!(!second.inner.indexer_started.load(Ordering::SeqCst));
+        assert!(!second.inner.maintenance_started.load(Ordering::SeqCst));
         assert!(
             !second
                 .inner
@@ -2622,6 +2632,10 @@ mod tests {
         assert!(
             eventually(|| second.inner.indexer_started.load(Ordering::SeqCst)),
             "the deferred indexing started"
+        );
+        assert!(
+            eventually(|| second.inner.maintenance_started.load(Ordering::SeqCst)),
+            "the deferred store maintenance started"
         );
         // A third frontend now finds the lock taken.
         let third =

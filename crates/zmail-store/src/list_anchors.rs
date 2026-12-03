@@ -438,9 +438,12 @@ enum Walk<'a> {
 
 impl Walk<'_> {
     /// The sort key of the row the walk ends on, if the list has it.
+    /// `source` is the page's `FROM` clause (`threads_source`), so the walk
+    /// reads the index the page does.
     fn find(
         &self,
         conn: &Connection,
+        source: &str,
         selection_filter: &str,
         selection_values: &[Value],
     ) -> Result<Option<SortKey>> {
@@ -472,7 +475,7 @@ impl Walk<'_> {
         let sql = format!(
             r#"
             SELECT threads.latest_message_at, threads.id
-            FROM threads
+            FROM {source}
             WHERE {selection_filter}{clause}
             ORDER BY threads.latest_message_at {order}, threads.id {order}
             LIMIT 1 OFFSET ?{}
@@ -559,7 +562,8 @@ impl ListAnchors {
                     rows: wanted - from,
                 },
             };
-            match walk.find(conn, selection_filter, selection_values)? {
+            let source = crate::threads_source(selection, filter);
+            match walk.find(conn, source, selection_filter, selection_values)? {
                 Some(key) => {
                     let index = set.anchors.partition_point(|(row, _)| *row < wanted);
                     set.anchors.insert(index, (wanted, key.clone()));
