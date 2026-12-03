@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.65.7](https://github.com/unicornops/zmail/compare/v0.65.6...v0.65.7) (2026-12-03)
+
+
+### Performance Improvements
+
+* **ui:** write window changes on a background writer ([#713](https://github.com/unicornops/zmail/issues/713)) ([2c649ec](https://github.com/unicornops/zmail/commit/2c649ecc95107dc6075c4215a5978297abc5f294))
+
 ## [0.65.6](https://github.com/unicornops/zmail/compare/v0.65.5...v0.65.6) (2026-12-02)
 
 
