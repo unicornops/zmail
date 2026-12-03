@@ -25,6 +25,14 @@
 //! Each account's session has a lock of its own, held while it is
 //! resumed, replaced or dropped, so one account's slow sign-in or
 //! sign-out never holds up another account's sync (#649).
+//!
+//! What the last unlock of the account's keys found is kept with the
+//! session ([`ProtonSession::key_warning`]): a user key or an address key
+//! that did not unlock is said in the account's sync report, naming the
+//! key and why, until the keys unlock again (#704). The first sync of a
+//! session unlocks the keys if nothing has yet
+//! ([`ProtonSession::check_keys`]), so the report says so before mail is
+//! opened or sent.
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -40,7 +48,7 @@ use anyhow::{Context, Result};
 use tokio::sync::{Mutex, OnceCell};
 use zeroize::Zeroizing;
 use zmail_proton_api::{
-    Auth, Client, ClientConfig, Error, Manager, SaltedKeyPass, UnlockedAccount,
+    Auth, Client, ClientConfig, Error, KeyUnlockError, Manager, SaltedKeyPass, UnlockedAccount,
 };
 use zmail_security::{SecretSlot, SecretStore};
 
@@ -56,6 +64,8 @@ pub struct ProtonSession {
     /// The unlocked user and address keys, unlocked on first use and kept
     /// in memory only for the session's lifetime (zeroized on drop).
     keys: OnceCell<Arc<UnlockedAccount>>,
+    /// What the last attempt to unlock `keys` found.
+    key_status: KeyStatus,
 }
 
 impl ProtonSession {
@@ -73,22 +83,64 @@ impl ProtonSession {
     ///
     /// Unlocking is local CPU work (bcrypt was done at sign-in; this is
     /// the OpenPGP unlock and key checks), so it runs off the async
-    /// workers.
+    /// workers. What the unlock finds is kept for the account's sync
+    /// report ([`Self::key_warning`]): a failed unlock is tried again the
+    /// next time the keys are needed, and the report follows.
     pub async fn unlocked_keys(&self) -> Result<Arc<UnlockedAccount>> {
         self.keys
             .get_or_try_init(|| async {
                 let user = self.client.get_user().await?;
                 let addresses = self.client.get_addresses().await?;
+                let emails: HashMap<String, String> = addresses
+                    .iter()
+                    .map(|address| (address.id.clone(), address.email.clone()))
+                    .collect();
                 let key_pass = self.key_pass.clone();
-                let account = tokio::task::spawn_blocking(move || {
+                let unlocked = tokio::task::spawn_blocking(move || {
                     zmail_proton_api::unlock(&user, &addresses, &key_pass)
                 })
                 .await
-                .context("the key unlock task stopped")??;
-                anyhow::Ok(Arc::new(account))
+                .context("the key unlock task stopped")?;
+                // Only the unlock itself is a key failure: a request that
+                // failed above says nothing about the keys.
+                self.key_status.record(match &unlocked {
+                    Ok(account) => address_keys_warning(&account.address_failures, &emails),
+                    Err(error) => Some(user_keys_warning(error)),
+                });
+                anyhow::Ok(Arc::new(unlocked?))
             })
             .await
             .cloned()
+    }
+
+    /// Unlocks the keys if no unlock has been tried this session, so the
+    /// account's sync report can say whether they unlock before mail is
+    /// opened or sent. A key that does not unlock is in
+    /// [`Self::key_warning`]; a request that fails leaves the keys to the
+    /// next sync or the next use.
+    pub async fn check_keys(&self) {
+        if !self.key_status.tried() {
+            // Recorded in the key status when it is a key failure; any
+            // other error is tried again by the next sync.
+            let _ = self.unlocked_keys().await;
+        }
+    }
+
+    /// What to tell the user about keys that did not unlock the last time
+    /// they were unlocked, for the account's sync report, naming each key
+    /// and why (#704). Never secret material: a key is named by its
+    /// fingerprint or Proton key ID. `None` when they unlocked, or have
+    /// not been tried.
+    pub fn key_warning(&self) -> Option<String> {
+        self.key_status.report()
+    }
+
+    /// Whether [`Self::key_warning`] has changed since the sync report
+    /// last read it: an unlock while opening or sending mail found a key
+    /// failure, or the keys unlocked again. The account's status is then
+    /// out of date until its next sync.
+    pub fn key_warning_changed(&self) -> bool {
+        self.key_status.changed()
     }
 
     /// Whether Proton rejected the session's refresh token, so the user
@@ -183,6 +235,103 @@ impl ContactWarnings {
              {cards} when sending and ignored {them}"
         ))
     }
+}
+
+/// What the last attempt to unlock a session's keys found (#704).
+#[derive(Debug, Default)]
+struct KeyStatus(StdMutex<KeyState>);
+
+#[derive(Debug, Default)]
+struct KeyState {
+    /// An unlock has been tried this session.
+    tried: bool,
+    /// What to tell the user, when a key did not unlock.
+    warning: Option<String>,
+    /// `warning` changed since the sync report last read it.
+    changed: bool,
+}
+
+impl KeyStatus {
+    fn state(&self) -> std::sync::MutexGuard<'_, KeyState> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Records what an unlock found: `None` when every key unlocked.
+    fn record(&self, warning: Option<String>) {
+        let mut state = self.state();
+        state.tried = true;
+        if state.warning != warning {
+            state.warning = warning;
+            state.changed = true;
+        }
+    }
+
+    fn tried(&self) -> bool {
+        self.state().tried
+    }
+
+    /// The warning, for the sync report, which is then up to date.
+    fn report(&self) -> Option<String> {
+        let mut state = self.state();
+        state.changed = false;
+        state.warning.clone()
+    }
+
+    fn changed(&self) -> bool {
+        self.state().changed
+    }
+}
+
+/// The most addresses a key warning names; the rest are counted.
+const NAMED_ADDRESSES: usize = 2;
+
+/// What to say when the user keys did not unlock, or no address key did:
+/// nothing can be read or sent.
+fn user_keys_warning(error: &Error) -> String {
+    format!("Zmail could not unlock this account's keys, so it cannot read or send mail: {error}")
+}
+
+/// What to say about the addresses whose keys did not unlock (by address
+/// ID, with each address's email by ID), naming each key and why. `None`
+/// when every address unlocked.
+fn address_keys_warning(
+    failures: &HashMap<String, KeyUnlockError>,
+    emails: &HashMap<String, String>,
+) -> Option<String> {
+    let mut named: Vec<(&str, &KeyUnlockError)> = failures
+        .iter()
+        .map(|(id, failure)| {
+            let email = emails.get(id).map_or("an address", String::as_str);
+            (email, failure)
+        })
+        .collect();
+    named.sort_by(|a, b| a.0.cmp(b.0));
+    let (subject, them) = match named.as_slice() {
+        [] => return None,
+        [(email, _)] => ((*email).to_owned(), ("its", "it")),
+        _ => (format!("{} addresses", named.len()), ("their", "them")),
+    };
+    let reasons: Vec<String> = match named.as_slice() {
+        [(_, failure)] => vec![failure.to_string()],
+        _ => named
+            .iter()
+            .take(NAMED_ADDRESSES)
+            .map(|(email, failure)| format!("{email}: {failure}"))
+            .chain(
+                (named.len() > NAMED_ADDRESSES)
+                    .then(|| format!("and {} more", named.len() - NAMED_ADDRESSES)),
+            )
+            .collect(),
+    };
+    Some(format!(
+        "Zmail could not unlock the keys of {subject}, so {} mail cannot be read and Zmail \
+         cannot send from {}: {}",
+        them.0,
+        them.1,
+        reasons.join("; ")
+    ))
 }
 
 /// The keychain slot a session's rotated refresh tokens go to.
@@ -507,6 +656,7 @@ impl ProtonSessions {
             tokens,
             contact_warnings: ContactWarnings::default(),
             keys: OnceCell::new(),
+            key_status: KeyStatus::default(),
         })
     }
 }
@@ -801,6 +951,215 @@ mod tests {
             error
                 .to_string()
                 .contains("no stored Proton session for account 3")
+        );
+    }
+
+    // Issue #704: what an unlock of the account's keys finds is kept for
+    // the account's sync report.
+
+    const USER_KEY: &str =
+        include_str!("../../zmail-proton-api/src/testdata/keys/user-key-password.asc");
+    const ADDRESS_KEY: &str =
+        include_str!("../../zmail-proton-api/src/testdata/keys/address-key.asc");
+    const ADDRESS_KEY_TOKEN: &str =
+        include_str!("../../zmail-proton-api/src/testdata/keys/address-key-token.asc");
+    const ADDRESS_KEY_TOKEN_SIGNATURE: &str =
+        include_str!("../../zmail-proton-api/src/testdata/keys/address-key-token-signature.asc");
+
+    fn ok(mut body: serde_json::Value) -> zmail_proton_api::mock::Reply {
+        body["Code"] = serde_json::json!(1000);
+        zmail_proton_api::mock::Reply::json(200, body)
+    }
+
+    /// The user, with one key locked with "password", or with a key that
+    /// cannot be read.
+    fn user_reply(readable: bool) -> zmail_proton_api::mock::Reply {
+        let key = if readable { USER_KEY } else { "not a key" };
+        ok(
+            serde_json::json!({"User": {"ID": "user-1", "Name": "me", "Keys": [
+                {"ID": "user-key", "PrivateKey": key, "Primary": 1, "Active": 1, "Flags": 3},
+            ]}}),
+        )
+    }
+
+    /// An address whose key opens with the user key's token.
+    fn good_address(id: &str, email: &str) -> serde_json::Value {
+        serde_json::json!({"ID": id, "Email": email, "Status": 1, "Type": 1, "Order": 1,
+            "Keys": [{"ID": "address-key", "PrivateKey": ADDRESS_KEY,
+                "Token": ADDRESS_KEY_TOKEN, "Signature": ADDRESS_KEY_TOKEN_SIGNATURE,
+                "Primary": 1, "Active": 1, "Flags": 3}]})
+    }
+
+    /// An address whose only key cannot be read.
+    fn broken_address(id: &str, email: &str) -> serde_json::Value {
+        serde_json::json!({"ID": id, "Email": email, "Status": 1, "Type": 1, "Order": 2,
+            "Keys": [{"ID": format!("{id}-key"), "PrivateKey": "not a key",
+                "Primary": 1, "Active": 1, "Flags": 3}]})
+    }
+
+    /// A session on `server` whose key password is "password", with the
+    /// manager its client belongs to.
+    fn session_on(server: &zmail_proton_api::mock::MockServer) -> (Manager, ProtonSession) {
+        let manager =
+            Manager::new(zmail_proton_api::mock::config(&server.url, None)).expect("manager");
+        let session = ProtonSession {
+            client: manager.new_client("uid", "access", "refresh"),
+            key_pass: SaltedKeyPass::from_secret("password"),
+            signed_out: Arc::new(AtomicBool::new(false)),
+            tokens: Arc::new(RefreshTokenSlot::new(InMemorySecretStore::shared(), 1)),
+            contact_warnings: ContactWarnings::default(),
+            keys: OnceCell::new(),
+            key_status: KeyStatus::default(),
+        };
+        (manager, session)
+    }
+
+    /// An address whose keys do not unlock is named in the warning, with
+    /// the key and why; the account's other addresses unlock.
+    #[tokio::test]
+    async fn an_address_whose_keys_do_not_unlock_is_in_the_key_warning() {
+        let server = zmail_proton_api::mock::MockServer::start(|request, _| {
+            match request.path.split('?').next().unwrap_or_default() {
+                "/core/v4/users" => user_reply(true),
+                "/core/v4/addresses" => ok(serde_json::json!({"Addresses": [
+                    good_address("addr-1", "me@proton.test"),
+                    broken_address("addr-2", "old@proton.test"),
+                ]})),
+                other => panic!("unexpected request {other}"),
+            }
+        })
+        .await;
+        let (_manager, session) = session_on(&server);
+        assert_eq!(session.key_warning(), None, "nothing tried yet");
+
+        session.check_keys().await;
+        assert!(session.key_warning_changed());
+        let warning = session.key_warning().expect("a warning");
+        assert!(!session.key_warning_changed(), "the report read it");
+        assert!(
+            warning.starts_with(
+                "Zmail could not unlock the keys of old@proton.test, so its mail cannot be \
+                 read and Zmail cannot send from it: Proton key with ID addr-2-key could not \
+                 be unlocked: Zmail could not read it ("
+            ),
+            "{warning}"
+        );
+        assert!(!warning.contains("me@proton.test"), "{warning}");
+
+        // The keys are unlocked once: checking again asks nothing more.
+        let requests = server.requests().len();
+        session.check_keys().await;
+        session.unlocked_keys().await.expect("cached");
+        assert_eq!(server.requests().len(), requests);
+        assert!(!session.key_warning_changed());
+    }
+
+    /// A user key that does not unlock is a warning that nothing can be
+    /// read or sent; once the keys unlock again it is gone.
+    #[tokio::test]
+    async fn a_user_key_failure_is_kept_until_the_keys_unlock_again() {
+        let fixed = Arc::new(AtomicBool::new(false));
+        let server = {
+            let fixed = fixed.clone();
+            zmail_proton_api::mock::MockServer::start(move |request, _| {
+                match request.path.split('?').next().unwrap_or_default() {
+                    "/core/v4/users" => user_reply(fixed.load(Ordering::SeqCst)),
+                    "/core/v4/addresses" => ok(serde_json::json!({"Addresses": [
+                        good_address("addr-1", "me@proton.test"),
+                    ]})),
+                    other => panic!("unexpected request {other}"),
+                }
+            })
+            .await
+        };
+        let (_manager, session) = session_on(&server);
+
+        let error = session
+            .unlocked_keys()
+            .await
+            .expect_err("the user key is unreadable");
+        assert!(
+            error
+                .to_string()
+                .contains("Proton key with ID user-key could not be unlocked"),
+            "{error:#}"
+        );
+        assert!(session.key_warning_changed());
+        let warning = session.key_warning().expect("a warning");
+        assert!(
+            warning.starts_with(
+                "Zmail could not unlock this account's keys, so it cannot read or send mail: \
+                 Proton key with ID user-key could not be unlocked: Zmail could not read it ("
+            ),
+            "{warning}"
+        );
+        assert!(!warning.contains("password is wrong"), "{warning}");
+
+        // A sync does not try again; the next use of the keys does.
+        let requests = server.requests().len();
+        session.check_keys().await;
+        assert_eq!(server.requests().len(), requests);
+
+        fixed.store(true, Ordering::SeqCst);
+        session
+            .unlocked_keys()
+            .await
+            .expect("the keys unlock again");
+        assert!(session.key_warning_changed(), "the status is out of date");
+        assert_eq!(session.key_warning(), None);
+        assert!(!session.key_warning_changed());
+    }
+
+    /// A request that fails says nothing about the keys: no warning, and
+    /// the next sync tries again.
+    #[tokio::test]
+    async fn a_failed_request_is_not_a_key_failure() {
+        let server = zmail_proton_api::mock::MockServer::start(|_, _| {
+            zmail_proton_api::mock::Reply::json(
+                422,
+                serde_json::json!({"Code": 2001, "Error": "Invalid input"}),
+            )
+        })
+        .await;
+        let (_manager, session) = session_on(&server);
+
+        session.check_keys().await;
+        assert_eq!(session.key_warning(), None);
+        assert!(!session.key_warning_changed());
+        let requests = server.requests().len();
+        session.check_keys().await;
+        assert!(server.requests().len() > requests, "tried again");
+    }
+
+    /// Several addresses are counted, the first two named in order, and
+    /// the rest counted; none failing is no warning.
+    #[test]
+    fn a_key_warning_names_two_addresses_and_counts_the_rest() {
+        let failure = |key_id: &str| KeyUnlockError {
+            key_id: key_id.to_owned(),
+            fingerprint: Some(format!("FP{key_id}")),
+            primary: true,
+            failure: zmail_proton_api::KeyUnlockFailure::Token,
+            detail: "bad token".to_owned(),
+        };
+        let emails: HashMap<String, String> =
+            [("a", "c@x.test"), ("b", "a@x.test"), ("c", "b@x.test")]
+                .into_iter()
+                .map(|(id, email)| (id.to_owned(), email.to_owned()))
+                .collect();
+        assert_eq!(address_keys_warning(&HashMap::new(), &emails), None);
+
+        let failures: HashMap<String, KeyUnlockError> = ["a", "b", "c"]
+            .into_iter()
+            .map(|id| (id.to_owned(), failure(&format!("k{id}"))))
+            .collect();
+        assert_eq!(
+            address_keys_warning(&failures, &emails).expect("a warning"),
+            "Zmail could not unlock the keys of 3 addresses, so their mail cannot be read and \
+             Zmail cannot send from them: a@x.test: Proton key FPkb could not be unlocked: \
+             its key token did not decrypt or verify with the user keys (bad token); \
+             b@x.test: Proton key FPkc could not be unlocked: its key token did not decrypt \
+             or verify with the user keys (bad token); and 1 more"
         );
     }
 }

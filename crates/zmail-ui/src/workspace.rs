@@ -41,6 +41,12 @@ mod store_refresh;
 const MAILTO_WAITS: &str =
     "Add a mail account first. Your email link opens in a new message once it is set up.";
 
+/// The log line for a conversation whose message bodies could not be
+/// downloaded, with the error's whole chain.
+pub(crate) fn body_download_failure(thread_id: i64, error: &anyhow::Error) -> String {
+    format!("zmail: downloading the messages of conversation {thread_id} failed: {error:#}")
+}
+
 /// How opening a conversation's message bodies went, for the reader's
 /// banners.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1857,7 +1863,13 @@ impl WorkspaceView {
             {
                 Ok(download) if download.more_to_download => BodyDownloadOutcome::MoreToDownload,
                 Ok(_) => BodyDownloadOutcome::Downloaded,
-                Err(_) => BodyDownloadOutcome::Failed,
+                Err(error) => {
+                    // The banner asks to check the connection; why it
+                    // failed (a Proton key that does not unlock, say) is
+                    // logged rather than dropped (#704).
+                    eprintln!("{}", body_download_failure(thread_id, &error));
+                    BodyDownloadOutcome::Failed
+                }
             };
             let _ = this.update(cx, |view, cx| {
                 view.body_download_finished(thread_id, outcome, cx)

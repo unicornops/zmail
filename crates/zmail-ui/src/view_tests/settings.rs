@@ -477,6 +477,13 @@ fn click_selector(selector: &str, cx: &mut VisualTestContext) {
     super::click_on(selector.to_owned(), cx);
 }
 
+/// A Proton account's status naming a key that does not unlock (#704).
+const KEY_STATUS: &str = "Synced. Zmail could not unlock the keys of me@example.org, so its mail \
+    cannot be read and Zmail cannot send from it: Proton key \
+    89ABCDEF0123456789ABCDEF0123456789ABCDEF could not be unlocked: it opened with the \
+    password, but failed the check that its private and public parts match (key check failed: \
+    the decrypted probe does not match what was encrypted)";
+
 #[gpui::test]
 fn diagnostics_never_include_mail_or_secrets(cx: &mut TestAppContext) {
     let (_view, cx, harness) = open_workspace_with(
@@ -493,9 +500,28 @@ fn diagnostics_never_include_mail_or_secrets(cx: &mut TestAppContext) {
                     "LOGIN me@example.test rejected by imaps://mail.example.test:993 (Work)",
                 )
                 .expect("recorded");
+            // #704: a Proton key that does not unlock is in the status,
+            // with the key, why and the detail, past the length an error
+            // is cut to.
+            let other = store.list_accounts().expect("accounts")[1].id;
+            store
+                .record_sync_success(other, KEY_STATUS, "")
+                .expect("recorded");
         },
     );
-    super::queue_test_message(&harness.store, "Secret plans for Friday");
+    let job_id = super::queue_test_message(&harness.store, "Secret plans for Friday");
+    // #704: why a message has not gone (a key that does not unlock) is in
+    // the report, without its recipients, subject or sender.
+    harness
+        .store
+        .record_outbox_failure(
+            job_id,
+            "the keys of me@example.test are not unlocked: Proton key \
+             0123456789ABCDEF0123456789ABCDEF01234567 could not be unlocked: its key token did \
+             not decrypt or verify with the user keys (no session key) for Secret plans for \
+             Friday to kai@example.test",
+        )
+        .expect("recorded");
     let (root, mut window_cx) = settings_window(cx);
     // Tall enough that the button at the end of the section is on screen.
     window_cx.simulate_resize(size(px(820.0), px(2000.0)));
@@ -515,6 +541,26 @@ fn diagnostics_never_include_mail_or_secrets(cx: &mut TestAppContext) {
         "{report}"
     );
     assert!(report.contains("Undelivered mark_read"), "{report}");
+    assert!(KEY_STATUS.chars().count() > 300);
+    assert!(
+        report.contains(
+            "  Status: Synced. Zmail could not unlock the keys of [redacted], so its mail \
+             cannot be read and Zmail cannot send from it: Proton key \
+             89ABCDEF0123456789ABCDEF0123456789ABCDEF could not be unlocked: it opened with the \
+             password, but failed the check that its private and public parts match (key \
+             check failed: the decrypted probe does not match what was encrypted)\n"
+        ),
+        "{report}"
+    );
+    assert!(
+        report.contains(
+            "Outbox message on account 1: failed after 0 attempts: the keys of [redacted] are \
+             not unlocked: Proton key 0123456789ABCDEF0123456789ABCDEF01234567 could not be \
+             unlocked: its key token did not decrypt or verify with the user keys (no session \
+             key) for [redacted] to [redacted]\n"
+        ),
+        "{report}"
+    );
 
     // Nothing that says whose mail it is, or what it says.
     for private in [

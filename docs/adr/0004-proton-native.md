@@ -394,6 +394,21 @@ an old key may still be locked with an old password. Once the user keys
 have opened, an address key that does not unlock is always a key error,
 and a send from that address says which key and why.
 
+**Key unlock failures in the account's status (December 3, 2026).** The
+same message also reaches the account's status (#704). The session keeps
+what its last unlock found: the user keys failing ("Zmail could not
+unlock this account's keys"), or the addresses whose keys did not unlock,
+each with its key and why. Each sync adds it to the account's report, as
+it adds a refresh token the keychain refused, so the account list and
+Settings → About's Copy Diagnostics show it while the sync itself works.
+The first sync of a session unlocks the keys if nothing has yet, so the
+status says so before mail is opened or sent; a failed unlock is not
+tried again by later syncs, only by the next send or body download, which
+asks for a sync when what it found changed, so the status clears once
+the keys unlock. Copy Diagnostics also lists the last error of each
+outbox message that is retrying or failed, redacted as the rest of the
+report is and with the message's recipients and subject hidden too.
+
 **SRP password hash versions, as Bridge (November 11, 2026).** Bridge
 signs in through go-proton-api's `NewClientWithLoginWithHVToken`, which
 passes the `Version` from `/auth/v4/info` straight to go-srp's `NewAuth`.

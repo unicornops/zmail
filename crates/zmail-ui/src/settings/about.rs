@@ -10,10 +10,14 @@
 //! server's version.
 //!
 //! [`Diagnostics::report`] is the text "Copy Diagnostics" puts on the
-//! clipboard, for a bug report. It holds versions, counts, sync phases and
-//! error messages, and never message content, names, addresses, server
-//! names, folder names or secrets: errors are passed through [`redact`]
-//! first. The `diagnostics_never_include_mail_or_secrets` test checks it.
+//! clipboard, for a bug report. It holds versions, counts, sync phases,
+//! each account's status and last error, and the last error of each
+//! outbox message that is retrying or failed (a Proton key that does not
+//! unlock, say, #704), and never message content, names, addresses,
+//! server names, folder names or secrets: errors are passed through
+//! [`redact`] first, an outbox error with its message's recipients and
+//! subject among the terms it hides. The
+//! `diagnostics_never_include_mail_or_secrets` test checks it.
 
 use gpui::{
     ClipboardItem, Context, IntoElement, Render, SharedString, Window, div, prelude::*, px,
@@ -34,6 +38,14 @@ use crate::widgets::short_sha;
 /// The longest error message the report carries.
 const MAX_REPORT_ERROR_CHARS: usize = 300;
 
+/// The longest account status the report carries: longer than an error,
+/// as a status can add warnings to the sync's own report (a Proton key
+/// that does not unlock names the key, why and rPGP's detail, #704).
+const MAX_REPORT_STATUS_CHARS: usize = 1_000;
+
+/// The most outbox errors the report lists; the rest are counted.
+const MAX_REPORT_OUTBOX_ERRORS: usize = 10;
+
 /// What About shows and "Copy Diagnostics" reports, read from the store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Diagnostics {
@@ -47,6 +59,20 @@ pub(crate) struct Diagnostics {
     pub(crate) outbox_waiting: usize,
     /// Outbox jobs that gave up and wait for Retry.
     pub(crate) outbox_failed: usize,
+    /// The last error of each outbox job that is retrying or failed.
+    pub(crate) outbox_errors: Vec<OutboxError>,
+}
+
+/// Why an outbox message has not gone yet: its job's last error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OutboxError {
+    pub(crate) account_id: i64,
+    pub(crate) state: OutboxJobState,
+    pub(crate) attempts: usize,
+    pub(crate) error: String,
+    /// The message's recipients and subject, which the report must not
+    /// contain.
+    private_terms: Vec<String>,
 }
 
 /// One account's sync and queue state.
@@ -96,6 +122,29 @@ impl Diagnostics {
                 .iter()
                 .filter(|job| job.state == OutboxJobState::Failed)
                 .count(),
+            outbox_errors: jobs
+                .iter()
+                .filter(|job| {
+                    matches!(job.state, OutboxJobState::Retrying | OutboxJobState::Failed)
+                })
+                .filter_map(|job| {
+                    let error = job.last_error_message.clone()?;
+                    let mut private_terms = Vec::new();
+                    if let Ok(Some(draft)) = store.draft_detail(job.draft_id) {
+                        private_terms.extend(draft.to);
+                        private_terms.extend(draft.cc);
+                        private_terms.extend(draft.bcc);
+                        private_terms.push(draft.subject);
+                    }
+                    Some(OutboxError {
+                        account_id: job.account_id,
+                        state: job.state,
+                        attempts: job.attempt_count,
+                        error,
+                        private_terms: sorted_terms(private_terms),
+                    })
+                })
+                .collect(),
         }
     }
 
@@ -169,7 +218,14 @@ impl Diagnostics {
                 count_noun(diagnostics.dead_ops.len(), "undelivered change", "undelivered changes"),
                 redact(&account.cache_policy.name),
             ));
-            lines.push(format!("  Status: {}", redact(&status.detail)));
+            lines.push(format!(
+                "  Status: {}",
+                redact_to(
+                    &status.detail,
+                    &diagnostics.private_terms,
+                    MAX_REPORT_STATUS_CHARS
+                )
+            ));
             if let Some(error) = &status.last_error_message {
                 lines.push(format!("  Last error: {}", redact(error)));
             }
@@ -182,7 +238,47 @@ impl Diagnostics {
                 ));
             }
         }
+        lines.extend(self.outbox_error_lines());
         lines.join("\n") + "\n"
+    }
+
+    /// A line for each outbox message that is retrying or failed, with
+    /// its account's number and its last error, redacted with the
+    /// account's terms and the message's own.
+    fn outbox_error_lines(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self
+            .outbox_errors
+            .iter()
+            .take(MAX_REPORT_OUTBOX_ERRORS)
+            .map(|job| {
+                let account = self
+                    .accounts
+                    .iter()
+                    .position(|diagnostics| diagnostics.account.id == job.account_id);
+                let mut terms = job.private_terms.clone();
+                if let Some(index) = account {
+                    terms.extend(self.accounts[index].private_terms.iter().cloned());
+                }
+                let terms = sorted_terms(terms);
+                format!(
+                    "Outbox message on {}: {} after {}: {}",
+                    account.map_or_else(
+                        || "an unknown account".to_owned(),
+                        |index| format!("account {}", index + 1)
+                    ),
+                    job.state.as_str(),
+                    count_noun(job.attempts, "attempt", "attempts"),
+                    redact(&job.error, &terms),
+                )
+            })
+            .collect();
+        if self.outbox_errors.len() > MAX_REPORT_OUTBOX_ERRORS {
+            lines.push(format!(
+                "Outbox: {} more with errors",
+                self.outbox_errors.len() - MAX_REPORT_OUTBOX_ERRORS
+            ));
+        }
+        lines
     }
 }
 
@@ -211,23 +307,33 @@ impl AccountDiagnostics {
             private_terms.extend(op.target_mailbox.clone());
             private_terms.push(op.remote_id.clone());
         }
-        // Longest first, so a name is not left half-replaced by a shorter
-        // term inside it.
-        private_terms.retain(|term| term.trim().chars().count() >= 3);
-        private_terms.sort_by_key(|term| std::cmp::Reverse(term.len()));
-        private_terms.dedup();
         Self {
             pending_ops: store.pending_op_count(account.id).unwrap_or(0),
             dead_ops,
             account,
-            private_terms,
+            private_terms: sorted_terms(private_terms),
         }
     }
+}
+
+/// `terms` ready for [`redact`]: those of at least three characters,
+/// longest first, so a name is not left half-replaced by a shorter term
+/// inside it.
+fn sorted_terms(mut terms: Vec<String>) -> Vec<String> {
+    terms.retain(|term| term.trim().chars().count() >= 3);
+    terms.sort_by_key(|term| std::cmp::Reverse(term.len()));
+    terms.dedup();
+    terms
 }
 
 /// `text` with `private_terms` and anything that looks like an email
 /// address or a URL replaced, cut to [`MAX_REPORT_ERROR_CHARS`].
 pub(crate) fn redact(text: &str, private_terms: &[String]) -> String {
+    redact_to(text, private_terms, MAX_REPORT_ERROR_CHARS)
+}
+
+/// [`redact`], cut to `max_chars`.
+fn redact_to(text: &str, private_terms: &[String], max_chars: usize) -> String {
     let mut text = text.to_owned();
     for term in private_terms {
         text = replace_ignoring_case(&text, term.trim(), "[redacted]");
@@ -245,11 +351,8 @@ pub(crate) fn redact(text: &str, private_terms: &[String]) -> String {
         })
         .collect();
     let text = words.join(" ");
-    if text.chars().count() > MAX_REPORT_ERROR_CHARS {
-        text.chars()
-            .take(MAX_REPORT_ERROR_CHARS)
-            .collect::<String>()
-            + "…"
+    if text.chars().count() > max_chars {
+        text.chars().take(max_chars).collect::<String>() + "…"
     } else {
         text
     }

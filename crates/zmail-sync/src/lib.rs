@@ -808,22 +808,6 @@ impl SyncService {
     }
 
     /// Fetches and stores the bodies of a thread's not-yet-hydrated messages,
-    /// and the reply headers of messages stored before Zmail kept them
-    /// (on JMAP, which syncs bodies with the message, the bodies the disk
-    /// budget evicted and those headers).
-    pub fn hydrate_thread_body(&self, account_id: i64, thread_id: i64) -> Result<bool> {
-        let service = self.clone();
-        self.inner.handle.spawn(async move {
-            if let Err(error) = service.hydrate_thread_body_job(account_id, thread_id).await {
-                // Offline opens keep the stored preview; hydration failures are
-                // not surfaced as errors.
-                let _ = error;
-            }
-        });
-        Ok(true)
-    }
-
-    /// Fetches and stores the bodies of a thread's not-yet-hydrated messages,
     /// blocking until the fetch completes. Returns the number hydrated.
     ///
     /// The protocol work runs on the background runtime so its Tokio timers
@@ -858,7 +842,7 @@ impl SyncService {
     /// Fetches and stores the bodies of a thread's not-yet-hydrated messages.
     ///
     /// Must be polled from the background Tokio runtime; use
-    /// [`SyncService::hydrate_thread_body`] or
+    /// [`SyncService::download_thread_bodies_and_wait`] or
     /// [`SyncService::hydrate_thread_body_and_wait`] from other executors.
     async fn hydrate_thread_body_job(
         &self,
@@ -918,7 +902,9 @@ impl SyncService {
                     &thread.mailbox_name,
                     &ids,
                 )
-                .await?;
+                .await;
+                self.report_key_change(target.id, &session);
+                let fetched = fetched?;
                 (
                     fetched.bodies.into_iter().collect(),
                     fetched.more_to_download,

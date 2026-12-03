@@ -304,6 +304,15 @@ impl SyncService {
         if let Err(error) = session.save_refresh_token() {
             detail = format!("Synced, but {error:#}");
         }
+        // A key that does not unlock is said in the account's status,
+        // naming the key and why, until the keys unlock again (#704). The
+        // first sync of a session unlocks them if nothing has yet; after
+        // that, opening or sending mail unlocks them and asks for a sync
+        // when what it found changed (`Self::report_key_change`).
+        session.check_keys().await;
+        if let Some(warning) = session.key_warning() {
+            detail = format!("{}. {warning}", detail.trim_end_matches('.'));
+        }
         // Contacts whose card did not verify when mail was sent to them
         // (the mail went) stay in the report until a later send finds them
         // in order: the report is what both frontends show without anything
@@ -387,12 +396,24 @@ impl SyncService {
             };
             let keys = recipient_keys(&self.inner.store, target.id)?;
             let sent = zmail_proton::submit_outgoing_message(&session, message, &keys).await;
+            self.report_key_change(target.id, &session);
             save_noted_pins(&self.inner.store, target.id, sent, &keys)
         }
         #[cfg(not(feature = "proton"))]
         {
             let _ = message;
             self.connect_proton(target).await.map(|_| ())
+        }
+    }
+
+    /// Asks for a sync of the account when what its session found
+    /// unlocking the keys changed since its last sync report: a send or a
+    /// body download found a key that does not unlock, or the keys
+    /// unlocked again. The sync puts it in the account's status (#704).
+    #[cfg(feature = "proton")]
+    pub(crate) fn report_key_change(&self, account_id: i64, session: &zmail_proton::ProtonSession) {
+        if session.key_warning_changed() {
+            self.request_sync(account_id);
         }
     }
 
@@ -1020,6 +1041,7 @@ mod tests {
                             .collect();
                         ok(serde_json::json!({"Messages": page}))
                     }
+                    ("GET", "/core/v4/users") => user_reply(true),
                     other => panic!("unexpected request {other:?}"),
                 }
             }))
@@ -1399,17 +1421,45 @@ mod tests {
         Reply::json(200, body)
     }
 
+    const USER_KEY: &str =
+        include_str!("../../zmail-proton-api/src/testdata/keys/user-key-password.asc");
+    const ADDRESS_KEY: &str =
+        include_str!("../../zmail-proton-api/src/testdata/keys/address-key.asc");
+
+    /// The user, with one key locked with "password" (the key password
+    /// `synced_proton_account` stores), or with a key that cannot be read.
+    fn user_reply(readable: bool) -> Reply {
+        let key = if readable { USER_KEY } else { "not a key" };
+        ok(
+            serde_json::json!({"User": {"ID": "user-1", "Name": "rob", "Keys": [
+                {"ID": "user-key", "PrivateKey": key, "Primary": 1, "Active": 1, "Flags": 3},
+            ]}}),
+        )
+    }
+
+    /// An address with one key, `private_key`, and the token that opens
+    /// `ADDRESS_KEY` with the user key.
+    fn address(id: &str, email: &str, private_key: &str) -> serde_json::Value {
+        serde_json::json!({"ID": id, "Email": email, "Status": 1, "Type": 1, "Order": 1,
+            "DisplayName": "Rob", "Keys": [{"ID": format!("{id}-key"), "PrivateKey": private_key,
+                "Token": include_str!("../../zmail-proton-api/src/testdata/keys/address-key-token.asc"),
+                "Signature": include_str!(
+                    "../../zmail-proton-api/src/testdata/keys/address-key-token-signature.asc"
+                ),
+                "Primary": 1, "Active": 1, "Flags": 3}]})
+    }
+
     /// Proton's answers for a sync that reads events: the session
-    /// refresh, the address and the labels (Inbox, All Mail and
+    /// refresh, the user and its keys, the address and the labels (Inbox, All Mail and
     /// `user_labels`); `None` for anything else.
     fn account_reply(request: &Recorded, user_labels: &serde_json::Value) -> Option<Reply> {
         let path = request.path.split('?').next().unwrap_or_default();
         Some(match (request.method.as_str(), path) {
             ("POST", "/auth/v4/refresh") => tokens("uid-1", "access-1", "refresh-2"),
-            ("GET", "/core/v4/addresses") => ok(serde_json::json!({"Addresses": [{
-                "ID": "addr-1", "Email": "rob@proton.test", "Status": 1,
-                "Type": 1, "Order": 1, "DisplayName": "Rob"
-            }]})),
+            ("GET", "/core/v4/users") => user_reply(true),
+            ("GET", "/core/v4/addresses") => ok(serde_json::json!({"Addresses": [
+                address("addr-1", "rob@proton.test", ADDRESS_KEY),
+            ]})),
             ("GET", "/core/v4/labels") => {
                 let labels = if request.path.contains("Type=4") {
                     serde_json::json!([
@@ -1443,7 +1493,7 @@ mod tests {
         for (slot, secret) in [
             (SecretSlot::ProtonUid, "uid-1"),
             (SecretSlot::ProtonRefreshToken, "refresh-1"),
-            (SecretSlot::ProtonKeyPass, "key-pass"),
+            (SecretSlot::ProtonKeyPass, "password"),
         ] {
             keychain
                 .inner
@@ -1607,6 +1657,156 @@ mod tests {
             status.detail
         );
         assert_eq!(status.failure_count, 0);
+        drop(server);
+    }
+
+    /// Proton for a sync with no new events, whose user key is readable
+    /// once `fixed` is set, and whose addresses are `addresses`.
+    fn keyed_server(
+        runtime: &tokio::runtime::Runtime,
+        fixed: Arc<std::sync::atomic::AtomicBool>,
+        addresses: serde_json::Value,
+    ) -> MockServer {
+        runtime.block_on(MockServer::start(move |request, _| {
+            let path = request.path.split('?').next().unwrap_or_default();
+            match (request.method.as_str(), path) {
+                ("GET", "/core/v4/users") => {
+                    user_reply(fixed.load(std::sync::atomic::Ordering::SeqCst))
+                }
+                ("GET", "/core/v4/addresses") => {
+                    ok(serde_json::json!({"Addresses": addresses.clone()}))
+                }
+                ("GET", "/core/v4/events/e0") => {
+                    ok(serde_json::json!({"EventID": "e0", "More": 0}))
+                }
+                _ => account_reply(request, &serde_json::json!([]))
+                    .unwrap_or_else(|| panic!("unexpected request {:?}", request.path)),
+            }
+        }))
+    }
+
+    /// Issue #704: a user key that does not unlock is said in the
+    /// account's status, naming the key and why, while the sync itself
+    /// works; once the keys unlock again (opening mail, say), a sync is
+    /// asked for and the status no longer says it.
+    #[test]
+    fn a_user_key_that_does_not_unlock_is_in_the_status_until_it_unlocks() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let runtime = runtime();
+        let fixed = Arc::new(AtomicBool::new(false));
+        let server = keyed_server(
+            &runtime,
+            fixed.clone(),
+            serde_json::json!([address("addr-1", "rob@proton.test", ADDRESS_KEY)]),
+        );
+        let (store, service, account_id) = synced_proton_account(&runtime, &server);
+
+        service
+            .sync_account_and_wait(account_id)
+            .expect("the sync works");
+        let status = sync_status(&store, account_id);
+        assert_eq!(status.phase, zmail_core::SyncPhase::Idle);
+        assert_eq!(status.failure_count, 0);
+        assert!(
+            status.detail.contains(
+                "Zmail could not unlock this account's keys, so it cannot read or send mail: \
+                 Proton key with ID user-key could not be unlocked: Zmail could not read it ("
+            ),
+            "{:?}",
+            status.detail
+        );
+        assert!(!status.detail.contains("password"), "{:?}", status.detail);
+
+        // The keys unlock when next needed (opening a message), which
+        // asks for a sync, and the status follows.
+        fixed.store(true, Ordering::SeqCst);
+        runtime.block_on(async {
+            let session = service
+                .proton_sessions()
+                .expect("Proton is configured")
+                .session(account_id)
+                .await
+                .expect("the session");
+            session.unlocked_keys().await.expect("the keys unlock");
+            service.report_key_change(account_id, &session);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let status = sync_status(&store, account_id);
+            // The sync's own progress replaces the status while it runs;
+            // its report is what it leaves.
+            if status.phase == zmail_core::SyncPhase::Idle
+                && !status.detail.contains("could not unlock")
+            {
+                assert_eq!(status.failure_count, 0);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the status still says {:?}",
+                status.detail
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        drop(server);
+    }
+
+    /// Issue #704: an address whose keys do not unlock is named in the
+    /// account's status with its key and why; the account's other
+    /// addresses unlock, and the sync works.
+    #[test]
+    fn an_address_whose_keys_do_not_unlock_is_in_the_status() {
+        let runtime = runtime();
+        let server = keyed_server(
+            &runtime,
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            serde_json::json!([
+                address("addr-1", "rob@proton.test", ADDRESS_KEY),
+                address("addr-2", "old@proton.test", "not a key"),
+            ]),
+        );
+        let (store, service, account_id) = synced_proton_account(&runtime, &server);
+
+        service
+            .sync_account_and_wait(account_id)
+            .expect("the sync works");
+        let status = sync_status(&store, account_id);
+        assert_eq!(status.phase, zmail_core::SyncPhase::Idle);
+        assert!(
+            status.detail.contains(
+                "Zmail could not unlock the keys of old@proton.test, so its mail cannot be \
+                 read and Zmail cannot send from it: Proton key with ID addr-2-key could not \
+                 be unlocked: Zmail could not read it ("
+            ),
+            "{:?}",
+            status.detail
+        );
+        assert!(
+            !status.detail.contains("rob@proton.test"),
+            "{:?}",
+            status.detail
+        );
+
+        // The keys are unlocked once a session: the next sync says the
+        // same without unlocking them again.
+        let unlocks = || {
+            server
+                .requests()
+                .iter()
+                .filter(|request| request.path.starts_with("/core/v4/users"))
+                .count()
+        };
+        let before = unlocks();
+        service
+            .sync_account_and_wait(account_id)
+            .expect("the next sync works");
+        assert_eq!(unlocks(), before);
+        assert!(
+            sync_status(&store, account_id)
+                .detail
+                .contains("Proton key with ID addr-2-key could not be unlocked")
+        );
         drop(server);
     }
 }

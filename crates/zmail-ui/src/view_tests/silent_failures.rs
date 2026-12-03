@@ -157,3 +157,19 @@ fn failed_servers_are_named_in_a_sentence() {
         Some("the servers of Work, Home and Club")
     );
 }
+
+/// Issue #704: why a body download failed is logged with its whole chain
+/// (a Proton key that does not unlock, say), not dropped.
+#[test]
+fn a_failed_body_download_is_logged_with_its_reason() {
+    let error = anyhow::anyhow!(
+        "Proton key with ID user-key could not be unlocked: Zmail could not read it (bad armor)"
+    )
+    .context("the hydration worker failed");
+    assert_eq!(
+        crate::workspace::body_download_failure(7, &error),
+        "zmail: downloading the messages of conversation 7 failed: the hydration worker \
+         failed: Proton key with ID user-key could not be unlocked: Zmail could not read it \
+         (bad armor)"
+    );
+}
