@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.66.0](https://github.com/unicornops/zmail/compare/v0.65.12...v0.66.0) (2026-12-03)
+
+
+### Features
+
+* **ui:** allow unbinding keys with null and protect Esc in the keymap file ([#727](https://github.com/unicornops/zmail/issues/727)) ([ebb7d34](https://github.com/unicornops/zmail/commit/ebb7d349b27c45ff5adae068099869de76ff33be)), closes [#644](https://github.com/unicornops/zmail/issues/644)
+
 ## [0.65.12](https://github.com/unicornops/zmail/compare/v0.65.11...v0.65.12) (2026-12-03)
 
 
