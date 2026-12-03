@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.65.10](https://github.com/unicornops/zmail/compare/v0.65.9...v0.65.10) (2026-12-03)
+
+
+### Bug Fixes
+
+* **store:** keep outbox names and re-read Message-IDs in step with the address history ([#720](https://github.com/unicornops/zmail/issues/720)) ([0f0f926](https://github.com/unicornops/zmail/commit/0f0f926d1de735adc97d7a9f19d9468f76149970)), closes [#709](https://github.com/unicornops/zmail/issues/709)
+
 ## [0.65.9](https://github.com/unicornops/zmail/compare/v0.65.8...v0.65.9) (2026-12-03)
 
 
